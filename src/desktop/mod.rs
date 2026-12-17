@@ -1,9 +1,15 @@
+mod audio;
 mod avatar;
 mod capture;
+mod doubao;
+mod edge;
 mod fixture;
 mod listening;
 mod microphone;
+mod narration;
 mod providers;
+mod qwen;
+mod system_voice;
 mod vitals;
 mod voice;
 mod watch;
@@ -134,6 +140,9 @@ fn theme(context: &egui::Context) {
 
 enum Event {
     Input(listening::InputEvent),
+    Voices(Result<Vec<system_voice::Voice>>),
+    VoicePack(Result<()>),
+    VoiceProgress(String),
     Tested(u64, Result<()>),
     Answer(u64, Turn, Result<String>),
     Spoken(u64, Result<()>),
@@ -157,6 +166,7 @@ struct App {
     overlay: bool,
     overlay_position: [f32; 2],
     speech: bool,
+    narrator: narration::Narrator,
     proactive: bool,
     input: listening::Input,
     listening_cancel: Option<Arc<AtomicBool>>,
@@ -200,6 +210,7 @@ impl App {
             overlay: false,
             overlay_position: [80.0, 220.0],
             speech: true,
+            narrator: narration::Narrator::new(),
             proactive: false,
             input: listening::Input::default(),
             listening_cancel: None,
@@ -267,6 +278,9 @@ impl App {
         while let Ok(event) = self.rx.try_recv() {
             match event {
                 Event::Input(event) => self.input_event(context, event),
+                Event::Voices(result) => self.narrator.set_voices(result),
+                Event::VoicePack(result) => self.finish_voice_pack(result),
+                Event::VoiceProgress(message) => self.narrator.progress = message,
                 Event::Answer(id, ..) if id != self.request_id => continue,
                 Event::Tested(id, result) => {
                     if id == self.request_id {
@@ -297,6 +311,7 @@ impl App {
                     self.speaking_cancel = None;
                     join_voice(&mut self.speaking_worker);
                     self.mood = Mood::Idle;
+                    self.narrator.previewing = false;
                     if let Err(error) = result {
                         self.notice = error.to_string();
                     }
@@ -392,15 +407,22 @@ impl App {
             cancel.store(true, Ordering::Relaxed);
             join_voice(&mut self.speaking_worker);
             self.speech_id += 1;
+            self.narrator.previewing = false;
             self.mood = Mood::Idle;
         }
     }
 
     fn say(&mut self, context: &egui::Context, text: String) {
+        self.start_speech(context, Some(text));
+    }
+
+    fn start_speech(&mut self, context: &egui::Context, text: Option<String>) {
         if !self.speech {
             return;
         }
         self.stop_speech();
+        self.narrator.previewing = text.is_none();
+        let (speaker, text) = self.narrator.utterance(self.input.language, text);
         self.speech_id += 1;
         let id = self.speech_id;
         self.mood = Mood::Speaking;
@@ -408,9 +430,8 @@ impl App {
         self.speaking_cancel = Some(cancel.clone());
         let tx = self.tx.clone();
         let context = context.clone();
-        let language = self.input.language;
         self.speaking_worker = Some(thread::spawn(move || {
-            let result = voice::speak(&text, language, &cancel);
+            let result = speaker.speak(&text, &cancel);
             let _ = tx.send(Event::Spoken(id, result));
             context.request_repaint();
         }));
@@ -584,10 +605,14 @@ impl App {
                             Mood::Idle => "待命",
                             Mood::Listening => self.input.status(),
                             Mood::Thinking => "正在思考",
+                            Mood::Speaking if self.narrator.previewing => "正在试听",
                             Mood::Speaking => "正在说话",
                         })
                         .color(MUTED),
                     );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.voice_shortcut(ui);
                 });
             });
             ui.add_space(8.0);
@@ -648,6 +673,7 @@ impl App {
                     }
                 });
         });
+        self.voice_window(context);
         if self.overlay {
             self.show_overlay(context);
         }
@@ -836,9 +862,7 @@ impl App {
                 );
             });
         }
-        if ui.checkbox(&mut self.speech, "语音播报").changed() && !self.speech {
-            self.stop_speech();
-        }
+        self.voice_controls(ui);
         ui.checkbox(&mut self.proactive, "主动聊地点故事（不播战斗指令）");
         let mut enabled = self.hotkey.is_some();
         if ui

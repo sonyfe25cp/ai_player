@@ -1,4 +1,5 @@
 //! WASAPI input. COM interfaces and stream buffers never leave the caller's worker thread.
+use super::audio::{Apartment, Running, enumerator, pcm_client};
 use anyhow::{Context, Result, anyhow, ensure};
 use std::{
     sync::atomic::{AtomicBool, Ordering},
@@ -8,20 +9,14 @@ use std::{
 use windows::{
     Win32::{
         Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
-        Foundation::{E_ACCESSDENIED, RPC_E_CHANGED_MODE},
+        Foundation::E_ACCESSDENIED,
         Media::Audio::{
             AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_E_DEVICE_INVALIDATED,
             AUDCLNT_E_RESOURCES_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING,
-            AUDCLNT_E_UNSUPPORTED_FORMAT, AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-            DEVICE_STATE_ACTIVE, Endpoints::IAudioEndpointVolume, IAudioCaptureClient,
-            IAudioClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVE_FORMAT_PCM,
-            WAVEFORMATEX, eCapture, eConsole,
+            AUDCLNT_E_UNSUPPORTED_FORMAT, DEVICE_STATE_ACTIVE, Endpoints::IAudioEndpointVolume,
+            IAudioCaptureClient, IMMDevice, IMMDeviceEnumerator, eCapture, eConsole,
         },
-        System::Com::{
-            CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-            CoUninitialize, STGM_READ,
-        },
+        System::Com::{CLSCTX_ALL, CoTaskMemFree, STGM_READ},
     },
     core::{BSTR, Error},
 };
@@ -34,31 +29,6 @@ pub struct Device {
     pub muted: Option<bool>,
     /// Endpoint volume, from 0.0 to 1.0. Not a signal level.
     pub volume: Option<f32>,
-}
-
-struct Apartment;
-
-impl Apartment {
-    fn init() -> Result<Option<Self>> {
-        let status = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        if status == RPC_E_CHANGED_MODE {
-            // The caller already owns an STA. Do not uninitialize its COM apartment.
-            return Ok(None);
-        }
-        status.ok().context("无法初始化 Windows 音频组件")?;
-        Ok(Some(Self))
-    }
-}
-
-impl Drop for Apartment {
-    fn drop(&mut self) {
-        unsafe { CoUninitialize() };
-    }
-}
-
-fn enumerator() -> Result<IMMDeviceEnumerator> {
-    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
-        .context("无法访问 Windows 录音设备列表")
 }
 
 fn endpoint_id(device: &IMMDevice) -> Result<String> {
@@ -165,14 +135,6 @@ fn audio_error(error: Error) -> anyhow::Error {
     anyhow!("{message}（0x{:08X}）", error.code().0 as u32)
 }
 
-struct Running<'a>(&'a IAudioClient);
-
-impl Drop for Running<'_> {
-    fn drop(&mut self) {
-        let _ = unsafe { self.0.Stop() };
-    }
-}
-
 fn packet(input: &IAudioCaptureClient, samples: &mut [i16]) -> Result<usize> {
     let mut data = std::ptr::null_mut();
     let mut frames = 0;
@@ -213,27 +175,7 @@ pub fn capture(
     let device = select_input(id)?;
     let endpoint = unsafe { device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }.ok();
     check_levels(endpoint.as_ref())?;
-    let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(audio_error)?;
-    let format = WAVEFORMATEX {
-        wFormatTag: WAVE_FORMAT_PCM as u16,
-        nChannels: 1,
-        nSamplesPerSec: 16_000,
-        nAvgBytesPerSec: 32_000,
-        nBlockAlign: 2,
-        wBitsPerSample: 16,
-        cbSize: 0,
-    };
-    unsafe {
-        client.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-            1_000_000, // 100 ms in 100 ns units
-            0,
-            &format,
-            None,
-        )
-    }
-    .map_err(audio_error)?;
+    let client = pcm_client(&device, 16_000).map_err(audio_error)?;
     let input: IAudioCaptureClient = unsafe { client.GetService() }.map_err(audio_error)?;
     let size = unsafe { client.GetBufferSize() }.map_err(audio_error)?;
     ensure!((1..=80_000).contains(&size), "麦克风返回了无效的缓冲区大小");

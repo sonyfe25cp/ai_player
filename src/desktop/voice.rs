@@ -90,7 +90,7 @@ try {
 }
 "#;
 
-fn command(script: &str, language: &str) -> Command {
+pub(super) fn command(script: &str, language: &str) -> Command {
     let bytes: Vec<_> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let root = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
     let mut command = Command::new(
@@ -172,7 +172,6 @@ pub(super) fn synthetic_sample() -> Result<Vec<i16>> {
 }
 
 pub fn speak(text: &str, language: &str, cancel: &AtomicBool) -> Result<()> {
-    let text: String = text.chars().take(350).collect();
     run(
         command(&[SETUP, SPEAK].concat(), language),
         Some(text.as_bytes()),
@@ -184,19 +183,56 @@ pub fn speak(text: &str, language: &str, cancel: &AtomicBool) -> Result<()> {
 }
 
 fn run(
-    mut command: Command,
+    command: Command,
     input: Option<&[u8]>,
     cancel: &AtomicBool,
     timeout: u64,
     operation: &str,
 ) -> Result<Vec<u8>> {
+    run_stream(
+        command,
+        input,
+        cancel,
+        timeout,
+        operation,
+        |code| match code {
+            Some(0) => Ok(()),
+            Some(2) => bail!("本机缺少 Windows 桌面语音组件 System.Speech"),
+            Some(3) => bail!("未安装所选语言的 Windows 桌面语音合成包"),
+            Some(4) => bail!("未安装所选语言的 Windows 桌面语音识别包"),
+            Some(5) => bail!("没有识别出语音，请再说一次"),
+            Some(6) => bail!("语音识别置信度过低，请靠近麦克风重说或改用文字"),
+            _ => bail!("{operation}失败，请检查 Windows 桌面语音组件"),
+        },
+        |stdout| {
+            const LIMIT: u64 = 1024 * 1024;
+            let mut output = Vec::new();
+            stdout.take(LIMIT + 1).read_to_end(&mut output)?;
+            ensure!(
+                output.len() <= LIMIT as usize,
+                "{operation}结果超出大小限制"
+            );
+            Ok(output)
+        },
+    )
+}
+
+pub(super) fn run_stream<T: Send>(
+    mut command: Command,
+    input: Option<&[u8]>,
+    cancel: &AtomicBool,
+    timeout: u64,
+    operation: &str,
+    check_status: impl FnOnce(Option<i32>) -> Result<()>,
+    read: impl FnOnce(std::process::ChildStdout) -> Result<T> + Send,
+) -> Result<T> {
     ensure!(!cancel.load(Ordering::Relaxed), "语音已取消");
     if input.is_some() {
         command.stdin(Stdio::piped());
     }
     let mut child = command
         .spawn()
-        .map_err(|_| anyhow::anyhow!("无法启动 Windows PowerShell，请检查本机语音组件"))?;
+        .map_err(|_| anyhow::anyhow!("无法启动{operation}，请检查本机语音组件"))?;
     let started = Instant::now();
     // PCM in either direction can exceed a Windows pipe buffer. Keep the
     // watchdog independent of both pipes, and kill the child before joining.
@@ -206,14 +242,7 @@ fn run(
             scope.spawn(move || stdin.write_all(bytes))
         });
         let stdout = child.stdout.take().expect("piped stdout");
-        const LIMIT: u64 = 1024 * 1024;
-        let reader = scope.spawn(move || {
-            let mut output = Vec::new();
-            stdout
-                .take(LIMIT + 1)
-                .read_to_end(&mut output)
-                .map(|_| output)
-        });
+        let reader = scope.spawn(move || read(stdout));
         let status = loop {
             let cancelled = cancel.load(Ordering::Relaxed);
             let timed_out = started.elapsed() >= Duration::from_secs(timeout);
@@ -233,29 +262,16 @@ fn run(
             ensure!(!timed_out, "{operation}超时，请重试");
             bail!("{operation}失败，无法检查语音进程");
         };
-        match status.code() {
-            Some(0) => {}
-            Some(2) => bail!("本机缺少 Windows 桌面语音组件 System.Speech"),
-            Some(3) => bail!("未安装所选语言的 Windows 桌面语音合成包"),
-            Some(4) => bail!("未安装所选语言的 Windows 桌面语音识别包"),
-            Some(5) => bail!("没有识别出语音，请再说一次"),
-            Some(6) => bail!("语音识别置信度过低，请靠近麦克风重说或改用文字"),
-            _ => bail!("{operation}失败，请检查 Windows 桌面语音组件"),
-        }
+        check_status(status.code())?;
         if let Some(writer) = writer {
             ensure!(
                 matches!(writer.join(), Ok(Ok(()))),
                 "{operation}失败，无法传入语音数据"
             );
         }
-        let Ok(Ok(output)) = reader.join() else {
-            bail!("{operation}失败，无法读取语音结果");
-        };
-        ensure!(
-            output.len() <= LIMIT as usize,
-            "{operation}结果超出大小限制"
-        );
-        Ok(output)
+        reader
+            .join()
+            .map_err(|_| anyhow::anyhow!("{operation}失败，无法读取语音结果"))?
     })
 }
 

@@ -3,7 +3,7 @@
 use super::{
     ACCENT, App, Event, MUTED, Mood, egui, join_voice,
     microphone::{self, Device},
-    voice,
+    system_voice, voice,
 };
 use anyhow::{Result, ensure};
 use std::{
@@ -289,6 +289,8 @@ impl App {
         let tx = self.tx.clone();
         thread::spawn(move || {
             let _ = tx.send(Event::Input(InputEvent::Devices(microphone::devices())));
+            context.request_repaint();
+            let _ = tx.send(Event::Voices(system_voice::voices()));
             context.request_repaint();
             let _ = tx.send(Event::Input(InputEvent::Languages(voice::recognizers())));
             context.request_repaint();

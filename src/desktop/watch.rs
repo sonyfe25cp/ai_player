@@ -234,6 +234,9 @@ impl App {
     fn commentary(&mut self, context: &egui::Context, who: &str, text: String, answer: bool) {
         self.caption(who, text.clone());
         self.watch.last = Some((Instant::now(), text.clone()));
+        if answer && self.narrator.previewing {
+            self.stop_speech();
+        }
         if (answer || self.watch.read_aloud) && self.mood == Mood::Idle {
             self.say(context, text);
         }
