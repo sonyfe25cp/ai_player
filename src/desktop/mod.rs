@@ -1,6 +1,8 @@
 mod avatar;
 mod capture;
 mod fixture;
+mod listening;
+mod microphone;
 mod providers;
 mod vitals;
 mod voice;
@@ -39,6 +41,16 @@ fn versioned(label: &str) -> String {
 }
 
 pub fn run() -> eframe::Result {
+    if let Some(mode @ ("--microphones" | "--microphone-test")) = std::env::args().nth(1).as_deref()
+    {
+        if let Err(error) =
+            listening::diagnose(mode == "--microphone-test", std::env::args().nth(2))
+        {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if std::env::args().nth(1).as_deref() == Some("--cc-switch-probe") {
         if let Err(error) = providers::probe() {
             eprintln!("{error}");
@@ -64,7 +76,7 @@ pub fn run() -> eframe::Result {
         return Ok(());
     }
     if std::env::args().nth(1).as_deref() == Some("--voice-probe") {
-        match voice::probe() {
+        match listening::probe() {
             Ok(text) => println!("Windows speech round trip: {text}"),
             Err(error) => {
                 eprintln!("{error:#}");
@@ -121,7 +133,7 @@ fn theme(context: &egui::Context) {
 }
 
 enum Event {
-    Transcript(Result<String>),
+    Input(listening::InputEvent),
     Tested(u64, Result<()>),
     Answer(u64, Turn, Result<String>),
     Spoken(u64, Result<()>),
@@ -146,6 +158,7 @@ struct App {
     overlay_position: [f32; 2],
     speech: bool,
     proactive: bool,
+    input: listening::Input,
     listening_cancel: Option<Arc<AtomicBool>>,
     listening_worker: Option<thread::JoinHandle<()>>,
     speaking_cancel: Option<Arc<AtomicBool>>,
@@ -188,6 +201,7 @@ impl App {
             overlay_position: [80.0, 220.0],
             speech: true,
             proactive: false,
+            input: listening::Input::default(),
             listening_cancel: None,
             listening_worker: None,
             speaking_cancel: None,
@@ -247,27 +261,12 @@ impl App {
     }
 
     fn poll(&mut self, context: &egui::Context) {
-        if self.hot_rx.try_recv().is_ok() {
-            self.listen(context);
+        if self.hot_rx.try_recv().is_ok() && self.hotkey.is_some() {
+            self.start_input(context, false);
         }
         while let Ok(event) = self.rx.try_recv() {
             match event {
-                Event::Transcript(result) => {
-                    let cancelled = self
-                        .listening_cancel
-                        .take()
-                        .is_some_and(|cancel| cancel.load(Ordering::Relaxed));
-                    join_voice(&mut self.listening_worker);
-                    self.mood = Mood::Idle;
-                    if cancelled {
-                        continue;
-                    }
-                    match result {
-                        Ok(text) if !text.is_empty() => self.ask(context, text, None),
-                        Ok(_) => self.notice = "没有听清，请重试或键入问题。".into(),
-                        Err(error) => self.notice = error.to_string(),
-                    }
-                }
+                Event::Input(event) => self.input_event(context, event),
                 Event::Answer(id, ..) if id != self.request_id => continue,
                 Event::Tested(id, result) => {
                     if id == self.request_id {
@@ -388,14 +387,6 @@ impl App {
         matches!(self.mood, Mood::Listening | Mood::Thinking)
     }
 
-    fn speech_language(&self) -> &'static str {
-        if self.options.language == "en-US" {
-            "en-US"
-        } else {
-            "zh-CN"
-        }
-    }
-
     fn stop_speech(&mut self) {
         if let Some(cancel) = self.speaking_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
@@ -417,30 +408,10 @@ impl App {
         self.speaking_cancel = Some(cancel.clone());
         let tx = self.tx.clone();
         let context = context.clone();
-        let language = self.speech_language();
+        let language = self.input.language;
         self.speaking_worker = Some(thread::spawn(move || {
             let result = voice::speak(&text, language, &cancel);
             let _ = tx.send(Event::Spoken(id, result));
-            context.request_repaint();
-        }));
-    }
-
-    fn listen(&mut self, context: &egui::Context) {
-        if self.busy() {
-            return;
-        }
-        self.stop_speech();
-        self.watch.interrupt();
-        self.mood = Mood::Listening;
-        self.notice = "正在听；说完稍停，识别结果将直接作为问题发送。语音本身不上传。".into();
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.listening_cancel = Some(cancel.clone());
-        let tx = self.tx.clone();
-        let context = context.clone();
-        let language = self.speech_language();
-        self.listening_worker = Some(thread::spawn(move || {
-            let result = voice::listen(language, &cancel);
-            let _ = tx.send(Event::Transcript(result));
             context.request_repaint();
         }));
     }
@@ -579,6 +550,9 @@ fn save_settings(settings: &Settings) -> Result<()> {
 
 impl eframe::App for App {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.input.scanned {
+            self.refresh_inputs(context);
+        }
         self.poll(context);
         self.render(context);
     }
@@ -608,7 +582,7 @@ impl App {
                     ui.label(
                         RichText::new(match self.mood {
                             Mood::Idle => "待命",
-                            Mood::Listening => "正在聆听",
+                            Mood::Listening => self.input.status(),
                             Mood::Thinking => "正在思考",
                             Mood::Speaking => "正在说话",
                         })
@@ -881,6 +855,7 @@ impl App {
                 };
             } else {
                 self.hotkey = None;
+                let _ = self.hot_rx.try_recv();
             }
         }
         ui.separator();
@@ -900,6 +875,7 @@ impl App {
     fn composer(&mut self, ui: &mut egui::Ui) {
         let context = ui.ctx().clone();
         let live = self.watch.live.is_some();
+        self.input_controls(ui);
         let input = ui.add_enabled(
             !self.busy(),
             egui::TextEdit::singleline(&mut self.draft)
@@ -924,16 +900,18 @@ impl App {
                 self.ask(&context, question, None);
             }
             if self.mood == Mood::Listening {
+                self.finish_button(ui);
                 if ui.button("取消聆听").clicked()
                     && let Some(cancel) = &self.listening_cancel
                 {
                     cancel.store(true, Ordering::Relaxed);
+                    self.notice = "已取消聆听，未发送问题。".into();
                 }
             } else if ui
                 .add_enabled(!self.busy(), egui::Button::new("按一下说话"))
                 .clicked()
             {
-                self.listen(&context);
+                self.start_input(&context, false);
             }
             if self.mood == Mood::Speaking && ui.button("停止播报").clicked() {
                 self.stop_speech();

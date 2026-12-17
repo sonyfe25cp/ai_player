@@ -86,7 +86,10 @@ END
 
     $env:XIDENG_VERSION = $version
     $binary = $null
-    & cargo rustc --release --locked --bin companion --message-format=json-render-diagnostics -- -C "link-arg=$res" |
+    # Windows locks running executables. Keep Cargo's packaging output away
+    # from target/release and reuse the dependency cache between packages.
+    $packageTarget = Join-Path $root 'target\package-build'
+    & cargo rustc --release --locked --target-dir $packageTarget --bin companion --message-format=json-render-diagnostics -- -C "link-arg=$res" |
         ForEach-Object {
             $item = $_ | ConvertFrom-Json
             if ($item.reason -eq 'compiler-artifact' -and $item.target.name -eq 'companion' -and $item.executable) {

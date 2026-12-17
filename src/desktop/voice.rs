@@ -1,7 +1,7 @@
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
-    io::Write,
+    io::{Read, Write},
     os::windows::process::CommandExt,
     process::{Command, Stdio},
     sync::{
@@ -19,29 +19,51 @@ use windows::Win32::UI::{
     WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, WM_HOTKEY},
 };
 
-const LISTEN: &str = r#"
+const SETUP: &str = r#"
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-Add-Type -AssemblyName System.Speech
-$lang = [Globalization.CultureInfo]::GetCultureInfo($env:XIDENG_VOICE_LANG)
-$recognizer = [System.Speech.Recognition.SpeechRecognitionEngine]::new($lang)
+try { Add-Type -AssemblyName System.Speech } catch { exit 2 }
+$lang = $env:XIDENG_VOICE_LANG
+$format = [System.Speech.AudioFormat.SpeechAudioFormatInfo]::new(
+  16000,
+  [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen,
+  [System.Speech.AudioFormat.AudioChannel]::Mono
+)
+"#;
+
+const RECOGNIZERS: &str = r#"
+[System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers() |
+  ForEach-Object { [Console]::WriteLine($_.Culture.Name) }
+"#;
+
+const TRANSCRIBE: &str = r#"
+$stream = [IO.MemoryStream]::new()
+$recognizer = $null
 try {
-  $recognizer.SetInputToDefaultAudioDevice()
+  [Console]::OpenStandardInput().CopyTo($stream)
+  $stream.Position = 0
+  $pack = [System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers() |
+    Where-Object { $_.Culture.Name -eq $lang } | Select-Object -First 1
+  if (-not $pack) { exit 4 }
+  $recognizer = [System.Speech.Recognition.SpeechRecognitionEngine]::new($pack)
+  $recognizer.SetInputToAudioStream($stream, $format)
   $recognizer.LoadGrammar([System.Speech.Recognition.DictationGrammar]::new())
-  $recognizer.InitialSilenceTimeout = [TimeSpan]::FromSeconds(5)
   $recognizer.EndSilenceTimeout = [TimeSpan]::FromMilliseconds(700)
   $result = $recognizer.Recognize([TimeSpan]::FromSeconds(5))
-  if ($result -and $result.Confidence -ge 0.35) { [Console]::WriteLine($result.Text) }
-} finally { $recognizer.Dispose() }
+  if (-not $result -or [string]::IsNullOrWhiteSpace($result.Text)) { exit 5 }
+  if ($result.Confidence -lt 0.35) { exit 6 }
+  [Console]::WriteLine($result.Text)
+} finally {
+  if ($recognizer) { $recognizer.Dispose() }
+  $stream.Dispose()
+}
 "#;
 
 const SPEAK: &str = r#"
-$ErrorActionPreference = 'Stop'
 [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
-Add-Type -AssemblyName System.Speech
 $synth = [System.Speech.Synthesis.SpeechSynthesizer]::new()
 try {
-  $lang = $env:XIDENG_VOICE_LANG
   $voice = $synth.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.Name -eq $lang } | Select-Object -First 1
   if (-not $voice) { exit 3 }
   $synth.SelectVoice($voice.VoiceInfo.Name)
@@ -50,29 +72,19 @@ try {
 } finally { $synth.Dispose() }
 "#;
 
-const PROBE: &str = r#"
-$ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-Add-Type -AssemblyName System.Speech
-$lang = [Globalization.CultureInfo]::GetCultureInfo($env:XIDENG_VOICE_LANG)
+const SYNTHESIZE_SAMPLE: &str = r#"
 $synth = [System.Speech.Synthesis.SpeechSynthesizer]::new()
-$recognizer = [System.Speech.Recognition.SpeechRecognitionEngine]::new($lang)
 $stream = [IO.MemoryStream]::new()
 try {
-  $voice = $synth.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.Name -eq $lang.Name } | Select-Object -First 1
+  $voice = $synth.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.Name -eq $lang } | Select-Object -First 1
   if (-not $voice) { exit 3 }
   $synth.SelectVoice($voice.VoiceInfo.Name)
-  $synth.SetOutputToWaveStream($stream)
+  $synth.SetOutputToAudioStream($stream, $format)
   $synth.Speak('你好，请问这个任务下一步怎么做？')
   $synth.SetOutputToNull()
   $stream.Position = 0
-  $recognizer.LoadGrammar([System.Speech.Recognition.DictationGrammar]::new())
-  $recognizer.SetInputToWaveStream($stream)
-  $result = $recognizer.Recognize([TimeSpan]::FromSeconds(5))
-  if (-not $result -or -not $result.Text.Contains('任务')) { exit 4 }
-  [Console]::WriteLine($result.Text)
+  $stream.CopyTo([Console]::OpenStandardOutput())
 } finally {
-  $recognizer.Dispose()
   $synth.Dispose()
   $stream.Dispose()
 }
@@ -100,60 +112,151 @@ fn command(script: &str, language: &str) -> Command {
     command
 }
 
-pub fn listen(language: &str, cancel: &AtomicBool) -> Result<String> {
-    run(command(LISTEN, language), None, cancel, 14)
+pub fn recognizers() -> Result<Vec<String>> {
+    let bytes = run(
+        command(&[SETUP, RECOGNIZERS].concat(), ""),
+        None,
+        &AtomicBool::new(false),
+        10,
+        "查询识别语言",
+    )?;
+    let mut languages: Vec<_> = String::from_utf8_lossy(&bytes)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    languages.sort();
+    languages.dedup();
+    Ok(languages)
 }
 
-pub fn probe() -> Result<String> {
-    run(command(PROBE, "zh-CN"), None, &AtomicBool::new(false), 15)
+/// Transcribe a single utterance of 16 kHz mono PCM, without opening a device.
+pub fn transcribe(samples: &[i16], language: &str, cancel: &AtomicBool) -> Result<String> {
+    ensure!(!cancel.load(Ordering::Relaxed), "语音已取消");
+    ensure!(!samples.is_empty(), "没有收到语音，请再说一次");
+    let pcm: Vec<_> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+    let bytes = run(
+        command(&[SETUP, TRANSCRIBE].concat(), language),
+        Some(&pcm),
+        cancel,
+        15,
+        "语音转写",
+    )?;
+    let text = String::from_utf8_lossy(&bytes)
+        .trim()
+        .chars()
+        .take(500)
+        .collect::<String>();
+    ensure!(!text.is_empty(), "没有识别出语音，请再说一次");
+    Ok(text)
+}
+
+pub(super) fn synthetic_sample() -> Result<Vec<i16>> {
+    let cancel = AtomicBool::new(false);
+    let bytes = run(
+        command(&[SETUP, SYNTHESIZE_SAMPLE].concat(), "zh-CN"),
+        None,
+        &cancel,
+        15,
+        "合成测试语音",
+    )?;
+    ensure!(
+        !bytes.is_empty() && bytes.len().is_multiple_of(2),
+        "合成测试语音的 PCM 格式无效"
+    );
+    Ok(bytes
+        .chunks_exact(2)
+        .map(|s| i16::from_le_bytes([s[0], s[1]]))
+        .collect())
 }
 
 pub fn speak(text: &str, language: &str, cancel: &AtomicBool) -> Result<()> {
     let text: String = text.chars().take(350).collect();
-    run(command(SPEAK, language), Some(&text), cancel, 45).map(|_| ())
+    run(
+        command(&[SETUP, SPEAK].concat(), language),
+        Some(text.as_bytes()),
+        cancel,
+        45,
+        "语音播报",
+    )
+    .map(|_| ())
 }
 
 fn run(
     mut command: Command,
-    text: Option<&str>,
+    input: Option<&[u8]>,
     cancel: &AtomicBool,
     timeout: u64,
-) -> Result<String> {
-    if text.is_some() {
+    operation: &str,
+) -> Result<Vec<u8>> {
+    ensure!(!cancel.load(Ordering::Relaxed), "语音已取消");
+    if input.is_some() {
         command.stdin(Stdio::piped());
     }
-    let mut child = command.spawn()?;
-    if let Some(text) = text
-        && let Err(error) = child
-            .stdin
-            .take()
-            .expect("piped stdin")
-            .write_all(text.as_bytes())
-    {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(error.into());
-    }
-    let now = Instant::now();
-    loop {
-        if cancel.load(Ordering::Relaxed) || now.elapsed() >= Duration::from_secs(timeout) {
+    let mut child = command
+        .spawn()
+        .map_err(|_| anyhow::anyhow!("无法启动 Windows PowerShell，请检查本机语音组件"))?;
+    let started = Instant::now();
+    // PCM in either direction can exceed a Windows pipe buffer. Keep the
+    // watchdog independent of both pipes, and kill the child before joining.
+    thread::scope(|scope| {
+        let writer = input.map(|bytes| {
+            let mut stdin = child.stdin.take().expect("piped stdin");
+            scope.spawn(move || stdin.write_all(bytes))
+        });
+        let stdout = child.stdout.take().expect("piped stdout");
+        const LIMIT: u64 = 1024 * 1024;
+        let reader = scope.spawn(move || {
+            let mut output = Vec::new();
+            stdout
+                .take(LIMIT + 1)
+                .read_to_end(&mut output)
+                .map(|_| output)
+        });
+        let status = loop {
+            let cancelled = cancel.load(Ordering::Relaxed);
+            let timed_out = started.elapsed() >= Duration::from_secs(timeout);
+            if !cancelled && !timed_out {
+                match child.try_wait() {
+                    Ok(Some(status)) => break status,
+                    Ok(None) => {
+                        thread::sleep(Duration::from_millis(30));
+                        continue;
+                    }
+                    Err(_) => {}
+                }
+            }
             let _ = child.kill();
             let _ = child.wait();
-            bail!("语音已停止或超时");
+            ensure!(!cancelled, "语音已取消");
+            ensure!(!timed_out, "{operation}超时，请重试");
+            bail!("{operation}失败，无法检查语音进程");
+        };
+        match status.code() {
+            Some(0) => {}
+            Some(2) => bail!("本机缺少 Windows 桌面语音组件 System.Speech"),
+            Some(3) => bail!("未安装所选语言的 Windows 桌面语音合成包"),
+            Some(4) => bail!("未安装所选语言的 Windows 桌面语音识别包"),
+            Some(5) => bail!("没有识别出语音，请再说一次"),
+            Some(6) => bail!("语音识别置信度过低，请靠近麦克风重说或改用文字"),
+            _ => bail!("{operation}失败，请检查 Windows 桌面语音组件"),
         }
-        if child.try_wait()?.is_some() {
-            let output = child.wait_with_output()?;
-            if !output.status.success() {
-                bail!("本机语音不可用：请检查麦克风权限及所选语言的桌面语音识别/合成组件");
-            }
-            return Ok(String::from_utf8_lossy(&output.stdout)
-                .trim()
-                .chars()
-                .take(500)
-                .collect());
+        if let Some(writer) = writer {
+            ensure!(
+                matches!(writer.join(), Ok(Ok(()))),
+                "{operation}失败，无法传入语音数据"
+            );
         }
-        thread::sleep(Duration::from_millis(60));
-    }
+        let Ok(Ok(output)) = reader.join() else {
+            bail!("{operation}失败，无法读取语音结果");
+        };
+        ensure!(
+            output.len() <= LIMIT as usize,
+            "{operation}结果超出大小限制"
+        );
+        Ok(output)
+    })
 }
 
 pub struct Hotkey(Arc<AtomicBool>);
@@ -194,5 +297,40 @@ impl Hotkey {
 impl Drop for Hotkey {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stalled_pcm_pipe_does_not_block_cancellation() {
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        let err = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(180));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            // Intentionally never read the input, which exceeds pipe capacity.
+            run(
+                command("[Threading.Thread]::Sleep(10000)", ""),
+                Some(&vec![0; 256 * 1024]),
+                &cancel,
+                8,
+                "语音转写",
+            )
+            .unwrap_err()
+        });
+        assert!(err.to_string().contains("取消"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn transcription_rejects_empty_or_cancelled_audio_before_spawning() {
+        assert!(transcribe(&[], "zh-CN", &AtomicBool::new(false)).is_err());
+        let err = transcribe(&[1, 2], "zh-CN", &AtomicBool::new(true)).unwrap_err();
+        assert!(err.to_string().contains("取消"));
     }
 }
