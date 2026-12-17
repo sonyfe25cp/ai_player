@@ -1,0 +1,25 @@
+[package]
+name = "azeroth-companion"
+version = "0.1.0"
+edition = "2024"
+default-run = "companion"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "wgpu"] }
+wgpu = { version = "27", default-features = false, features = ["dx12", "wgsl"] }
+windows-capture = "=2.0.0"
+windows = { version = "0.62.2", features = ["Foundation", "Foundation_Collections", "Globalization", "Graphics_Imaging", "Media_Ocr", "Storage_Streams", "Win32_Foundation", "Win32_System_WinRT", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }

@@ -1,0 +1,16 @@
+/target/
+/dist/
+/README.md
+/docs/
+.env
+.env.*
+*.exe
+*.dll
+*.pdb
+*.key
+*.pem
+*.pfx
+*.db
+*.db-*
+settings.json
+*.log
