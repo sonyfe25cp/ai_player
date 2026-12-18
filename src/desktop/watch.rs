@@ -46,7 +46,7 @@ pub(super) struct Watch {
     bars: bool,
     local: bool,
     read_aloud: bool,
-    settings: Settings,
+    pub(super) settings: Settings,
     picture: Option<Picture>,
     pub live: Option<Connection>,
     destination: String,
@@ -171,6 +171,7 @@ impl App {
         };
         match result {
             Ok(live) => {
+                self.reset_voice_consent();
                 self.stop_speech();
                 self.frozen = None;
                 self.texture = None;
@@ -203,31 +204,32 @@ impl App {
         if self.watch.live.take().is_none() {
             return;
         }
+        self.finish_voice_locally();
+        if self.watch.answering {
+            self.finish_question(false);
+        }
         self.watch.ready = false;
         self.watch.sent = 0;
         self.watch.interrupt();
         self.watch.coach = Coach::default();
         self.watch.last = None;
         self.stop_speech();
-        // A transcript started on this connection must never cross over to
-        // the separately configured one-shot provider.
-        if let Some(cancel) = &self.listening_cancel {
-            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
         self.watch.destination.clear();
         self.notice = "已停止在线解说。主动观察已切回本地。".into();
     }
 
     pub(super) fn ask_live(&mut self, question: String) {
         let Some(live) = &self.watch.live else { return };
-        match live.ask(question.clone()) {
+        match live.ask(question) {
             Ok(()) => {
                 self.watch.partial.clear();
                 self.watch.answering = true;
-                self.caption("你", question);
                 self.notice = "正在结合最近画面回答，随时可以继续提问。".into();
             }
-            Err(error) => self.notice = error.to_string(),
+            Err(error) => {
+                self.finish_question(false);
+                self.notice = error.to_string();
+            }
         }
     }
 
@@ -270,6 +272,9 @@ impl App {
                 Event::Final(text) => {
                     self.watch.partial.clear();
                     let answer = std::mem::take(&mut self.watch.answering);
+                    if answer {
+                        self.finish_question(true);
+                    }
                     self.notice = "继续观察中，随时可以插话。".into();
                     let who = if self.watch.timed() {
                         "溪灯  /  定时看图"
@@ -281,6 +286,7 @@ impl App {
                 Event::Quiet => {
                     self.watch.partial.clear();
                     if std::mem::take(&mut self.watch.answering) {
+                        self.finish_question(false);
                         self.notice = "没有得到明确回答。试试打开对应面板再问。".into();
                     }
                 }
@@ -331,11 +337,6 @@ impl App {
         ui.heading("02  ·  模型接入");
         if self.watch.live.is_none() {
             self.model_controls(ui);
-            if self.manual_models() {
-                ui.collapsing("全双工视频解说  /  Realtime", |ui| {
-                    self.manual_realtime(ui)
-                });
-            }
         } else {
             ui.colored_label(ACCENT, &self.watch.destination);
             if self.watch.timed() {
@@ -346,45 +347,5 @@ impl App {
             self.speech,
             egui::Checkbox::new(&mut self.watch.read_aloud, "自动朗读解说和建议"),
         );
-    }
-
-    fn manual_realtime(&mut self, ui: &mut egui::Ui) {
-        ui.label("填写支持图像输入的 Realtime WebSocket。地址和密钥仅本次使用。");
-        let config = &mut self.watch.settings;
-        if ui
-            .add(
-                egui::TextEdit::singleline(&mut config.endpoint)
-                    .desired_width(270.0)
-                    .hint_text("wss://主机/v1/realtime"),
-            )
-            .changed()
-        {
-            config.key.clear();
-        }
-        ui.add(
-            egui::TextEdit::singleline(&mut config.model)
-                .desired_width(270.0)
-                .hint_text("实时模型名"),
-        );
-        ui.add(
-            egui::TextEdit::singleline(&mut config.key)
-                .password(true)
-                .desired_width(270.0)
-                .hint_text("实时 API Key"),
-        );
-        ui.colored_label(
-            ACCENT,
-            "将持续发送完整窗口，含聊天、角色名等。最多约每秒 1 帧，可能持续计费。",
-        );
-        let can_start = !self.busy() && self.watch.has_picture();
-        if ui
-            .add_enabled(can_start, egui::Button::new("同意并开始实时推流"))
-            .clicked()
-        {
-            self.start_online(self.watch.settings.clone(), false, false);
-        }
-        if !self.watch.has_picture() {
-            ui.colored_label(MUTED, "先开始捕捉，核对预览后再连接。");
-        }
     }
 }

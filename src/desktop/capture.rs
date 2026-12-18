@@ -1,3 +1,7 @@
+#[path = "quest_dialog.rs"]
+mod quest_dialog;
+pub use quest_dialog::{DialogAction, QuestDialog};
+
 use anyhow::{Context as _, Result, ensure};
 use azeroth_companion::{
     assistant,
@@ -13,7 +17,7 @@ use std::{
 use windows::{
     Globalization::Language,
     Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap},
-    Media::Ocr::OcrEngine,
+    Media::Ocr::{OcrEngine, OcrResult},
     Storage::Streams::DataWriter,
     Win32::{
         Foundation::HWND,
@@ -71,6 +75,8 @@ pub struct Options {
     pub minimap: [f32; 4],
     pub tracker: [f32; 4],
     pub journal: [f32; 4],
+    pub player: [f32; 4],
+    pub action_bar: [f32; 4],
 }
 
 impl Default for Options {
@@ -82,6 +88,8 @@ impl Default for Options {
             minimap: [0.77, 0.0, 0.23, 0.17],
             tracker: [0.74, 0.16, 0.26, 0.46],
             journal: [0.372, 0.14, 0.165, 0.475],
+            player: [0.0, 0.025, 0.12, 0.112],
+            action_bar: [0.18, 0.88, 0.64, 0.12],
         }
     }
 }
@@ -94,6 +102,8 @@ impl Options {
             |x: f32, y: f32, w: f32, h: f32| [x / 1922.0, y / 1112.0, w / 1922.0, h / 1112.0];
         Self {
             target: region(1268.0, 776.0, 152.0, 48.0),
+            player: region(444.0, 764.0, 220.0, 100.0),
+            action_bar: region(344.0, 984.0, 1232.0, 128.0),
             minimap: region(1723.0, 35.0, 101.0, 16.0),
             tracker: region(1580.0, 302.0, 238.0, 558.0),
             ..Self::default()
@@ -107,6 +117,30 @@ pub struct Snapshot {
     pub result: Recognition,
     pub server: bool,
     pub preview: DynamicImage,
+    pub original: Arc<RgbaImage>,
+    pub frame_size: (u32, u32),
+    pub dialog: Option<QuestDialog>,
+}
+
+// The original and scaled preview always refer to the same WGC sample. Cloning
+// this pair shares the pixel buffers with OCR and the single latest-frame slot.
+#[derive(Clone)]
+pub struct QuestionFrame {
+    pub video: Arc<VideoFrame>,
+    pub original: Arc<RgbaImage>,
+}
+
+impl QuestionFrame {
+    fn new(seq: u64, time: Instant, frame: RgbaImage) -> Self {
+        Self {
+            video: Arc::new(VideoFrame {
+                seq,
+                time,
+                preview: preview(&frame),
+            }),
+            original: Arc::new(frame),
+        }
+    }
 }
 
 pub struct Session {
@@ -153,7 +187,8 @@ struct Feed {
 struct FeedState {
     stopped: bool,
     visible_since: Instant,
-    video: Option<Arc<VideoFrame>>,
+    dialog_since: Option<Instant>,
+    frame: Option<QuestionFrame>,
 }
 
 impl Feed {
@@ -166,7 +201,7 @@ impl Feed {
         if unsafe { IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() } {
             // Invalidate both the displayed frame and in-flight work so a
             // restore cannot re-publish images from before minimization.
-            state.video = None;
+            state.frame = None;
             state.visible_since = Instant::now();
             return None;
         }
@@ -177,14 +212,20 @@ impl Feed {
         self.live().is_some_and(|state| time >= state.visible_since)
     }
 
+    fn wants_dialog(&self, time: Instant) -> bool {
+        self.live().is_some_and(|state| {
+            time >= state.visible_since && state.dialog_since.is_some_and(|start| time >= start)
+        })
+    }
+
     fn video(&self) -> Option<Arc<VideoFrame>> {
-        self.live()?.video.clone()
+        self.live()?.frame.as_ref().map(|frame| frame.video.clone())
     }
 
     fn stop(&self) {
         let mut state = self.state.lock().unwrap();
         state.stopped = true;
-        state.video = None;
+        state.frame = None;
     }
 }
 
@@ -204,7 +245,8 @@ impl Session {
             state: Mutex::new(FeedState {
                 stopped: false,
                 visible_since: Instant::now(),
-                video: None,
+                dialog_since: None,
+                frame: None,
             }),
         });
         let (sender, frames) = mailbox();
@@ -231,22 +273,20 @@ impl Session {
                 if !stream.accepts(time) {
                     continue;
                 }
-                let video = Arc::new(VideoFrame {
-                    seq: index as u64 + 1,
-                    time,
-                    preview: preview(&frame),
-                });
-                {
+                let frame = QuestionFrame::new(index as u64 + 1, time, frame);
+                let previous = {
                     let Some(mut state) = stream.live().filter(|s| time >= s.visible_since) else {
                         continue;
                     };
-                    state.video = Some(video.clone());
-                }
+                    state.frame.replace(frame.clone())
+                };
+                // A large old pixel buffer can be freed without holding the feed lock.
+                drop(previous);
                 // OCR gets the original pixels and the exact matching preview.
                 // Missing OCR support must never shut down the video path.
                 if last_ocr.is_none_or(|last| time.duration_since(last) >= OCR_INTERVAL) {
                     last_ocr = Some(time);
-                    ocr.publish((video, frame));
+                    ocr.publish(frame);
                 }
             }
         });
@@ -272,20 +312,14 @@ impl Session {
                 }
             };
             let mut empty_journal = None;
-            for (video, frame) in samples {
-                if !stream.accepts(video.time) {
+            for sample in samples {
+                let time = sample.video.time;
+                if !stream.accepts(time) {
                     continue;
                 }
-                let result = analyze(
-                    &video,
-                    frame,
-                    &engine,
-                    &options,
-                    &stream,
-                    &mut empty_journal,
-                )
-                .map_err(|error| format!("画面分析失败：{error}"));
-                if stream.accepts(video.time) {
+                let result = analyze(sample, &engine, &options, &stream, &mut empty_journal)
+                    .map_err(|error| format!("画面分析失败：{error}"));
+                if stream.accepts(time) {
                     report(result);
                 }
             }
@@ -303,12 +337,42 @@ impl Session {
             .is_none_or(CaptureControl::is_finished)
     }
 
+    pub fn window_id(&self) -> usize {
+        self.feed.hwnd
+    }
+
+    pub fn set_dialog_ocr(&self, enabled: bool) {
+        let mut state = self.feed.state.lock().unwrap();
+        if enabled {
+            state.dialog_since.get_or_insert_with(Instant::now);
+        } else {
+            state.dialog_since = None;
+        }
+    }
+
     pub fn minimized(&self) -> bool {
         self.feed.live().is_none()
     }
 
     pub fn video(&self) -> Option<Arc<VideoFrame>> {
         self.feed.video()
+    }
+
+    pub fn game_frame(&self) -> Option<(Arc<VideoFrame>, (u32, u32))> {
+        let state = self.feed.live()?;
+        let frame = state.frame.as_ref()?;
+        Some((frame.video.clone(), frame.original.dimensions()))
+    }
+
+    pub fn question_frame(&self) -> Option<QuestionFrame> {
+        self.feed.live()?.frame.clone()
+    }
+
+    // Check again after encoding. A stopped or hidden capture invalidates
+    // earlier work, even after the same window becomes visible again.
+    pub fn question_guard(&self) -> impl Fn(Instant) -> bool + Send + 'static + use<> {
+        let feed = Arc::downgrade(&self.feed);
+        move |time| feed.upgrade().is_some_and(|feed| feed.accepts(time))
     }
 
     pub fn video_source(&self) -> impl Fn() -> Option<Arc<VideoFrame>> + Send + 'static + use<> {
@@ -402,10 +466,10 @@ fn preview(frame: &RgbaImage) -> RgbaImage {
     )
 }
 
-struct Apartment;
+pub(super) struct Apartment;
 
 impl Apartment {
-    fn new() -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         unsafe {
             RoInitialize(RO_INIT_MULTITHREADED)?;
         }
@@ -420,13 +484,16 @@ impl Drop for Apartment {
 }
 
 fn analyze(
-    video: &VideoFrame,
-    frame: RgbaImage,
+    sample: QuestionFrame,
     engine: &OcrEngine,
     options: &Options,
     stream: &Feed,
     empty_journal: &mut Option<Instant>,
 ) -> Result<Snapshot> {
+    let QuestionFrame {
+        video,
+        original: frame,
+    } = sample;
     let time = video.time;
     let mut observation = Observation {
         game: GAME.into(),
@@ -460,7 +527,13 @@ fn analyze(
             .push_str("\n悬赏：黑石氏族\n15/15 黑石勇士");
     }
     observation.tracker = observation.tracker.chars().take(2000).collect();
-    drop(frame);
+    // Never mix the NPC panel with the observation sent to recognition or chat.
+    let frame_size = frame.dimensions();
+    let dialog = if stream.wants_dialog(time) {
+        QuestDialog::read(engine, &frame).ok().flatten()
+    } else {
+        None
+    };
     let remote = (options.server
         && observation.valid()
         && time.elapsed() < Duration::from_secs(5)
@@ -470,12 +543,20 @@ fn analyze(
     .filter(|answer| answer.revision == azeroth_companion::model::REVISION);
     let server = remote.is_some();
     let result = remote.unwrap_or_else(|| recognize(&observation));
+    // When the feed has advanced during OCR, reuse the old preview allocation.
+    let preview = match Arc::try_unwrap(video) {
+        Ok(video) => video.preview,
+        Err(shared) => shared.preview.clone(),
+    };
     Ok(Snapshot {
         time,
         observation,
         result,
         server,
-        preview: DynamicImage::ImageRgba8(video.preview.clone()),
+        preview: DynamicImage::ImageRgba8(preview),
+        original: frame,
+        frame_size,
+        dialog: dialog.filter(|_| stream.wants_dialog(time)),
     })
 }
 
@@ -630,10 +711,21 @@ fn read(
         ((height as f32 * scale) as u32).max(1),
         imageops::FilterType::Triangle,
     );
-    ocr_pixels(engine, crop)
+    let lines = ocr_pixels(engine, crop)?.Lines()?;
+    let mut text = String::new();
+    for line in lines {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&line.Text()?.to_string_lossy());
+        if text.len() >= 8192 {
+            break;
+        }
+    }
+    Ok(text.chars().take(2000).collect())
 }
 
-fn ocr_pixels(engine: &OcrEngine, crop: RgbaImage) -> Result<String> {
+pub(super) fn ocr_pixels(engine: &OcrEngine, crop: RgbaImage) -> Result<OcrResult> {
     let bitmap = SoftwareBitmap::Create(
         BitmapPixelFormat::Bgra8,
         crop.width() as i32,
@@ -647,18 +739,7 @@ fn ocr_pixels(engine: &OcrEngine, crop: RgbaImage) -> Result<String> {
     let writer = DataWriter::new()?;
     writer.WriteBytes(&bgra)?;
     bitmap.CopyFromBuffer(&writer.DetachBuffer()?)?;
-    let lines = engine.RecognizeAsync(&bitmap)?.join()?.Lines()?;
-    let mut text = String::new();
-    for line in lines {
-        if !text.is_empty() {
-            text.push('\n');
-        }
-        text.push_str(&line.Text()?.to_string_lossy());
-        if text.len() >= 8192 {
-            break;
-        }
-    }
-    Ok(text.chars().take(2000).collect())
+    Ok(engine.RecognizeAsync(&bitmap)?.join()?)
 }
 
 #[cfg(test)]
@@ -738,29 +819,111 @@ mod tests {
         assert!(tx.pending.lock().unwrap().is_none());
     }
 
-    #[test]
-    fn closed_window_invalidates_frames_and_reader_does_not_extend_session() {
-        let now = Instant::now();
-        let session = Session {
+    impl Session {
+        pub(in crate::desktop) fn bench_image(&self, image:RgbaImage) {
+            let frame = QuestionFrame::new(2, Instant::now(),image);
+            self.feed.state.lock().unwrap().frame=Some(frame);
+        }
+        pub(in crate::desktop) fn synthetic_video(age: Duration) -> Self {
+            Self::synthetic_image(RgbaImage::new(1, 1), age)
+        }
+
+        pub(in crate::desktop) fn synthetic_image(image: RgbaImage, age: Duration) -> Self {
+            // Only the visibility check uses a real HWND. No capture is started.
+            let hwnd = unsafe { windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow() };
+            mock_session(hwnd.0 as usize, image, age)
+        }
+    }
+
+    fn mock_session(hwnd: usize, image: RgbaImage, age: Duration) -> Session {
+        let mut frame = QuestionFrame::new(1, Instant::now(), image);
+        let now = Instant::now() - age;
+        Arc::get_mut(&mut frame.video).unwrap().time = now;
+        Session {
             control: None,
             feed: Arc::new(Feed {
-                hwnd: 0,
+                hwnd,
                 state: Mutex::new(FeedState {
                     stopped: false,
                     visible_since: now,
-                    video: Some(Arc::new(VideoFrame {
-                        time: now,
-                        seq: 1,
-                        preview: RgbaImage::new(1, 1),
-                    })),
+                    dialog_since: None,
+                    frame: Some(frame),
                 }),
             }),
             latest: Arc::new(Mutex::new(None)),
-        };
+        }
+    }
+
+    #[test]
+    fn questions_share_native_pixels_and_release_the_replaced_frame() {
+        let image = RgbaImage::from_pixel(1600, 900, image::Rgba([10, 20, 30, 255]));
+        let pixels = image.as_raw().as_ptr();
+        let session = Session::synthetic_image(image, Duration::ZERO);
+        let first = session.question_frame().unwrap();
+        let held = first.clone();
+        assert_eq!(first.original.as_raw().as_ptr(), pixels);
+        assert!(Arc::ptr_eq(&first.original, &held.original));
+        assert_eq!(first.video.preview.dimensions(), (1280, 720));
+        assert_eq!(
+            first.video.preview.get_pixel(8, 8),
+            first.original.get_pixel(8, 8)
+        );
+        let (video, size) = session.game_frame().unwrap();
+        assert!(Arc::ptr_eq(&video, &first.video));
+        assert_eq!(size, (1600, 900));
+        let original = Arc::downgrade(&first.original);
+        drop(first);
+        session.feed.state.lock().unwrap().frame =
+            Some(QuestionFrame::new(2, Instant::now(), RgbaImage::new(8, 4)));
+        assert_eq!(session.question_frame().unwrap().video.seq, 2);
+        assert_eq!(held.video.seq, 1);
+        drop(held);
+        // A video-only consumer does not retain the native pixels.
+        assert!(original.upgrade().is_none());
+        assert_eq!(video.seq, 1);
+    }
+
+    #[test]
+    fn question_guard_rejects_previous_visibility_period_and_dropped_session() {
+        let session = Session::synthetic_video(Duration::from_secs(1));
+        let guard = session.question_guard();
+        let frame = session.question_frame().unwrap();
+        assert!(guard(frame.video.time));
+        session.feed.state.lock().unwrap().visible_since = Instant::now();
+        assert!(!guard(frame.video.time));
+        assert!(guard(Instant::now()));
+        let weak = Arc::downgrade(&session.feed);
+        drop(session);
+        assert!(weak.upgrade().is_none());
+        assert!(!guard(Instant::now()));
+    }
+
+    #[test]
+    fn dialog_ocr_is_opt_in_and_polling_does_not_reset_its_start_time() {
+        let session = mock_session(0, RgbaImage::new(1, 1), Duration::ZERO);
+        let since = || session.feed.state.lock().unwrap().dialog_since;
+        assert_eq!(since(), None);
+        let before = Instant::now();
+        session.set_dialog_ocr(true);
+        let enabled = since().unwrap();
+        assert!(enabled >= before);
+        session.set_dialog_ocr(true);
+        assert_eq!(since(), Some(enabled));
+        session.set_dialog_ocr(false);
+        assert_eq!(since(), None);
+    }
+
+    #[test]
+    fn closed_window_invalidates_frames_and_reader_does_not_extend_session() {
+        let session = mock_session(0, RgbaImage::new(1, 1), Duration::ZERO);
         let reader = session.video_source();
+        let guard = session.question_guard();
         let weak = Arc::downgrade(&session.feed);
         assert!(session.video().is_none());
-        assert!(session.feed.state.lock().unwrap().video.is_none());
+        assert!(session.game_frame().is_none());
+        assert!(session.question_frame().is_none());
+        assert!(!guard(Instant::now()));
+        assert!(session.feed.state.lock().unwrap().frame.is_none());
         drop(session);
         assert!(weak.upgrade().is_none());
         assert!(reader().is_none());

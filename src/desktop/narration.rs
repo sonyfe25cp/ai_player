@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{BufRead, BufReader},
-    sync::atomic::AtomicBool,
+    sync::{Arc, atomic::AtomicBool},
     thread,
 };
 
@@ -45,10 +45,10 @@ impl Preferences {
         let mut prefs = bytes
             .and_then(|b| serde_json::from_slice(b).ok())
             .unwrap_or_else(|| Self {
-                engine: if edge_installed {
-                    Engine::Edge
-                } else if installed {
+                engine: if installed {
                     Engine::Qwen
+                } else if edge_installed {
+                    Engine::Edge
                 } else {
                     Engine::Windows
                 },
@@ -92,6 +92,7 @@ pub(super) struct Narrator {
     consent: bool,
     installed: bool,
     edge_installed: bool,
+    resident: Option<Arc<qwen::Resident>>,
     installing: bool,
     pub previewing: bool,
     pub progress: String,
@@ -102,7 +103,7 @@ pub(super) enum Speaker {
     Desktop(&'static str),
     Windows(String),
     Edge(String),
-    Qwen(String, usize),
+    Qwen(String, usize, Option<Arc<qwen::Resident>>),
     Doubao { speaker: String, key: String },
 }
 
@@ -116,7 +117,9 @@ impl Speaker {
                 let wav = system_voice::synthesize(&id, &text, cancel)?;
                 audio::play_wav(&wav, cancel)
             }
-            Self::Qwen(speaker, style) => qwen::speak(&speaker, style, &text, cancel),
+            Self::Qwen(speaker, style, resident) => {
+                qwen::speak(&speaker, style, resident.as_deref(), &text, cancel)
+            }
             Self::Doubao { speaker, key } => {
                 let pcm = doubao::synthesize(&key, &speaker, &text, cancel)?;
                 audio::play_pcm(&pcm, 24_000, cancel)
@@ -161,6 +164,15 @@ fn display_name(voice: &system_voice::Voice) -> String {
 }
 
 impl Narrator {
+    #[cfg(test)]
+    pub(super) fn bench_select(&mut self,local:bool,ctx:&egui::Context) -> bool{
+        assert!(self.prefs.allow_edge && self.edge_installed && self.installed);
+        self.prefs.engine=if local {Engine::Qwen} else {Engine::Edge};
+        self.prefs.qwen="serena".into();
+        self.prefs.style=0;
+        self.prepare(ctx,true);
+        !local || self.resident.as_ref().is_some_and(|r| r.status().contains("已预热"))
+    }
     pub fn new() -> Self {
         let installed = qwen::installed();
         let edge_installed = edge::installed();
@@ -172,6 +184,7 @@ impl Narrator {
             consent: false,
             installed,
             edge_installed,
+            resident: None,
             installing: false,
             progress: String::new(),
             window: false,
@@ -186,6 +199,23 @@ impl Narrator {
                 self.scan_error = None;
             }
             Err(err) => self.scan_error = Some(err.to_string()),
+        }
+    }
+
+    pub(super) fn prepare(&mut self, ctx: &egui::Context, enabled: bool) {
+        if !enabled || self.active() != Engine::Qwen {
+            self.resident = None;
+        } else if !self
+            .resident
+            .as_ref()
+            .is_some_and(|r| r.matches(&self.prefs.qwen, self.prefs.style))
+        {
+            self.resident = None;
+            self.resident = Some(qwen::Resident::prepare(
+                &self.prefs.qwen,
+                self.prefs.style,
+                ctx,
+            ));
         }
     }
 
@@ -233,7 +263,11 @@ impl Narrator {
                 speaker: self.prefs.doubao.clone(),
                 key: self.key.clone(),
             },
-            Engine::Qwen => Speaker::Qwen(self.prefs.qwen.clone(), self.prefs.style),
+            Engine::Qwen => Speaker::Qwen(
+                self.prefs.qwen.clone(),
+                self.prefs.style,
+                self.resident.clone(),
+            ),
             Engine::Windows => match self.windows_voice(lang) {
                 Some(v) => Speaker::Windows(v.id.clone()),
                 None => Speaker::Desktop(lang),
@@ -467,7 +501,12 @@ impl App {
                             }
                         });
                 });
-                ui.colored_label(MUTED, "千问 1.7B  ·  本机合成，无需联网");
+                ui.colored_label(MUTED, "千问 1.7B  ·  本机流式合成，无需联网");
+                if let Some(resident) = &n.resident {
+                    ui.colored_label(MUTED, resident.status()).on_hover_text(
+                        "开启播报并选择千问时保留模型，关闭播报、换用其他引擎或退出溪灯即可释放。",
+                    );
+                }
             }
             engine @ (Engine::Qwen | Engine::Edge) => {
                 let (button, hint) = if engine == Engine::Qwen {
@@ -525,7 +564,7 @@ impl App {
         } else if was_ready != n.ready() || (preview && n.previewing) {
             self.stop_speech();
         } else if preview {
-            self.start_speech(ui.ctx(), None);
+            self.start_speech(ui.ctx(), None, None);
         }
     }
 }
@@ -538,6 +577,8 @@ mod tests {
     fn online_preview_is_limited_to_the_sample_until_opt_in() -> Result<()> {
         let mut n = Narrator::new();
         n.prefs = Preferences::restore(None, true, true);
+        assert!(n.prefs.engine == Engine::Qwen);
+        n.prefs.engine = Engine::Edge;
         n.edge_installed = true;
         n.installed = true;
         n.prefs.edge = edge::VOICES[1].0.to_owned();
@@ -588,6 +629,7 @@ mod tests {
     fn picker_is_in_view_and_shows_the_preferred_voice_on_small_windows() {
         let mut app = App::new();
         app.narrator.edge_installed = true;
+        app.narrator.installed = true;
         app.narrator.prefs = Preferences::restore(None, true, true);
         app.narrator.window = true;
         let ctx = egui::Context::default();
@@ -620,7 +662,7 @@ mod tests {
                     .collect();
             }
             assert!(labels.iter().any(|s| s.starts_with("播音音色    ")));
-            assert!(labels.iter().any(|s| s.contains("晓晓")));
+            assert!(labels.iter().any(|s| s.contains("苏瑶")));
             assert!(labels.iter().any(|s| s == "试听"));
         }
     }

@@ -1,6 +1,7 @@
 //! Shared WASAPI setup and interruptible playback of mono 16-bit PCM.
 use anyhow::{Context, Result, bail, ensure};
 use std::{
+    cell::RefCell,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, RecvTimeoutError},
@@ -20,6 +21,104 @@ use windows::Win32::{
         CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
     },
 };
+
+type OnsetReport = Box<dyn FnOnce(Instant)>;
+
+thread_local! {
+    static ONSET: RefCell<Option<OnsetReport>> = const { RefCell::new(None) };
+}
+
+/// Observe at most one audible onset on this playback thread. A canceled,
+/// failed or silent utterance must not leave a callback for the next one.
+pub(super) fn with_onset<T>(report: impl FnOnce(Instant) + 'static, play: impl FnOnce() -> T) -> T {
+    struct Restore(Option<OnsetReport>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            drop(ONSET.replace(self.0.take()));
+        }
+    }
+    let _restore = Restore(ONSET.replace(Some(Box::new(report))));
+    play()
+}
+
+struct Onset {
+    rate: u32,
+    submitted: u64,
+    energy: u64,
+    // Absolute index and earliest possible playback time of the first sample
+    // of magnitude >= 80 in this 10 ms window. A window may span packets.
+    first: Option<(u64, Instant)>,
+    consumed_at: Option<Instant>,
+    voiced: bool,
+}
+
+impl Onset {
+    fn for_thread(rate: u32) -> Option<Self> {
+        ONSET.with_borrow(|report| {
+            report.as_ref().map(|_| Self {
+                rate,
+                submitted: 0,
+                energy: 0,
+                first: None,
+                consumed_at: None,
+                voiced: false,
+            })
+        })
+    }
+
+    // Called only after ReleaseBuffer and a successful Start. Energy can
+    // reach the threshold early: the rest of the window cannot reduce it.
+    fn submit(&mut self, pcm: &[u8], now: Instant) {
+        let base = self.submitted;
+        self.submitted += (pcm.len() / 2) as u64;
+        if self.voiced {
+            return;
+        }
+        let window = u64::from(self.rate.div_ceil(100));
+        for (i, bytes) in pcm.chunks_exact(2).enumerate() {
+            let frame = base + i as u64;
+            let amplitude = u64::from(i16::from_le_bytes([bytes[0], bytes[1]]).unsigned_abs());
+            if amplitude >= 80 {
+                self.first.get_or_insert((frame, now));
+            }
+            self.energy += amplitude * amplitude;
+            if self.energy >= window * 80 * 80 {
+                self.voiced = true;
+                break;
+            }
+            if (frame + 1).is_multiple_of(window) {
+                self.energy = 0;
+                self.first = None;
+                self.consumed_at = None;
+            }
+        }
+    }
+
+    // Padding is in client frames. Backdate from the observed render cursor,
+    // never from synthesis completion or a predicted queue drain. This measures
+    // consumption by the shared audio engine, not physical speaker latency.
+    fn observe(&mut self, queued: u32, now: Instant) -> Option<Instant> {
+        let (frame, earliest) = self.first?;
+        let consumed = self.submitted.checked_sub(u64::from(queued))?;
+        if consumed <= frame {
+            return None;
+        }
+        let lag = Duration::from_secs_f64((consumed - frame) as f64 / f64::from(self.rate));
+        let at = *self
+            .consumed_at
+            .get_or_insert_with(|| now.checked_sub(lag).unwrap_or(earliest).max(earliest));
+        self.voiced.then_some(at)
+    }
+}
+
+fn report_consumption(onset: &mut Option<Onset>, queued: u32, now: Instant) {
+    if let Some(at) = onset.as_mut().and_then(|state| state.observe(queued, now)) {
+        *onset = None;
+        if let Some(report) = ONSET.take() {
+            report(at);
+        }
+    }
+}
 
 pub(super) struct Apartment;
 
@@ -80,7 +179,7 @@ impl Drop for Running<'_> {
 
 pub(super) fn play_pcm(pcm: &[u8], rate: u32, cancel: &AtomicBool) -> Result<()> {
     let mut packet = Some(pcm);
-    play(|| Ok(packet.take()), rate, cancel)
+    play(|_| Ok(packet.take()), rate, cancel)
 }
 
 /// Each packet contains whole mono samples. Dropping all senders ends the stream.
@@ -89,7 +188,7 @@ pub(super) fn play_stream(
     rate: u32,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    let receive = || {
+    let receive = |poll: &mut dyn FnMut() -> Result<()>| {
         let start = Instant::now();
         loop {
             ensure!(!cancel.load(Ordering::Relaxed), "语音已取消");
@@ -97,10 +196,10 @@ pub(super) fn play_stream(
                 start.elapsed() < Duration::from_secs(30),
                 "等待语音数据超时"
             );
-            match packets.recv_timeout(Duration::from_millis(20)) {
+            match packets.recv_timeout(Duration::from_millis(10)) {
                 Ok(packet) => return Ok(Some(packet)),
                 Err(RecvTimeoutError::Disconnected) => return Ok(None),
-                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Timeout) => poll()?,
             }
         }
     };
@@ -108,15 +207,15 @@ pub(super) fn play_stream(
 }
 
 fn play<P: AsRef<[u8]>>(
-    mut next: impl FnMut() -> Result<Option<P>>,
+    mut next: impl FnMut(&mut dyn FnMut() -> Result<()>) -> Result<Option<P>>,
     rate: u32,
     cancel: &AtomicBool,
 ) -> Result<()> {
     ensure!(!cancel.load(Ordering::Relaxed), "语音已取消");
     ensure!((8_000..=96_000).contains(&rate), "语音采样率异常");
     let mut remaining = 180 * rate as usize * 2;
-    let mut read_packet = || -> Result<_> {
-        let packet = next()?;
+    let mut read_packet = |poll: &mut dyn FnMut() -> Result<()>| -> Result<_> {
+        let packet = next(poll)?;
         if let Some(data) = &packet {
             let len = data.as_ref().len();
             ensure!(
@@ -127,7 +226,7 @@ fn play<P: AsRef<[u8]>>(
         }
         Ok(packet)
     };
-    let mut packet = read_packet()?;
+    let mut packet = read_packet(&mut || Ok(()))?;
     ensure!(packet.is_some(), "未收到可播放的语音");
     let mut offset = 0;
     let _apartment = Apartment::init()?;
@@ -138,6 +237,8 @@ fn play<P: AsRef<[u8]>>(
     let capacity = unsafe { client.GetBufferSize() }.context("无法获取音频缓冲区大小")?;
     ensure!(capacity > 0, "播放设备缓冲区为空");
     let mut running = None;
+    let mut onset = Onset::for_thread(rate);
+    let padding = || unsafe { client.GetCurrentPadding() }.context("播放设备已断开或不可用");
     let mut progress = Instant::now();
     loop {
         ensure!(!cancel.load(Ordering::Relaxed), "语音已取消");
@@ -145,7 +246,8 @@ fn play<P: AsRef<[u8]>>(
             progress.elapsed() < Duration::from_secs(3),
             "设备播放超时，请检查音频输出"
         );
-        let queued = unsafe { client.GetCurrentPadding() }.context("播放设备已断开或不可用")?;
+        let queued = padding()?;
+        report_consumption(&mut onset, queued, Instant::now());
         if packet.is_none() && queued == 0 {
             return Ok(());
         }
@@ -168,8 +270,18 @@ fn play<P: AsRef<[u8]>>(
                 unsafe { client.Start() }.context("无法开始播放，请检查默认播放设备")?;
                 running = Some(Running(&client));
             }
+            if let Some(state) = &mut onset {
+                state.submit(&pcm[..bytes], Instant::now());
+            }
             if bytes == pcm.len() {
-                packet = read_packet()?;
+                // A slow producer must not delay the first render observation
+                // until the next packet or EOF, possibly seconds later.
+                packet = read_packet(&mut || {
+                    if onset.is_some() && !cancel.load(Ordering::Relaxed) {
+                        report_consumption(&mut onset, padding()?, Instant::now());
+                    }
+                    Ok(())
+                })?;
                 offset = 0;
             } else {
                 offset += bytes;
@@ -219,6 +331,94 @@ pub(super) fn play_wav(wav: &[u8], cancel: &AtomicBool) -> Result<()> {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn onset_requires_actual_consumption_past_leading_silence() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let (tx, rx) = mpsc::channel();
+        with_onset(
+            move |time| tx.send(time).unwrap(),
+            || {
+                let mut onset = Onset::for_thread(16_000);
+                let state = onset.as_mut().unwrap();
+                state.submit(&[0; 2 * 1280], start); // 80 ms
+                state.submit(&(-200_i16).to_le_bytes().repeat(320), start);
+                report_consumption(&mut onset, 1600, at(10));
+                report_consumption(&mut onset, 320, at(80));
+                assert!(rx.try_recv().is_err());
+                report_consumption(&mut onset, 160, at(90));
+                assert_eq!(rx.try_recv().unwrap(), at(80));
+                report_consumption(&mut onset, 0, at(100));
+                assert!(rx.try_recv().is_err());
+                assert!(Onset::for_thread(16_000).is_none());
+            },
+        );
+    }
+
+    #[test]
+    fn onset_combines_packets_and_preserves_an_earlier_render_observation() {
+        let start = Instant::now();
+        let (tx, rx) = mpsc::channel();
+        with_onset(
+            move |time| tx.send(time).unwrap(),
+            || {
+                let mut onset = Onset::for_thread(24_000);
+                // Half of a 10 ms window has reached the engine but cannot yet
+                // meet the energy threshold. Simulate a stalled TTS producer.
+                onset
+                    .as_mut()
+                    .unwrap()
+                    .submit(&80_i16.to_le_bytes().repeat(120), start);
+                report_consumption(&mut onset, 0, start + Duration::from_millis(5));
+                assert!(rx.try_recv().is_err());
+                let later = start + Duration::from_secs(2);
+                onset
+                    .as_mut()
+                    .unwrap()
+                    .submit(&80_i16.to_le_bytes().repeat(120), later);
+                report_consumption(&mut onset, 120, later);
+                assert_eq!(rx.try_recv().unwrap(), start);
+            },
+        );
+    }
+
+    #[test]
+    fn onset_scope_ignores_noise_and_restores_the_previous_thread_callback() {
+        let start = Instant::now();
+        let (tx, rx) = mpsc::channel();
+        let result = with_onset(
+            move |time| tx.send(time).unwrap(),
+            || {
+                with_onset(
+                    |_| panic!("silence must not trigger onset"),
+                    || {
+                        let mut state = Onset::for_thread(16_000);
+                        state
+                            .as_mut()
+                            .unwrap()
+                            .submit(&79_i16.to_le_bytes().repeat(320), start);
+                        report_consumption(&mut state, 0, start + Duration::from_millis(20));
+                    },
+                );
+                assert!(
+                    thread::spawn(|| Onset::for_thread(16_000).is_none())
+                        .join()
+                        .unwrap()
+                );
+                let mut state = Onset::for_thread(16_000);
+                state
+                    .as_mut()
+                    .unwrap()
+                    .submit(&i16::MIN.to_le_bytes().repeat(160), start);
+                report_consumption(&mut state, 0, start);
+                assert_eq!(rx.try_recv().unwrap(), start);
+                42
+            },
+        );
+        assert_eq!(result, 42);
+        assert!(Onset::for_thread(16_000).is_none());
+    }
 
     #[test]
     fn invalid_audio_is_rejected_before_opening_a_device() {

@@ -19,11 +19,14 @@ use tokio::{
     time::{MissedTickBehavior, interval, timeout},
 };
 use tokio_tungstenite::{
-    connect_async_with_config,
+    MaybeTlsStream, WebSocketStream, connect_async_with_config,
     tungstenite::{
         Error, Message, client::IntoClientRequest, http::Request, protocol::WebSocketConfig,
     },
 };
+
+mod probe;
+pub use probe::probe_frames;
 
 pub struct VideoFrame {
     pub time: Instant,
@@ -185,12 +188,9 @@ fn request(settings: &Settings) -> Result<Request<()>> {
     Ok(req)
 }
 
-async fn connect(
-    request: Request<()>,
-    source: impl Fn() -> Option<Arc<VideoFrame>>,
-    commands: watch::Receiver<Directive>,
-    events: &Events,
-) -> Result<()> {
+type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn open_socket(request: Request<()>) -> Result<Socket> {
     let config = WebSocketConfig::default()
         .max_frame_size(Some(4 << 20))
         .max_message_size(Some(4 << 20));
@@ -201,12 +201,28 @@ async fn connect(
     .await
     .context("实时连接超时")?
     .map_err(|error| match error {
+        Error::Http(response) if matches!(response.status().as_u16(), 404 | 405 | 501) => {
+            crate::assistant::vision_probe::unsupported().context(format!(
+                "当前地址未提供 Realtime 接口（HTTP {}）",
+                response.status().as_u16()
+            ))
+        }
         Error::Http(response) => anyhow::anyhow!(
             "实时握手失败 HTTP {}，请检查地址、权限和余额",
             response.status().as_u16()
         ),
         _ => anyhow::anyhow!("无法连接实时模型，请检查网络、证书和地址"),
     })?;
+    Ok(socket)
+}
+
+async fn connect(
+    request: Request<()>,
+    source: impl Fn() -> Option<Arc<VideoFrame>>,
+    commands: watch::Receiver<Directive>,
+    events: &Events,
+) -> Result<()> {
+    let socket = open_socket(request).await?;
     let (mut sink, stream) = socket.split();
     // The reader remains pollable even during a slow socket write. Fail closed
     // instead of building up old frames if the network cannot keep up.
@@ -316,15 +332,19 @@ impl<'a> Session<'a> {
             .map_err(|_| anyhow::anyhow!("实时连接拥堵，已停止推流"))
     }
 
+    fn configure(&self, instructions: &str) -> Result<()> {
+        self.send(json!({"type":"session.update","session":{
+            "type":"realtime", "instructions":instructions, "output_modalities":["text"]
+        }}))
+    }
+
     async fn drive(
         &mut self,
         mut stream: impl futures_util::Stream<Item = Result<Message, Error>> + Unpin,
         source: impl Fn() -> Option<Arc<VideoFrame>>,
         mut commands: watch::Receiver<Directive>,
     ) -> Result<()> {
-        self.send(json!({"type":"session.update","session":{
-            "type":"realtime", "instructions":INSTRUCTIONS, "output_modalities":["text"]
-        }}))?;
+        self.configure(INSTRUCTIONS)?;
         let mut tick = interval(Duration::from_millis(100));
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut sample_at = Instant::now();

@@ -32,34 +32,6 @@ $format = [System.Speech.AudioFormat.SpeechAudioFormatInfo]::new(
 )
 "#;
 
-const RECOGNIZERS: &str = r#"
-[System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers() |
-  ForEach-Object { [Console]::WriteLine($_.Culture.Name) }
-"#;
-
-const TRANSCRIBE: &str = r#"
-$stream = [IO.MemoryStream]::new()
-$recognizer = $null
-try {
-  [Console]::OpenStandardInput().CopyTo($stream)
-  $stream.Position = 0
-  $pack = [System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers() |
-    Where-Object { $_.Culture.Name -eq $lang } | Select-Object -First 1
-  if (-not $pack) { exit 4 }
-  $recognizer = [System.Speech.Recognition.SpeechRecognitionEngine]::new($pack)
-  $recognizer.SetInputToAudioStream($stream, $format)
-  $recognizer.LoadGrammar([System.Speech.Recognition.DictationGrammar]::new())
-  $recognizer.EndSilenceTimeout = [TimeSpan]::FromMilliseconds(700)
-  $result = $recognizer.Recognize([TimeSpan]::FromSeconds(5))
-  if (-not $result -or [string]::IsNullOrWhiteSpace($result.Text)) { exit 5 }
-  if ($result.Confidence -lt 0.35) { exit 6 }
-  [Console]::WriteLine($result.Text)
-} finally {
-  if ($recognizer) { $recognizer.Dispose() }
-  $stream.Dispose()
-}
-"#;
-
 const SPEAK: &str = r#"
 [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
 $synth = [System.Speech.Synthesis.SpeechSynthesizer]::new()
@@ -80,7 +52,7 @@ try {
   if (-not $voice) { exit 3 }
   $synth.SelectVoice($voice.VoiceInfo.Name)
   $synth.SetOutputToAudioStream($stream, $format)
-  $synth.Speak('你好，请问这个任务下一步怎么做？')
+  $synth.Speak($env:XIDENG_VOICE_SAMPLE)
   $synth.SetOutputToNull()
   $stream.Position = 0
   $stream.CopyTo([Console]::OpenStandardOutput())
@@ -112,55 +84,23 @@ pub(super) fn command(script: &str, language: &str) -> Command {
     command
 }
 
-pub fn recognizers() -> Result<Vec<String>> {
-    let bytes = run(
-        command(&[SETUP, RECOGNIZERS].concat(), ""),
-        None,
-        &AtomicBool::new(false),
-        10,
-        "查询识别语言",
-    )?;
-    let mut languages: Vec<_> = String::from_utf8_lossy(&bytes)
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_owned)
-        .collect();
-    languages.sort();
-    languages.dedup();
-    Ok(languages)
+// Recoverable silence or unintelligible audio. Device faults require attention.
+#[derive(Debug)]
+pub(super) struct UnclearSpeech(pub &'static str);
+
+impl std::fmt::Display for UnclearSpeech {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
 }
 
-/// Transcribe a single utterance of 16 kHz mono PCM, without opening a device.
-pub fn transcribe(samples: &[i16], language: &str, cancel: &AtomicBool) -> Result<String> {
-    ensure!(!cancel.load(Ordering::Relaxed), "语音已取消");
-    ensure!(!samples.is_empty(), "没有收到语音，请再说一次");
-    let pcm: Vec<_> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-    let bytes = run(
-        command(&[SETUP, TRANSCRIBE].concat(), language),
-        Some(&pcm),
-        cancel,
-        15,
-        "语音转写",
-    )?;
-    let text = String::from_utf8_lossy(&bytes)
-        .trim()
-        .chars()
-        .take(500)
-        .collect::<String>();
-    ensure!(!text.is_empty(), "没有识别出语音，请再说一次");
-    Ok(text)
-}
+impl std::error::Error for UnclearSpeech {}
 
-pub(super) fn synthetic_sample() -> Result<Vec<i16>> {
+pub(super) fn synthetic_sample(text: &str) -> Result<Vec<i16>> {
     let cancel = AtomicBool::new(false);
-    let bytes = run(
-        command(&[SETUP, SYNTHESIZE_SAMPLE].concat(), "zh-CN"),
-        None,
-        &cancel,
-        15,
-        "合成测试语音",
-    )?;
+    let mut synth = command(&[SETUP, SYNTHESIZE_SAMPLE].concat(), "zh-CN");
+    synth.env("XIDENG_VOICE_SAMPLE", text);
+    let bytes = run(synth, None, &cancel, 15, "合成测试语音")?;
     ensure!(
         !bytes.is_empty() && bytes.len().is_multiple_of(2),
         "合成测试语音的 PCM 格式无效"
@@ -199,9 +139,6 @@ fn run(
             Some(0) => Ok(()),
             Some(2) => bail!("本机缺少 Windows 桌面语音组件 System.Speech"),
             Some(3) => bail!("未安装所选语言的 Windows 桌面语音合成包"),
-            Some(4) => bail!("未安装所选语言的 Windows 桌面语音识别包"),
-            Some(5) => bail!("没有识别出语音，请再说一次"),
-            Some(6) => bail!("语音识别置信度过低，请靠近麦克风重说或改用文字"),
             _ => bail!("{operation}失败，请检查 Windows 桌面语音组件"),
         },
         |stdout| {
@@ -341,12 +278,5 @@ mod tests {
         });
         assert!(err.to_string().contains("取消"));
         assert!(started.elapsed() < Duration::from_secs(5));
-    }
-
-    #[test]
-    fn transcription_rejects_empty_or_cancelled_audio_before_spawning() {
-        assert!(transcribe(&[], "zh-CN", &AtomicBool::new(false)).is_err());
-        let err = transcribe(&[1, 2], "zh-CN", &AtomicBool::new(true)).unwrap_err();
-        assert!(err.to_string().contains("取消"));
     }
 }

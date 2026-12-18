@@ -1,17 +1,20 @@
-//! Local Qwen3-TTS 1.7B CustomVoice. The child reads one utterance from
-//! stdin, writes a live WAV to stdout and releases its GPU memory on exit.
-use super::{audio, settings_path, voice};
-use anyhow::{Context, Result, ensure};
+//! One private Qwen3-TTS worker per selected voice and style. No listening
+//! sockets or temporary audio files. The GUI never waits on model loading.
+mod process;
+use super::{audio, egui, settings_path, voice};
+use anyhow::{Context, Result, bail, ensure};
 use std::{
     io::Read,
     os::windows::process::CommandExt,
     path::PathBuf,
     process::{Command, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, TryLockError,
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc,
     },
     thread,
+    time::{Duration, Instant},
 };
 
 const TALKER: &str = "qwen-talker-1.7b-customvoice-Q4_K_M.gguf";
@@ -66,13 +69,7 @@ pub(super) fn installed() -> bool {
     })
 }
 
-fn generate(
-    speaker: &str,
-    style: usize,
-    text: &str,
-    cancel: &AtomicBool,
-    packets: mpsc::SyncSender<Vec<u8>>,
-) -> Result<()> {
+fn command(speaker: &str, style: usize) -> Result<Command> {
     ensure!(
         VOICES.iter().any(|v| v.0 == speaker),
         "请选择有效的千问音色"
@@ -94,7 +91,8 @@ fn generate(
             "--instruct",
             instruction,
             "--codec-chunk-dur",
-            "0.8",
+            "0.32",
+            "--stream-by-line",
             "--format",
             "wav16",
             "--seed",
@@ -105,6 +103,22 @@ fn generate(
         .creation_flags(0x08000000)
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    Ok(command)
+}
+
+fn line(text: &str) -> String {
+    text.replace(['\r', '\n', '\0'], " ").trim().to_owned()
+}
+
+fn generate(
+    speaker: &str,
+    style: usize,
+    text: &str,
+    cancel: &AtomicBool,
+    packets: mpsc::SyncSender<Vec<u8>>,
+) -> Result<()> {
+    let command = command(speaker, style)?;
+    let text = line(text);
     voice::run_stream(
         command,
         Some(text.as_bytes()),
@@ -131,13 +145,7 @@ fn read_stream(
     // RIFF and data chunks. Read until EOF, never allocate by either size.
     let mut header = [0; 44];
     source.read_exact(&mut header).context("未收到千问语音")?;
-    ensure!(
-        header.starts_with(b"RIFF")
-            && &header[8..24] == b"WAVEfmt \x10\0\0\0\x01\0\x01\0"
-            && header[24..28] == 24_000_u32.to_le_bytes()
-            && &header[32..40] == b"\x02\0\x10\0data",
-        "千问音频格式错误"
-    );
+    ensure!(valid_header(&header), "千问音频格式错误");
     let mut total = 0;
     let mut buf = [0; 8192];
     loop {
@@ -161,10 +169,150 @@ fn read_stream(
     }
 }
 
-pub(super) fn speak(speaker: &str, style: usize, text: &str, cancel: &AtomicBool) -> Result<()> {
+fn valid_header(header: &[u8; 44]) -> bool {
+    header.starts_with(b"RIFF")
+        && &header[8..24] == b"WAVEfmt \x10\0\0\0\x01\0\x01\0"
+        && header[24..28] == 24_000_u32.to_le_bytes()
+        && &header[32..40] == b"\x02\0\x10\0data"
+}
+
+const WARMING: u8 = 0;
+const READY: u8 = 1;
+const STOPPED: u8 = 2;
+const INTERRUPTED: u8 = 3;
+
+struct Shared {
+    process: Mutex<Option<process::Process>>,
+    state: AtomicU8,
+    stop: AtomicBool,
+}
+
+pub(super) struct Resident {
+    speaker: String,
+    style: usize,
+    shared: Arc<Shared>,
+}
+
+impl Resident {
+    pub(super) fn prepare(speaker: &str, style: usize, ctx: &egui::Context) -> Arc<Self> {
+        let shared = Arc::new(Shared {
+            process: Mutex::new(None),
+            state: AtomicU8::new(WARMING),
+            stop: AtomicBool::new(false),
+        });
+        let current = Arc::new(Self {
+            speaker: speaker.into(),
+            style,
+            shared: shared.clone(),
+        });
+        let speaker = speaker.to_owned();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            // Run the whole first inference, including the codec and its tail.
+            // Warming with an empty prompt would only load the model weights.
+            let warmed = (|| -> Result<process::Process> {
+                let mut process = process::Process::spawn(&speaker, style)?;
+                process.generate("你好。", &shared.stop, |_| Ok(()))?;
+                Ok(process)
+            })();
+            let ready = warmed.is_ok();
+            if let Ok(mut slot) = shared.process.lock() {
+                *slot = warmed.ok();
+            }
+            shared
+                .state
+                .store(if ready { READY } else { STOPPED }, Ordering::Release);
+            ctx.request_repaint();
+        });
+        current
+    }
+
+    pub(super) fn matches(&self, speaker: &str, style: usize) -> bool {
+        self.speaker == speaker && self.style == style
+            && self.shared.state.load(Ordering::Acquire) != INTERRUPTED
+    }
+
+    pub(super) fn status(&self) -> &'static str {
+        match self.shared.state.load(Ordering::Acquire) {
+            READY => "本机千问已预热",
+            WARMING => "正在预热本机千问…",
+            _ => "千问将在下次播报时重新加载",
+        }
+    }
+
+    pub(super) fn stream(
+        &self,
+        text: &str,
+        cancel: &AtomicBool,
+        packets: mpsc::SyncSender<Vec<u8>>,
+    ) -> Result<()> {
+        let start = Instant::now();
+        let mut slot = loop {
+            ensure!(!cancel.load(Ordering::Relaxed), "语音已取消");
+            ensure!(start.elapsed() < Duration::from_secs(25), "千问预热超时");
+            if self.shared.state.load(Ordering::Acquire) != WARMING {
+                match self.shared.process.try_lock() {
+                    Ok(lock) => break lock,
+                    Err(TryLockError::Poisoned(_)) => bail!("千问预热进程异常"),
+                    Err(TryLockError::WouldBlock) => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        let text = line(text);
+        ensure!(!text.is_empty(), "朗读内容为空");
+        let mut emitted = false;
+        let result = (|| -> Result<()> {
+            if !slot.as_mut().is_some_and(process::Process::alive) {
+                *slot = Some(process::Process::spawn(&self.speaker, self.style)?);
+            }
+            slot.as_mut()
+                .context("千问未就绪")?
+                .generate(&text, cancel, |pcm| {
+                    packets
+                        .send(pcm)
+                        .map_err(|_| anyhow::anyhow!("播放已停止"))?;
+                    emitted = true;
+                    Ok(())
+                })
+        })();
+        if result.is_err() {
+            // A cancelled sentence can leave a partial WAV in either pipe.
+            // Never give the next request the old process in that situation.
+            *slot = None;
+            let cancelled = cancel.load(Ordering::Relaxed);
+            self.shared.state.store(if cancelled { INTERRUPTED } else { STOPPED }, Ordering::Release);
+            if !emitted && !cancelled {
+                return generate(&self.speaker, self.style, &text, cancel, packets);
+            }
+        } else {
+            self.shared.state.store(READY, Ordering::Release);
+        }
+        result
+    }
+}
+
+impl Drop for Resident {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+pub(super) fn speak(
+    speaker: &str,
+    style: usize,
+    resident: Option<&Resident>,
+    text: &str,
+    cancel: &AtomicBool,
+) -> Result<()> {
     let (tx, rx) = mpsc::sync_channel(16);
     thread::scope(|scope| {
-        let generator = scope.spawn(move || generate(speaker, style, text, cancel, tx));
+        let generator = scope.spawn(
+            move || match resident.filter(|r| r.matches(speaker, style)) {
+                Some(r) => r.stream(text, cancel, tx),
+                None => generate(speaker, style, text, cancel, tx),
+            },
+        );
         let played = audio::play_stream(rx, 24_000, cancel);
         if played.is_err() && !generator.is_finished() {
             cancel.store(true, Ordering::Relaxed);

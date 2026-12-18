@@ -1,15 +1,19 @@
-//! Metering never buffers or transcribes speech. Only an explicit question
-//! produces a bounded in-memory utterance for the local Windows recognizer.
+//! Metering never buffers or transcribes speech. Automatic and single-shot
+//! input use bounded in-memory utterances and an in-memory SenseVoice recognizer.
 use super::{
     ACCENT, App, Event, MUTED, Mood, egui, join_voice,
     microphone::{self, Device},
+    sensevoice::{self, Decoder},
     system_voice, voice,
 };
 use anyhow::{Result, ensure};
+#[cfg(test)]
+mod compare_live;
 use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -19,6 +23,7 @@ const RATE: usize = 16_000;
 const TEST_SECONDS: u64 = 3;
 const MAX_SECONDS: u64 = 15;
 const WINDOW: usize = RATE / 50; // 20 ms, independent of device packet size
+const ECHO_TAIL: Duration = Duration::from_millis(350);
 
 #[derive(Default)]
 pub(super) struct Meter {
@@ -91,23 +96,15 @@ impl Phrase {
             }
     }
 
-    fn speech(&mut self) -> Result<&[i16]> {
+    fn speech(&self) -> Result<&[i16]> {
         ensure!(
             self.voiced >= RATE / 10,
-            "未检测到清晰语音。请点「测试 3 秒」检查麦克风和输入音量。"
+            voice::UnclearSpeech("未检测到清晰语音。请点「测试 3 秒」检查麦克风和输入音量。")
         );
-        // Preserve a short lead-in for soft consonants. Amplify quiet voices
-        // without clipping or changing the Windows input volume.
+        // Preserve a short lead-in for soft consonants. Gain is applied only
+        // inside SenseVoice, never to the growing capture buffer.
         let start = self.first.unwrap_or_default().saturating_sub(RATE / 3);
-        let pcm = &mut self.audio[start..];
-        let peak = pcm.iter().map(|x| x.unsigned_abs()).max().unwrap_or(0);
-        let gain = (12_000 / peak.max(1)).min(8) as i32;
-        if gain > 1 {
-            for value in pcm.iter_mut() {
-                *value = (i32::from(*value) * gain) as i16;
-            }
-        }
-        Ok(pcm)
+        Ok(&self.audio[start..])
     }
 }
 
@@ -125,57 +122,159 @@ pub(super) enum Outcome {
 
 pub(super) enum InputEvent {
     Devices(Result<Vec<Device>>),
-    Languages(Result<Vec<String>>),
+    Engine(Result<Arc<Decoder>>),
+    InstallProgress(String),
+    SpeechStarted,
+    SpeechEnded(Instant),
+    Paused(Instant, String),
+    Preview(String),
     Progress(Phase, u16),
     Done(Result<Outcome>),
 }
 
-fn record(
-    id: Option<&str>,
-    language: &str,
-    test: bool,
+/// Never run ONNX in the capture callback. Keep at most one pending snapshot
+/// and join the preview worker before Done, so a stale preview cannot appear
+/// after cancellation, the final result, or a change of model/permissions.
+fn transcribe(
+    decoder: &Decoder,
     cancel: &AtomicBool,
     finish: &AtomicBool,
-    mut progress: impl FnMut(Phase, u16),
+    send: &(impl Fn(InputEvent) + Sync),
+    capture: impl FnOnce(&mut dyn FnMut(&[i16]) -> bool) -> Result<()>,
 ) -> Result<Outcome> {
-    let mut meter = Meter::default();
     let mut phrase = Phrase::default();
-    let mut updated = Instant::now();
-    let mut peak = 0;
-    let seconds = if test { TEST_SECONDS } else { MAX_SECONDS };
-    microphone::capture(id, cancel, Duration::from_secs(seconds), |pcm| {
-        if pcm.is_empty() {
-            progress(Phase::Recording, 0);
-            return true;
+    let mut preview_at = 0;
+    let mut last_voice = None;
+    let completed = AtomicBool::new(false);
+    thread::scope(|scope| -> Result<()> {
+        let (tx, rx) = mpsc::sync_channel::<(Vec<i16>, Option<Instant>)>(1);
+        let done = &completed;
+        // Do not queue work behind a slow CPU once the final audio is ready.
+        let worker = scope.spawn(move || {
+            while let Ok((pcm, pause)) = rx.recv() {
+                if cancel.load(Ordering::Relaxed) || done.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Ok(text) = decoder(&pcm)
+                    && !text.is_empty()
+                    && !cancel.load(Ordering::Relaxed)
+                {
+                    if let Some(at) = pause {
+                        send(InputEvent::Paused(at, text.clone()));
+                    }
+                    send(InputEvent::Preview(text));
+                }
+            }
+        });
+        let mut paused_at = 0;
+        let result = capture(&mut |pcm| {
+            let previous = phrase.last;
+            let more = phrase.append(pcm) && !finish.load(Ordering::Relaxed);
+            if phrase.last > previous {
+                // Timestamp the last voiced 20 ms window, before the end-of-speech
+                // timeout and final recognition. A packet may also contain silence.
+                let trailing = phrase.audio.len() - phrase.last;
+                last_voice = Instant::now()
+                    .checked_sub(Duration::from_secs_f64(trailing as f64 / RATE as f64));
+            }
+            if phrase.voiced >= RATE / 10 {
+                if preview_at == 0 {
+                    send(InputEvent::SpeechStarted);
+                    preview_at = phrase.first.unwrap_or_default() + RATE / 2;
+                }
+                // Speculate only on the loopback vision path. Keep a full
+                // second of silence before ending a question, even if a
+                // partial transcript already ends in a question mark.
+                let pause=phrase.checked-phrase.last>=14*WINDOW && paused_at!=phrase.last;
+                let due=phrase.checked>=preview_at;
+                if more
+                    && (due || pause)
+                    && let Ok(audio) = phrase.speech()
+                {
+                    // Never block the microphone. A later window may catch
+                    // the same pause once the preview worker is free.
+                    if tx
+                        .try_send((audio.to_vec(), if pause { last_voice } else { None }))
+                        .is_ok()
+                        && pause
+                    {
+                        paused_at = phrase.last;
+                    }
+                    preview_at = phrase.checked + RATE / 2;
+                }
+            }
+            more
+        });
+        done.store(true, Ordering::Relaxed);
+        if result.is_ok() && phrase.voiced >= RATE / 10 {
+            if let Some(ended) = last_voice {
+                send(InputEvent::SpeechEnded(ended));
+            }
+            send(InputEvent::Progress(Phase::Recognizing, 0));
         }
-        peak = peak.max(meter.observe(pcm));
-        if updated.elapsed() >= Duration::from_millis(55) {
-            progress(Phase::Recording, peak);
-            updated = Instant::now();
-            peak = 0;
-        }
-        if test {
-            meter.count < TEST_SECONDS as usize * RATE
-        } else {
-            phrase.append(pcm) && !finish.load(Ordering::Relaxed)
-        }
+        drop(tx);
+        worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("SenseVoice 实时预览异常"))?;
+        result
     })?;
     ensure!(!cancel.load(Ordering::Relaxed), "已取消聆听");
-    ensure!(
-        meter.count > 0,
-        "麦克风未返回音频数据，请检查设备连接及 Windows 权限。"
-    );
-    if test {
-        return Ok(Outcome::Test(meter));
-    }
     let speech = phrase.speech()?;
-    progress(Phase::Recognizing, 0);
-    voice::transcribe(speech, language, cancel).map(Outcome::Question)
+    let text = decoder(speech)?;
+    ensure!(!cancel.load(Ordering::Relaxed), "已取消聆听");
+    Ok(Outcome::Question(text))
 }
 
-/// Exercise the same phrase detection and recognizer with synthetic audio.
-pub(super) fn probe() -> Result<String> {
-    let mut samples = voice::synthetic_sample()?;
+fn record(
+    id: Option<&str>,
+    decoder: Option<&Decoder>,
+    cancel: &AtomicBool,
+    finish: &AtomicBool,
+    send: impl Fn(InputEvent) + Sync,
+) -> Result<Outcome> {
+    let mut meter = Meter::default();
+    let mut updated = Instant::now();
+    let mut peak = 0;
+    let seconds = if decoder.is_none() {
+        TEST_SECONDS
+    } else {
+        MAX_SECONDS
+    };
+    let mut capture = |on_audio: &mut dyn FnMut(&[i16]) -> bool| -> Result<()> {
+        microphone::capture(id, cancel, Duration::from_secs(seconds), |pcm| {
+            if pcm.is_empty() {
+                send(InputEvent::Progress(Phase::Recording, 0));
+                return true;
+            }
+            peak = peak.max(meter.observe(pcm));
+            if updated.elapsed() >= Duration::from_millis(55) {
+                send(InputEvent::Progress(Phase::Recording, peak));
+                updated = Instant::now();
+                peak = 0;
+            }
+            on_audio(pcm)
+        })?;
+        ensure!(!cancel.load(Ordering::Relaxed), "已取消聆听");
+        ensure!(
+            meter.count > 0,
+            "麦克风未返回数据，请检查连接及麦克风权限。"
+        );
+        Ok(())
+    };
+    if let Some(decoder) = decoder {
+        transcribe(decoder, cancel, finish, &send, capture)
+    } else {
+        let mut remaining = TEST_SECONDS as usize * RATE;
+        capture(&mut |pcm| {
+            remaining = remaining.saturating_sub(pcm.len());
+            remaining != 0
+        })?;
+        Ok(Outcome::Test(meter))
+    }
+}
+
+fn round_trip(decoder: &Decoder, prompt: &str) -> Result<String> {
+    let mut samples = voice::synthetic_sample(prompt)?;
     samples.resize(samples.len() + RATE, 0);
     let mut phrase = Phrase::default();
     for packet in samples.chunks(160) {
@@ -183,9 +282,81 @@ pub(super) fn probe() -> Result<String> {
             break;
         }
     }
-    let text = voice::transcribe(phrase.speech()?, "zh-CN", &AtomicBool::new(false))?;
-    ensure!(text.contains("任务"), "测试语音转写未能识别关键词“任务”");
-    Ok(text)
+    decoder(phrase.speech()?)
+}
+
+/// Exercise free dictation and local intent routing with synthetic audio, without opening a microphone,
+/// starting a capture session or dispatching the parsed order.
+pub(super) fn probe() -> Result<String> {
+    use azeroth_companion::orders::{Order, parse};
+    let decoder = sensevoice::load("zh-CN")?;
+    let mut audio = voice::synthetic_sample("你好，请问这个任务下一步怎么做？")?;
+    audio.resize(audio.len() + RATE, 0);
+    let started = Instant::now();
+    let previewed = AtomicBool::new(false);
+    let Outcome::Question(final_text) = transcribe(
+        &*decoder,
+        &AtomicBool::new(false),
+        &AtomicBool::new(false),
+        &|event| {
+            if let InputEvent::Preview(text) = event {
+                println!("预览 · {} ms · {text}", started.elapsed().as_millis());
+                previewed.store(true, Ordering::Relaxed);
+            }
+        },
+        |push| {
+            for packet in audio.chunks(WINDOW) {
+                thread::sleep(Duration::from_millis(20));
+                if !push(packet) {
+                    break;
+                }
+            }
+            Ok(())
+        },
+    )?
+    else {
+        unreachable!()
+    };
+    ensure!(
+        previewed.load(Ordering::Relaxed),
+        "模拟录音过程中未出现预览"
+    );
+    ensure!(
+        final_text.contains("任务") && parse(&final_text).is_none(),
+        "最终转写异常：{final_text}"
+    );
+    let text = round_trip(&*decoder, "这个任务怎么做")?;
+    ensure!(
+        text.contains("任务") && parse(&text).is_none(),
+        "测试问题转写异常：{text}"
+    );
+    let mut verified = vec![final_text, text];
+    for (prompt, intent) in [
+        ("向前走", Order::Goal),
+        ("向前走到路口然后左转", Order::Goal),
+        ("帮我攻击前面的敌人", Order::Goal),
+        ("回去交任务", Order::Goal),
+        ("停止操作", Order::Stop),
+    ] {
+        let heard = round_trip(&*decoder, prompt)?;
+        ensure!(
+            parse(&heard) == Some(intent),
+            "指令「{prompt}」未识别为预期意图：{heard}"
+        );
+        verified.push(heard);
+    }
+    for prompt in ["不要回去交任务", "不要向前走", "向前走吗", "攻击当前目标吗"]
+    {
+        match round_trip(&*decoder, prompt) {
+            Ok(heard) => ensure!(
+                parse(&heard).is_none(),
+                "「{prompt}」被转写成了指令：{heard}"
+            ),
+            Err(error) if error.is::<voice::UnclearSpeech>() => (),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(verified.join(" / "))
 }
 
 pub(super) fn diagnose(test: bool, name: Option<String>) -> Result<()> {
@@ -198,7 +369,8 @@ pub(super) fn diagnose(test: bool, name: Option<String>) -> Result<()> {
     }
     ensure!(!devices.is_empty(), "没有可用的录音设备");
     if !test {
-        println!("Speech recognizers: {}", voice::recognizers()?.join(", "));
+        sensevoice::load("zh-CN")?;
+        println!("本地识别 · SenseVoice INT8 (CPU) · 中文 / 英语");
         return Ok(());
     }
     let selected: Vec<_> = devices
@@ -208,11 +380,10 @@ pub(super) fn diagnose(test: bool, name: Option<String>) -> Result<()> {
     ensure!(selected.len() == 1, "请选择唯一的录音设备");
     let Outcome::Test(meter) = record(
         Some(&selected[0].id),
-        "zh-CN",
-        true,
+        None,
         &AtomicBool::new(false),
         &AtomicBool::new(false),
-        |_, _| {},
+        |_| {},
     )?
     else {
         unreachable!()
@@ -221,17 +392,37 @@ pub(super) fn diagnose(test: bool, name: Option<String>) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Continuous,
+    Question,
+    Test,
+}
+
 pub(super) struct Input {
     pub scanned: bool,
     refreshing: bool,
     devices: Vec<Device>,
     selected: Option<String>,
     device_error: Option<String>,
-    languages: Option<Vec<String>>,
+    decoder: Option<Arc<Decoder>>,
+    loading: Option<String>,
+    engine_error: Option<String>,
+    speaking: bool,
+    ended: Option<Instant>,
+    early: Option<super::hybrid::Early>,
+    preview: String,
+    feedback: Option<String>,
+    local_only: bool,
+    question_busy: bool,
     pub language: &'static str,
     phase: Phase,
     peak: u16,
-    testing: bool,
+    mode: Mode,
+    pending: Option<Mode>,
+    continuous: bool,
+    send_questions: bool,
+    resume_at: Instant,
     finish: Arc<AtomicBool>,
 }
 
@@ -243,11 +434,24 @@ impl Default for Input {
             devices: Vec::new(),
             selected: None,
             device_error: None,
-            languages: None,
+            decoder: None,
+            loading: None,
+            engine_error: None,
+            speaking: false,
+            ended: None,
+            early: None,
+            preview: String::new(),
+            feedback: None,
+            local_only: false,
+            question_busy: false,
             language: "zh-CN",
             phase: Phase::Preparing,
             peak: 0,
-            testing: false,
+            mode: Mode::Question,
+            pending: None,
+            continuous: true,
+            send_questions: false,
+            resume_at: Instant::now(),
             finish: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -263,28 +467,202 @@ impl Input {
     pub fn status(&self) -> &'static str {
         match self.phase {
             Phase::Preparing => "正在打开麦克风…",
-            Phase::Recording if self.testing => "测试音量中",
+            Phase::Recording if self.mode == Mode::Test => "测试音量中",
             Phase::Recording => "正在聆听",
             Phase::Recognizing => "正在本机转写…",
         }
     }
 
-    fn missing_language(&self) -> bool {
-        self.languages.as_ref().is_some_and(|langs| {
-            !langs
-                .iter()
-                .any(|lang| lang.eq_ignore_ascii_case(self.language))
-        })
+    pub(super) fn has_speech(&self) -> bool {
+        self.speaking || self.pending.is_some()
+    }
+
+    pub(super) fn can_transcribe(&self) -> bool {
+        self.decoder.is_some()
+    }
+
+    fn reset_preview(&mut self) {
+        self.preview.clear();
+        self.ended = None;
+        self.early = None;
+        self.speaking = false;
+    }
+
+    fn ready(&self) -> bool {
+        self.continuous
+            && self.scanned
+            && !self.refreshing
+            && self.decoder.is_some()
+            && self
+                .device()
+                .is_some_and(|d| d.muted != Some(true) && d.volume != Some(0.0))
+    }
+
+    fn meter(&self, ui: &mut egui::Ui, width: f32) {
+        if matches!(self.phase, Phase::Recording) {
+            let level = ((db(self.peak) + 60.0) / 60.0).clamp(0., 1.);
+            ui.add(
+                egui::ProgressBar::new(level)
+                    .desired_width(width)
+                    .fill(ACCENT),
+            );
+        }
     }
 }
 
 impl App {
+    pub(super) fn manual_input_active(&self) -> bool {
+        self.input.mode != Mode::Continuous && self.listening_cancel.is_some()
+    }
+
+    pub(super) fn begin_request(&mut self) {
+        self.mood = Mood::Thinking;
+        // A question started while the model is busy stays local even if
+        // the connection recovers during the pause at the end of the sentence.
+        self.input.question_busy |= self.input.has_speech();
+    }
+
+    pub(super) fn end_request(&mut self) {
+        self.mood = if self.speaking_cancel.is_some() {
+            Mood::Speaking
+        } else if self.manual_input_active() {
+            Mood::Listening
+        } else {
+            Mood::Idle
+        };
+    }
+
+    pub(super) fn voice_active(&self) -> bool {
+        self.listening_cancel
+            .as_ref()
+            .is_some_and(|cancel| !cancel.load(Ordering::Relaxed))
+    }
+
+    // Keep the worker until Done, even when transcription is already queued.
+    // Its cancellation token stays attached to that utterance until discarded.
+    pub(super) fn cancel_input(&mut self) {
+        self.input.pending = None;
+        self.input.reset_preview();
+        if let Some(cancel) = &self.listening_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn reset_voice_consent(&mut self) {
+        self.input.send_questions = false;
+        self.cancel_input();
+    }
+
+    fn load_engine(&mut self, context: &egui::Context, install: bool) {
+        if self.input.loading.is_some() {
+            return;
+        }
+        self.input.decoder = None;
+        self.input.engine_error = None;
+        self.input.loading = Some(
+            if install {
+                "正在准备安装…"
+            } else {
+                "正在加载本地模型…"
+            }
+            .into(),
+        );
+        let language = self.input.language;
+        let tx = self.tx.clone();
+        let context = context.clone();
+        thread::spawn(move || {
+            let send = |event| {
+                let _ = tx.send(Event::Input(event));
+                context.request_repaint();
+            };
+            let result = (|| {
+                if install {
+                    sensevoice::install(|s| send(InputEvent::InstallProgress(s)))?;
+                }
+                sensevoice::load(language)
+            })();
+            send(InputEvent::Engine(result));
+        });
+    }
+
+    // Losing an online session revokes forwarding immediately. Finish the
+    // in-flight utterance locally, even if it was a push-to-talk question.
+    pub(super) fn finish_voice_locally(&mut self) {
+        self.input.send_questions = false;
+        if self.listening_worker.is_some() || self.input.pending.is_some() {
+            self.input.local_only = true;
+        }
+    }
+
+    pub(super) fn clear_transcript(&mut self) {
+        self.cancel_input();
+        self.input.feedback = None;
+    }
+
+    fn accept_transcript(&mut self, context: &egui::Context, text: String, automatic: bool) {
+        let permitted = !automatic || self.input.send_questions;
+        let local = self.input.local_only;
+        let busy = self.input.question_busy
+            || self.mood == Mood::Thinking
+            || self.pending_answer.is_some();
+        let order = azeroth_companion::orders::parse(&text);
+        let command =
+            order.is_some_and(|order| !local || order == azeroth_companion::orders::Order::Stop);
+        let label = if !command && (local || !permitted) {
+            "你 · 语音 · 仅本机"
+        } else if !command && busy {
+            "你 · 语音 · 模型忙，未发送"
+        } else {
+            "你 · 语音"
+        };
+        self.caption(label, text.clone());
+        self.input.feedback = None;
+        if command {
+            self.game_command(context, &text);
+        } else if !local && permitted && !busy {
+            let early = self.input.early.take();
+            self.send_question(context, text, None, early);
+        }
+    }
+
+    pub(super) fn poll_voice(&mut self, context: &egui::Context) {
+        if matches!(self.mood, Mood::Speaking | Mood::Listening) {
+            if self.input.mode == Mode::Continuous {
+                self.cancel_input();
+            }
+            if self.mood == Mood::Speaking {
+                self.input.resume_at = Instant::now() + ECHO_TAIL;
+            }
+            return;
+        }
+        if self.listening_worker.is_some() {
+            return;
+        }
+        if let Some(mode) = self.input.pending.take() {
+            self.begin_recording(context, mode);
+        } else if self.input.ready() {
+            let delay = self
+                .input
+                .resume_at
+                .saturating_duration_since(Instant::now());
+            if delay.is_zero() {
+                self.begin_recording(context, Mode::Continuous);
+            } else {
+                context.request_repaint_after(delay);
+            }
+        }
+    }
+
     pub(super) fn refresh_inputs(&mut self, context: &egui::Context) {
         if self.input.refreshing {
             return;
         }
+        self.cancel_input();
         self.input.scanned = true;
         self.input.refreshing = true;
+        if self.input.decoder.is_none() {
+            self.load_engine(context, false);
+        }
         let context = context.clone();
         let tx = self.tx.clone();
         thread::spawn(move || {
@@ -292,41 +670,62 @@ impl App {
             context.request_repaint();
             let _ = tx.send(Event::Voices(system_voice::voices()));
             context.request_repaint();
-            let _ = tx.send(Event::Input(InputEvent::Languages(voice::recognizers())));
-            context.request_repaint();
         });
     }
 
     pub(super) fn start_input(&mut self, context: &egui::Context, test: bool) {
-        if self.busy() || self.listening_worker.is_some() {
-            if self.mood == Mood::Thinking {
-                self.notice = "上一条请求还在处理中，请稍后再说。".into();
-            }
+        if self.manual_input_active() || self.input.pending.is_some() {
             return;
         }
-        if !test && self.input.missing_language() {
-            self.notice = format!(
-                "未安装 {} 桌面语音识别组件，请切换语音语言或安装语言包。",
-                self.input.language
-            );
+        if !test && self.input.decoder.is_none() {
+            self.notice = "SenseVoice 尚未就绪，请查看下方本机转写提示。".into();
             return;
+        }
+        let mode = if test { Mode::Test } else { Mode::Question };
+        // Keep the action shown on the button even if the previous request
+        // completes while the old microphone worker is shutting down.
+        if mode == Mode::Question && (self.mood == Mood::Thinking || self.pending_answer.is_some())
+        {
+            self.input.local_only = true;
         }
         self.stop_speech();
-        if !test {
+        if self.listening_worker.is_some() {
+            // Restart with fresh audio. Never promote buffered ambient speech
+            // into a one-shot question or a microphone test.
+            self.cancel_input();
+            self.input.pending = Some(mode);
+            return;
+        }
+        self.begin_recording(context, mode);
+    }
+
+    fn begin_recording(&mut self, context: &egui::Context, mode: Mode) {
+        if mode == Mode::Question {
             self.watch.interrupt();
         }
-        self.mood = Mood::Listening;
         self.input.phase = Phase::Preparing;
-        self.input.testing = test;
+        self.input.reset_preview();
+        self.input.mode = mode;
+        self.input.question_busy = mode == Mode::Question && self.mood == Mood::Thinking;
         self.input.peak = 0;
-        self.notice = self.input.status().into();
+        if mode != Mode::Continuous {
+            self.input.feedback = None;
+            if self.mood != Mood::Thinking {
+                self.mood = Mood::Listening;
+                self.notice = self.input.status().into();
+            }
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         self.listening_cancel = Some(cancel.clone());
         let finish = Arc::new(AtomicBool::new(false));
         self.input.finish = finish.clone();
         let context = context.clone();
         let tx = self.tx.clone();
-        let language = self.input.language;
+        let decoder = if mode == Mode::Test {
+            None
+        } else {
+            self.input.decoder.clone()
+        };
         let id = self.input.selected.clone();
         self.listening_worker = Some(thread::spawn(move || {
             let send = |event| {
@@ -344,16 +743,7 @@ impl App {
                 let Some(selected) = selected else {
                     anyhow::bail!("找不到所选的麦克风，请检查设备连接，刷新后重新选择。");
                 };
-                record(
-                    Some(&selected),
-                    language,
-                    test,
-                    &cancel,
-                    &finish,
-                    |phase, peak| {
-                        send(InputEvent::Progress(phase, peak));
-                    },
-                )
+                record(Some(&selected), decoder.as_deref(), &cancel, &finish, send)
             });
             send(InputEvent::Done(result));
         }));
@@ -362,6 +752,7 @@ impl App {
     pub(super) fn input_event(&mut self, context: &egui::Context, event: InputEvent) {
         match event {
             InputEvent::Devices(result) => {
+                self.input.refreshing = false;
                 self.input.devices.clear();
                 self.input.device_error = None;
                 match result {
@@ -369,29 +760,61 @@ impl App {
                     Err(error) => self.input.device_error = Some(error.to_string()),
                 }
             }
-            InputEvent::Languages(result) => {
-                self.input.refreshing = false;
-                self.input.languages = result.ok();
+            InputEvent::Engine(result) => {
+                self.input.loading = None;
+                match result {
+                    Ok(decoder) => {
+                        self.input.decoder = Some(decoder);
+                        self.input.engine_error = None;
+                    }
+                    Err(error) => self.input.engine_error = Some(error.to_string()),
+                }
+            }
+            InputEvent::InstallProgress(message) => self.input.loading = Some(message),
+            InputEvent::SpeechStarted => {
+                if self.voice_active() {
+                    self.input.speaking = true;
+                    self.input.question_busy |= self.mood == Mood::Thinking;
+                }
+            }
+            InputEvent::SpeechEnded(ended) => {
+                if self.voice_active() {
+                    self.input.ended = Some(ended);
+                }
+            }
+            InputEvent::Paused(at, text) => {
+                if self.voice_active()
+                    && !self.input.local_only
+                    && !self.input.question_busy
+                    && (self.input.mode == Mode::Question
+                        || (self.input.mode == Mode::Continuous && self.input.send_questions))
+                    && self.pending_answer.is_none()
+                {
+                    self.input.early = super::hybrid::Early::begin(self, at, text);
+                }
+            }
+            InputEvent::Preview(text) => {
+                if self.voice_active() {
+                    self.input.preview = text;
+                }
             }
             InputEvent::Progress(phase, peak) => {
-                if self
-                    .listening_cancel
-                    .as_ref()
-                    .is_none_or(|c| c.load(Ordering::Relaxed))
-                {
+                if !self.voice_active() {
                     return;
                 }
-                if !matches!(
-                    (self.input.phase, phase),
-                    (Phase::Recording, Phase::Recording)
-                ) {
+                if self.input.mode != Mode::Continuous
+                    && !self.input.question_busy
+                    && !matches!(
+                        (self.input.phase, phase),
+                        (Phase::Recording, Phase::Recording)
+                    )
+                {
                     self.notice = match phase {
-                        Phase::Recording if self.input.testing => {
+                        Phase::Recording if self.input.mode == Mode::Test => {
                             "请对着麦克风说话。只测 3 秒音量，不转写、不发送。".into()
                         }
                         Phase::Recording => {
-                            "现在请说话。停顿约一秒或点「说完了」后，转写文字将作为问题发送。"
-                                .into()
+                            "现在请说话。停顿约一秒或点「说完了」结束本次转写。".into()
                         }
                         _ => "麦克风已关闭，正在本机转写…".into(),
                     };
@@ -405,17 +828,60 @@ impl App {
                     .take()
                     .is_none_or(|c| c.load(Ordering::Relaxed));
                 join_voice(&mut self.listening_worker);
-                self.mood = Mood::Idle;
-                if cancelled {
+                let automatic = self.input.mode == Mode::Continuous;
+                let ended = self.input.ended.take();
+                let early = self.input.early.take().filter(|e| Some(e.ended) == ended);
+                if self.mood == Mood::Listening {
+                    self.mood = Mood::Idle;
+                }
+                self.input.reset_preview();
+                if cancelled || self.mood == Mood::Speaking || (automatic && !self.input.continuous)
+                {
+                    if self.input.pending.is_none() {
+                        self.input.local_only = false;
+                    }
                     return;
+                }
+                if !automatic && !self.input.question_busy {
+                    self.notice = "本机转写已完成。".into();
                 }
                 match result {
                     Ok(Outcome::Test(meter)) => self.notice = meter.report(),
-                    Ok(Outcome::Question(text)) if !text.is_empty() => {
-                        self.ask(context, text, None)
+                    Ok(Outcome::Question(text)) if !text.trim().is_empty() => {
+                        let before = self.request_id;
+                        self.input.early = early;
+                        self.accept_transcript(context, text, automatic);
+                        self.input.early = None;
+                        if self.request_id != before
+                            && let Some(pending) = &mut self.pending_answer
+                        {
+                            pending.voice_end = ended;
+                        }
                     }
-                    Ok(_) => self.notice = "已收到声音，但没能识别出问题。请重试。".into(),
-                    Err(error) => self.notice = error.to_string(),
+                    Err(error) if error.is::<voice::UnclearSpeech>() => {
+                        // A quiet room is normal. Keep a concise mic hint without
+                        // overwriting model errors or spamming the chat on silence.
+                        if automatic && !matches!(self.input.phase, Phase::Recognizing) {
+                            self.input.feedback.get_or_insert_with(|| {
+                                "暂未检测到清晰语音，可点「测试 3 秒」检查音量。".into()
+                            });
+                        } else {
+                            self.input.feedback = Some(format!("没听清 · {error}"));
+                        }
+                    }
+                    Ok(_) => self.input.feedback = Some("没有识别出文字，请重说一次。".into()),
+                    Err(error) => {
+                        self.input.feedback = Some(error.to_string());
+                        if automatic {
+                            self.input.continuous = false;
+                            self.reset_voice_consent();
+                            self.notice = format!("连续语音已关闭，请排查后重新开启。{error}");
+                        }
+                    }
+                }
+                self.input.local_only = false;
+                if !automatic && let Some(message) = &self.input.feedback {
+                    self.notice = message.clone();
                 }
             }
         }
@@ -423,14 +889,95 @@ impl App {
 
     pub(super) fn finish_button(&self, ui: &mut egui::Ui) {
         if matches!(self.input.phase, Phase::Recording)
-            && !self.input.testing
+            && self.input.mode != Mode::Test
             && ui.button("说完了").clicked()
         {
             self.input.finish.store(true, Ordering::Relaxed);
         }
     }
 
+    fn transcript_bar(&mut self, ui: &mut egui::Ui) {
+        let input = &self.input;
+        let mut install = false;
+        egui::Frame::new()
+            .fill(egui::Color32::from_rgb(30, 39, 43))
+            .corner_radius(7)
+            .inner_margin(egui::Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(ACCENT, "SenseVoice · 本机");
+                    if let Some(error) = &input.engine_error {
+                        install = ui
+                            .button("安装或修复 · 228 MiB")
+                            .on_hover_text("从 Hugging Face 下载并校验本地识别模型。不会上传音频。")
+                            .clicked();
+                        ui.colored_label(ACCENT, error);
+                    } else if let Some(progress) = &input.loading {
+                        ui.spinner();
+                        ui.colored_label(MUTED, progress);
+                    } else if !input.preview.is_empty() {
+                        // Keep the newest words visible, even in a narrow window.
+                        let n = ((ui.available_width() / 14.0) as usize).clamp(24, 80);
+                        let text = &input.preview;
+                        let tail = text
+                            .char_indices()
+                            .rev()
+                            .nth(n)
+                            .map(|(i, c)| &text[i + c.len_utf8()..]);
+                        ui.label(tail.map_or_else(|| text.clone(), |s| format!("…{s}")))
+                            .on_hover_text(text);
+                    } else if input.speaking {
+                        ui.colored_label(MUTED, "正在转写…");
+                    } else if let Some(message) = &input.feedback {
+                        ui.colored_label(ACCENT, message);
+                    } else if self.mood == Mood::Speaking {
+                        ui.colored_label(MUTED, "播报期间暂停收音");
+                    } else if self.mood == Mood::Thinking {
+                        ui.colored_label(MUTED, "模型处理中，新问题仅在本机显示");
+                    } else if input.continuous || self.mood == Mood::Listening {
+                        ui.colored_label(MUTED, "说话时预览文字，停顿后写入对话");
+                    } else {
+                        ui.colored_label(MUTED, "点击「按一下说话」开始转写");
+                    }
+                });
+            });
+        if install {
+            self.load_engine(ui.ctx(), true);
+        }
+    }
+
     pub(super) fn input_controls(&mut self, ui: &mut egui::Ui) {
+        let manual = self.manual_input_active();
+        if self.input.mode != Mode::Test || !manual {
+            self.transcript_bar(ui);
+        }
+        if !manual {
+            ui.horizontal_wrapped(|ui| {
+                if ui.checkbox(&mut self.input.continuous, "连续语音").on_hover_text(
+                    "在本机自动听下一句，播报时暂停。取消勾选可关闭麦克风。"
+                ).changed() {
+                    self.reset_voice_consent();
+                }
+                if self.input.continuous {
+                    if self.voice_active() {
+                        ui.colored_label(ACCENT, self.input.status());
+                        self.input.meter(ui, 72.);
+                    } else {
+                        ui.colored_label(MUTED, "暂停聆听");
+                    }
+                    if self.has_model() || self.hybrid.ready() || self.watch.live.is_some() {
+                        if ui.checkbox(&mut self.input.send_questions, "允许向当前模型发送连续语音问题")
+                            .on_hover_text("仅在模型空闲时发送转写文字，遵循上方自动附图或在线解说设置。可能含周围谈话并产生费用。仅本次有效。")
+                            .changed() {
+                            self.cancel_input();
+                        }
+                    } else {
+                        ui.colored_label(MUTED, "文字仅在本机显示");
+                    }
+                }
+            });
+        }
         let input = &mut self.input;
         let current = input.device();
         let selected = match (current, input.selected.is_none()) {
@@ -440,18 +987,11 @@ impl App {
             (None, _) if input.refreshing => "检测麦克风…".into(),
             _ => "未找到默认输入".into(),
         };
-        if self.mood == Mood::Listening {
+        if manual {
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(ACCENT, input.status());
                 ui.label(&selected);
-                if matches!(input.phase, Phase::Recording) {
-                    let level = ((db(input.peak) + 60.0) / 60.0).clamp(0., 1.);
-                    ui.add(
-                        egui::ProgressBar::new(level)
-                            .desired_width(150.)
-                            .fill(ACCENT),
-                    );
-                }
+                input.meter(ui, 150.);
             });
             return;
         }
@@ -461,8 +1001,6 @@ impl App {
             Some("输入设备已静音或音量为零，请在 Windows 中调整后刷新。")
         } else if current.is_none() && !input.refreshing && input.scanned {
             Some("找不到所选录音设备，请连接麦克风后刷新或切换输入。")
-        } else if input.missing_language() {
-            Some("当前语音语言未安装桌面识别组件，请切换语言。")
         } else {
             None
         };
@@ -471,7 +1009,9 @@ impl App {
         }
         let mut refresh = false;
         let mut test = false;
-        ui.add_enabled_ui(self.mood != Mood::Thinking, |ui| {
+        let previous_device = input.selected.clone();
+        let previous_language = input.language;
+        ui.add_enabled_ui(input.loading.is_none(), |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(MUTED, "麦克风");
                 egui::ComboBox::from_id_salt("microphone")
@@ -507,6 +1047,14 @@ impl App {
                     .clicked();
             });
         });
+        let changed_language = previous_language != input.language;
+        if previous_device != input.selected || changed_language {
+            self.reset_voice_consent();
+            self.input.feedback = None;
+            if changed_language {
+                self.load_engine(ui.ctx(), false);
+            }
+        }
         if refresh {
             self.refresh_inputs(ui.ctx());
         }
@@ -519,6 +1067,533 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn simulated_listener() -> App {
+        let mut app = App::new();
+        app.speech = false;
+        app.input.scanned = true;
+        app.input.decoder = Some(Arc::new(|_| Ok("测试".into())));
+        app.input.devices.push(Device {
+            id: "mock".into(),
+            name: "模拟麦克风".into(),
+            default: true,
+            muted: Some(false),
+            volume: Some(0.6),
+        });
+        app.input.mode = Mode::Continuous;
+        app.listening_cancel = Some(Arc::new(AtomicBool::new(false)));
+        app
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn questions_share_one_current_frame_and_respect_voice_and_image_settings() {
+        use super::super::{Session, Settings, Snapshot, providers::Models};
+        use axum::{Json, Router, routing::post};
+        use azeroth_companion::model::{GAME, Observation, recognize};
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use image::{RgbImage, Rgba, RgbaImage};
+        use serde_json::{Value, json};
+
+        // The first tile starts at (444,764). One-pixel vertical stripes let us
+        // detect scaling the preview back up instead of using native pixels.
+        let window = |channel: usize, hud: bool| {
+            let mut color = Rgba([72, 72, 72, 255]);
+            color[channel] = 255;
+            let mut pixels = RgbaImage::from_pixel(1922, 1112, color);
+            for y in 796..828 {
+                for x in 476..492 {
+                    let v = if x % 2 == 0 { 255 } else { 0 };
+                    pixels.put_pixel(x, y, Rgba([v, v, v, 255]));
+                }
+            }
+            if hud {
+                for x in 518..638 {
+                    for y in 809..819 {
+                        pixels.put_pixel(x, y, Rgba([20, 180, 55, 255]));
+                    }
+                }
+            }
+            Session::synthetic_image(pixels, Duration::ZERO)
+        };
+        let check_pair = |images: Vec<RgbImage>, channel: usize, focused: bool| {
+            assert_eq!(images.len(), 2);
+            let (view, detail) = (&images[0], &images[1]);
+            let size = if focused { (640, 371) } else { (1280, 741) };
+            assert_eq!(view.dimensions(), size);
+            assert!(view.get_pixel(size.0 / 2, size.1 / 2)[channel] > 220);
+            assert!(detail.get_pixel(40, 48)[1] > 220);
+            assert!(detail.get_pixel(41, 48)[1] < 35);
+            for x in [28, 52] {
+                assert!(detail.get_pixel(x, 48)[channel] > 220);
+            }
+        };
+
+        let (tx, rx) = mpsc::channel();
+        let api = Router::new().route(
+            "/v1/responses",
+            post(move |Json(body): Json<Value>| async move {
+                tx.send(body).unwrap();
+                Json(json!({"output_text":"收到"}))
+            }),
+        );
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1/responses", socket.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(socket, api).await.unwrap() });
+        let ctx = egui::Context::default();
+        let listener = |age| {
+            let mut app = simulated_listener();
+            app.settings = Settings {
+                endpoint: endpoint.clone(),
+                model: "test".into(),
+                key: String::new(),
+            };
+            app.models = Models::new(true);
+            app.session = Some(Session::synthetic_video(age));
+            assert!(app.auto_attach && app.snapshot.is_none() && app.watch.live.is_none());
+            app
+        };
+        let question = "我在玩哪个角色？";
+        let sent_images = |app: App| -> Vec<RgbImage> {
+            let response = app.rx.recv_timeout(Duration::from_secs(12)).unwrap();
+            assert!(matches!(response, Event::Answer(_, _, Ok(_))));
+            let body = rx.try_recv().unwrap();
+            let content = body["input"][0]["content"].as_array().unwrap();
+            assert!(content[0]["text"].as_str().unwrap().contains(question));
+            content[1..]
+                .iter()
+                .map(|part| {
+                    assert_eq!(part["type"], "input_image");
+                    let url = part["image_url"].as_str().unwrap();
+                    let jpeg = STANDARD
+                        .decode(url.strip_prefix("data:image/jpeg;base64,").unwrap())
+                        .unwrap();
+                    image::load_from_memory(&jpeg).unwrap().into_rgb8()
+                })
+                .collect()
+        };
+        let mut local = listener(Duration::ZERO);
+        local.accept_transcript(&ctx, "仅本机的内容".into(), true);
+        assert_eq!(local.request_id, 0);
+        assert!(local.captions[0].0.contains("仅本机"));
+
+        for mode in [Mode::Question, Mode::Continuous] {
+            let mut app = listener(Duration::ZERO);
+            app.session = Some(window(0, true));
+            app.input.mode = mode;
+            app.input.send_questions = mode == Mode::Continuous;
+            app.input_event(
+                &ctx,
+                InputEvent::Done(Ok(Outcome::Question(question.into()))),
+            );
+            assert!(
+                app.captions[0]
+                    .0
+                    .contains("语音 · 附图 #1 · 全景＋玩家框与地名")
+            );
+            check_pair(sent_images(app), 0, true);
+        }
+        let mut app = listener(Duration::ZERO);
+        app.auto_attach = false;
+        app.accept_transcript(&ctx, question.into(), false);
+        assert!(sent_images(app).is_empty());
+        for (age, enabled) in [(0, false), (4, true)] {
+            let mut app = listener(Duration::from_secs(age));
+            app.auto_attach = enabled;
+            app.ask(&ctx, question.into(), None);
+            assert!(sent_images(app).is_empty());
+        }
+        let mut app = listener(Duration::ZERO);
+        app.image_rejected(&anyhow::anyhow!("不支持图片输入"));
+        app.ask(&ctx, question.into(), None);
+        assert!(sent_images(app).is_empty());
+
+        let mut app = listener(Duration::ZERO);
+        app.ask(&ctx, question.into(), None);
+        let tiny = sent_images(app);
+        assert_eq!(tiny.len(), 1);
+        assert_eq!(tiny[0].dimensions(), (1, 1));
+
+        for hud in [true, false] {
+            let mut app = listener(Duration::ZERO);
+            app.session = Some(window(0, hud));
+            app.ask(&ctx, question.into(), None);
+            check_pair(sent_images(app), 0, hud);
+        }
+
+        // Both images must come from the approved blue frame, not the live red one.
+        let mut app = listener(Duration::ZERO);
+        app.session = Some(window(0, true));
+        let frame = window(2, true).question_frame().unwrap();
+        let observation = Observation {
+            game: GAME.into(),
+            minimap: String::new(),
+            tracker: String::new(),
+            target: String::new(),
+        };
+        let frozen = Snapshot {
+            time: frame.video.time,
+            result: recognize(&observation),
+            observation,
+            server: false,
+            preview: image::DynamicImage::ImageRgba8(frame.video.preview.clone()),
+            frame_size: frame.original.dimensions(),
+            original: frame.original,
+            dialog: None,
+        };
+        app.ask(&ctx, question.into(), Some(Arc::new(frozen)));
+        assert!(app.captions[0].0.contains("预览附图 · 全景＋原图局部"));
+        check_pair(sent_images(app), 2, false);
+        assert!(rx.try_recv().is_err());
+        server.abort();
+    }
+
+    #[test]
+    fn a_pause_after_a_full_question_still_accepts_the_follow_up() {
+        let (tx,rx)=mpsc::channel();
+        let result=transcribe(&|pcm| Ok(if pcm.len()<=2*RATE {"我是什么职业？"} else {"我是什么职业？请说明依据。"}.into()),
+          &AtomicBool::new(false),&AtomicBool::new(false),&|e|tx.send(e).unwrap(),|push|{
+            assert!(push(&vec![300;RATE]));
+            while !matches!(rx.recv_timeout(Duration::from_secs(2)).unwrap(),InputEvent::Preview(_)) {}
+            assert!(push(&vec![0;RATE*4/5]));
+            while !matches!(rx.recv_timeout(Duration::from_secs(2)).unwrap(),InputEvent::Paused(..)) {}
+            assert!(push(&vec![300;RATE/2]));
+            assert!(!push(&vec![0;RATE]));
+            Ok(())
+        }).unwrap();
+        assert!(matches!(result,Outcome::Question(text) if text=="我是什么职业？请说明依据。"));
+    }
+
+    #[test]
+    fn timing_starts_at_last_speech_not_when_recognition_finishes() {
+        let (tx, rx) = mpsc::channel();
+        let before = Instant::now();
+        let result = transcribe(
+            &|_| Ok("我几级".into()),
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+            &|event| tx.send(event).unwrap(),
+            |push| {
+                let mut packet = vec![300; RATE / 5];
+                packet.resize(RATE + RATE / 5, 0);
+                assert!(!push(&packet));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(matches!(result, Outcome::Question(_)));
+        let at = rx
+            .try_iter()
+            .find_map(|e| {
+                if let InputEvent::SpeechEnded(at) = e {
+                    Some(at)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert!(at + Duration::from_secs(1) >= before);
+        assert!(at + Duration::from_secs(1) <= Instant::now());
+    }
+
+    #[test]
+    fn incremental_audio_replaces_the_preview_and_only_commits_the_final_sentence() {
+        let ctx = egui::Context::default();
+        let mut app = simulated_listener();
+        app.draft = "未发送的键盘草稿".into();
+        let (tx, rx) = mpsc::channel();
+        let outcome = transcribe(
+            &|pcm| {
+                Ok(match pcm.len() {
+                    n if n == RATE / 2 => "向前走",
+                    RATE => "向前走吗",
+                    _ => "向前走吗？",
+                }
+                .into())
+            },
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+            &|e| tx.send(e).unwrap(),
+            |push| {
+                for expected in ["向前走", "向前走吗"] {
+                    assert!(push(&vec![300; RATE / 2]));
+                    loop {
+                        let event = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        let preview = matches!(event, InputEvent::Preview(_));
+                        app.input_event(&ctx, event);
+                        if preview {
+                            break;
+                        }
+                    }
+                    assert_eq!(app.input.preview, expected);
+                    assert!(app.captions.is_empty() && app.history.is_empty());
+                    assert_eq!(app.request_id, 0);
+                }
+                assert!(!push(&vec![0; RATE]));
+                Ok(())
+            },
+        );
+        for e in rx.try_iter() {
+            app.input_event(&ctx, e);
+        }
+        app.input_event(&ctx, InputEvent::Done(outcome));
+        assert_eq!(app.captions.len(), 1);
+        assert_eq!(app.captions[0].1, "向前走吗？");
+        assert_eq!(app.draft, "未发送的键盘草稿");
+        assert!(app.input.preview.is_empty() && !app.input.has_speech());
+    }
+
+    #[test]
+    fn a_failed_request_does_not_cancel_the_next_utterance_or_delete_either_caption() {
+        let ctx = egui::Context::default();
+        let mut app = simulated_listener();
+        app.input.send_questions = true;
+        app.models = super::super::providers::Models::new(true);
+        // Drop the original request and both retries before returning any data.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        app.settings = super::super::Settings::default();
+        app.settings.endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            for _ in 0..3 {
+                drop(listener.accept().unwrap());
+            }
+        });
+        app.settings.model = "test".into();
+        app.input_event(
+            &ctx,
+            InputEvent::Done(Ok(Outcome::Question("第一句".into()))),
+        );
+        assert_eq!(app.captions.len(), 1);
+        assert!(app.mood == Mood::Thinking);
+        app.listening_cancel = Some(Arc::new(AtomicBool::new(false)));
+        app.listening_worker = Some(thread::spawn(|| {}));
+        app.poll_voice(&ctx);
+        assert!(app.voice_active());
+        app.input_event(&ctx, InputEvent::SpeechStarted);
+        app.input_event(&ctx, InputEvent::Preview("下一".into()));
+        // Drain first so a fast final failure cannot hide a retry during poll().
+        let events: Vec<_> = (0..6)
+            .map(|_| app.rx.recv_timeout(Duration::from_secs(6)).unwrap())
+            .collect();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                Event::Network(1, _),
+                Event::Retry(1, 1),
+                Event::Network(1, _),
+                Event::Retry(1, 2),
+                Event::Network(1, _),
+                Event::Answer(1, _, Err(_))
+            ]
+        ));
+        server.join().unwrap();
+        for event in events {
+            let retry = matches!(event, Event::Retry(..));
+            app.tx.send(event).unwrap();
+            app.poll(&ctx);
+            if retry {
+                assert!(app.voice_active() && app.mood == Mood::Thinking);
+                assert!(app.notice.contains("重试"));
+                assert_eq!(app.input.preview, "下一");
+                assert_eq!(app.captions.len(), 1);
+                assert!(!app.captions[0].0.contains("未获回复"));
+            }
+        }
+        assert!(app.voice_active() && app.mood == Mood::Idle);
+        assert_eq!(app.input.preview, "下一");
+        assert_eq!(app.captions[0].1, "第一句");
+        assert!(app.captions[0].0.contains("未获回复"));
+        assert!(app.notice.contains("无法连接模型服务"));
+        assert_eq!(app.network.len(), 3);
+        assert!(app.history.is_empty());
+        app.input_event(
+            &ctx,
+            InputEvent::Done(Ok(Outcome::Question("下一句".into()))),
+        );
+        assert_eq!(app.captions.len(), 2);
+        assert_eq!(app.captions[1].1, "下一句");
+        assert!(app.captions[1].0.contains("未发送"));
+        assert_eq!(app.request_id, 1);
+        assert!(app.input.ready());
+    }
+
+    #[test]
+    fn live_disconnect_finishes_locally_and_still_allows_an_emergency_stop() {
+        let ctx = egui::Context::default();
+        for text in ["第二句", "向前走", "停止操作"] {
+            let mut app = simulated_listener();
+            app.input.send_questions = true;
+            app.listening_worker = Some(thread::spawn(|| {}));
+            app.input_event(&ctx, InputEvent::SpeechStarted);
+            app.finish_voice_locally();
+            app.input_event(&ctx, InputEvent::Done(Ok(Outcome::Question(text.into()))));
+            assert_eq!(app.captions[0].1, text);
+            assert_eq!(app.request_id, 0);
+            assert!(!app.input.send_questions && !app.input.local_only);
+            if text == "停止操作" {
+                assert!(app.captions[1].1.contains("已停止"));
+            } else {
+                assert!(app.captions[0].0.contains("仅本机"));
+                assert_eq!(app.captions.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn transcription_and_failure_are_visible_in_the_composer_at_both_window_sizes() {
+        for size in [egui::vec2(820., 600.), egui::vec2(1060., 760.)] {
+            let ctx = egui::Context::default();
+            super::super::theme(&ctx);
+            let mut app = simulated_listener();
+            app.input_event(&ctx, InputEvent::SpeechStarted);
+            app.input_event(&ctx, InputEvent::Preview("这句话正在本地转写".into()));
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            let check = |app: &mut App, expected: &str| {
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input.clone(), |ctx| app.render(ctx));
+                let output = ctx.run(input, |ctx| app.render(ctx));
+                let found = output.shapes.iter().any(|s| {
+                    let egui::Shape::Text(text) = &s.shape else {
+                        return false;
+                    };
+                    let bounds = text.galley.rect.translate(text.pos.to_vec2());
+                    text.galley.text().contains(expected)
+                        && screen.contains_rect(bounds)
+                        && s.clip_rect.contains_rect(bounds)
+                });
+                assert!(found, "未显示 {expected} @ {size:?}");
+            };
+            check(&mut app, "这句话正在本地转写");
+            app.input_event(&ctx, InputEvent::Progress(Phase::Recognizing, 0));
+            app.input_event(
+                &ctx,
+                InputEvent::Done(Err(voice::UnclearSpeech("请重试").into())),
+            );
+            check(&mut app, "没听清");
+        }
+    }
+
+    #[test]
+    fn while_busy_keep_local_text_without_replacing_the_pending_request() {
+        let ctx = egui::Context::default();
+        let mut app = simulated_listener();
+        app.mood = Mood::Thinking;
+        app.input.send_questions = true;
+        app.request_id = 7;
+        app.input_event(
+            &ctx,
+            InputEvent::Done(Ok(Outcome::Question("第二句话".into()))),
+        );
+        assert!(app.captions[0].0.contains("未发送"));
+        assert_eq!(app.captions[0].1, "第二句话");
+        assert!(app.history.is_empty() && app.input.ready());
+        assert!(app.mood == Mood::Thinking);
+        assert_eq!(app.request_id, 7);
+    }
+
+    #[test]
+    fn clear_or_cancel_discards_in_flight_previews_and_commands() {
+        let ctx = egui::Context::default();
+        let mut app = simulated_listener();
+        app.input_event(&ctx, InputEvent::SpeechStarted);
+        app.input_event(&ctx, InputEvent::Preview("走".into()));
+        app.speech = true;
+        app.say(&ctx, "上一轮回复".into());
+        assert!(app.voice_active() && app.speaking_worker.is_none());
+        app.clear_transcript();
+        app.input_event(&ctx, InputEvent::Preview("走到门口".into()));
+        app.input_event(
+            &ctx,
+            InputEvent::Done(Ok(Outcome::Question("走到门口".into()))),
+        );
+        assert!(app.input.preview.is_empty() && app.captions.is_empty());
+    }
+
+    #[test]
+    fn continuous_input_defaults_to_local_and_keeps_text_controls_available() {
+        let ctx = egui::Context::default();
+        let mut app = simulated_listener();
+        assert!(app.input.ready() && app.voice_active() && !app.busy());
+        assert!(!app.input.send_questions);
+        app.input_event(
+            &ctx,
+            InputEvent::Done(Ok(Outcome::Question("这段话只在本机".into()))),
+        );
+        assert_eq!(
+            app.captions,
+            [("你 · 语音 · 仅本机".into(), "这段话只在本机".into())]
+        );
+        assert!(app.history.is_empty());
+        assert_eq!(app.request_id, 0);
+        app.input.devices[0].muted = Some(true);
+        assert!(!app.input.ready());
+        app.input.devices[0].muted = Some(false);
+        app.input.continuous = false;
+        assert!(!app.input.ready());
+    }
+
+    #[test]
+    fn silence_rearms_quietly_but_device_failure_stops_continuous_listening() {
+        let ctx = egui::Context::default();
+        let mut app = simulated_listener();
+        let notice = app.notice.clone();
+        let silence = Phrase::default().speech().unwrap_err();
+        app.input_event(&ctx, InputEvent::Done(Err(silence)));
+        assert_eq!(app.notice, notice);
+        assert!(app.input.ready());
+        app.listening_cancel = Some(Arc::new(AtomicBool::new(false)));
+        app.input_event(&ctx, InputEvent::Progress(Phase::Recognizing, 0));
+        app.input_event(
+            &ctx,
+            InputEvent::Done(Err(voice::UnclearSpeech("低置信度").into())),
+        );
+        assert!(app.input.feedback.as_deref().unwrap().contains("没听清") && app.input.ready());
+        assert!(app.captions.is_empty() && app.history.is_empty());
+        app.input.send_questions = true;
+        app.listening_cancel = Some(Arc::new(AtomicBool::new(false)));
+        app.input_event(&ctx, InputEvent::Done(Err(anyhow::anyhow!("设备断开"))));
+        assert!(!app.input.ready() && !app.input.send_questions);
+        assert!(app.notice.contains("设备断开"));
+    }
+
+    #[test]
+    fn late_transcript_cannot_cross_permission_changes_or_interrupt_playback() {
+        let ctx = egui::Context::default();
+        let mut app = simulated_listener();
+        app.input.send_questions = true;
+        app.reset_voice_consent();
+        assert!(!app.input.send_questions && !app.voice_active());
+        let old = || InputEvent::Done(Ok(Outcome::Question("向前走".into())));
+        app.input_event(&ctx, old());
+        assert!(app.captions.is_empty());
+        app.listening_cancel = Some(Arc::new(AtomicBool::new(false)));
+        app.mood = Mood::Speaking;
+        app.poll_voice(&ctx);
+        assert!(!app.voice_active() && app.input.resume_at > Instant::now());
+        app.input_event(&ctx, old());
+        assert!(app.mood == Mood::Speaking && app.captions.is_empty());
+    }
+
+    #[test]
+    fn manual_input_discards_ambient_audio_before_taking_over() {
+        let ctx = egui::Context::default();
+        for (test, mode) in [(true, Mode::Test), (false, Mode::Question)] {
+            let mut app = simulated_listener();
+            app.listening_worker = Some(thread::spawn(|| {}));
+            app.start_input(&ctx, test);
+            assert!(!app.voice_active());
+            app.input_event(
+                &ctx,
+                InputEvent::Done(Ok(Outcome::Question("旧录音".into()))),
+            );
+            assert!(app.input.pending == Some(mode));
+            assert!(app.captions.is_empty() && !app.notice.contains("旧录音"));
+            app.cancel_input();
+            assert!(app.input.pending.is_none());
+        }
+    }
 
     #[test]
     fn silence_clicks_and_quiet_speech_are_distinct() {
@@ -535,7 +1610,7 @@ mod tests {
         assert!(!speech.append(&vec![0; RATE / 2]));
         let pcm = speech.speech().unwrap();
         assert!(pcm.len() < 2 * RATE);
-        assert_eq!(pcm.iter().max(), Some(&2000));
+        assert_eq!(pcm.iter().max(), Some(&250));
     }
 
     #[test]
@@ -558,9 +1633,9 @@ mod tests {
     fn changing_ocr_language_and_unplugging_input_do_not_redirect_voice() {
         let mut app = App::new();
         app.options.language = "en-US";
-        app.input.languages = Some(vec!["zh-CN".into()]);
+        app.input.decoder = None;
         assert_eq!(app.input.language, "zh-CN");
-        assert!(!app.input.missing_language());
+        assert!(app.input.decoder.is_none());
         app.input.devices.push(Device {
             id: "one".into(),
             name: "模拟麦克风".into(),
@@ -573,7 +1648,7 @@ mod tests {
         assert!(app.input.device().is_none());
         app.input.language = "en-US";
         app.start_input(&egui::Context::default(), false);
-        assert!(app.notice.contains("未安装"));
+        assert!(app.notice.contains("SenseVoice"));
         assert!(app.listening_worker.is_none());
     }
 

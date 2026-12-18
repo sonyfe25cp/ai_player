@@ -40,16 +40,22 @@ impl Profile {
     // A WebSocket is optional. Only derive a same-origin URL, never substitute
     // an unrelated host when a gateway lacks a Realtime route.
     pub fn realtime_endpoint(&self) -> Option<String> {
-        let mut url = assistant::endpoint(&self.endpoint).ok()?;
-        let path = url
-            .path()
-            .strip_suffix("/responses")
-            .or_else(|| url.path().strip_suffix("/chat/completions"))?;
-        url.set_path(&format!("{path}/realtime"));
-        url.set_scheme(if url.scheme() == "https" { "wss" } else { "ws" })
-            .ok()?;
-        Some(url.into())
+        realtime_endpoint(&self.endpoint)
     }
+}
+
+/// Derive the same-origin Realtime route for either a manual or a CC Switch
+/// endpoint. A remote plaintext exception never extends to a WebSocket.
+pub fn realtime_endpoint(endpoint: &str) -> Option<String> {
+    let mut url = assistant::endpoint(endpoint).ok()?;
+    let path = url
+        .path()
+        .strip_suffix("/responses")
+        .or_else(|| url.path().strip_suffix("/chat/completions"))?;
+    url.set_path(&format!("{path}/realtime"));
+    url.set_scheme(if url.scheme() == "https" { "wss" } else { "ws" })
+        .ok()?;
+    Some(url.into())
 }
 
 pub fn directory() -> Result<PathBuf> {

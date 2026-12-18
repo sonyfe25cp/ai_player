@@ -9,6 +9,7 @@ $expectedRemote = 'https://github.com/sonyfe25cp/ai_player.git'
 $sources = @(
     '.gitignore', 'Cargo.toml', 'Cargo.lock', 'VERSION', '打包.cmd',
     'scripts/package.ps1', 'scripts/install-voices.ps1', 'scripts/install-edge-voices.ps1',
+    'scripts/install-sensevoice.ps1',
     'data/forever.json', 'src/**/*.rs', 'tests/**/*.rs'
 )
 

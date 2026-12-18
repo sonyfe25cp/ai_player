@@ -1,7 +1,10 @@
-use super::{ACCENT, App, Event, MUTED, Mood, Settings, assistant, egui, save_settings};
+use super::{ACCENT, App, Event, MUTED, Settings, assistant, egui, save_settings};
 use anyhow::{Context, Result, ensure};
 use azeroth_companion::cc_switch::{self, Profile};
-use std::{path::PathBuf, thread};
+use std::{path::PathBuf, sync::Arc, thread};
+
+mod capabilities;
+use capabilities::Check;
 
 pub(super) fn probe() -> Result<()> {
     let profiles = cc_switch::discover()?;
@@ -44,6 +47,9 @@ pub(super) struct Models {
     bound: Option<Profile>,
     confirm_http: bool,
     realtime_model: String,
+    custom_realtime: bool,
+    image_check: Check,
+    stream_check: Check,
 }
 
 impl Models {
@@ -57,6 +63,9 @@ impl Models {
             bound: None,
             confirm_http: false,
             realtime_model: String::new(),
+            custom_realtime: false,
+            image_check: Check::Idle,
+            stream_check: Check::Idle,
         };
         if cfg!(test) {
             models.directory = None;
@@ -64,6 +73,9 @@ impl Models {
             models.refresh();
         }
         models.source = if manual {
+            // A saved manual endpoint may be a keyless local model. Recheck
+            // it once on use, just as for a freshly completed configuration.
+            models.image_check = Check::Editing;
             Source::Manual
         } else if models.profiles.is_empty() {
             Source::Local
@@ -76,7 +88,15 @@ impl Models {
     fn reset(&mut self) {
         self.bound = None;
         self.confirm_http = false;
-        self.realtime_model = "gpt-realtime".into();
+        self.realtime_model.clear();
+        self.custom_realtime = false;
+        self.image_check = Check::Idle;
+        self.stream_check = Check::Idle;
+    }
+
+    fn queue_checks(&mut self) {
+        self.image_check = Check::Queued;
+        self.stream_check = Check::Queued;
     }
 
     fn refresh(&mut self) {
@@ -126,6 +146,13 @@ impl App {
             || (self.models.source == Source::Manual && !self.settings.endpoint.trim().is_empty())
     }
 
+    pub(super) fn vision_destination(&self) -> (&str, &str) {
+        match &self.models.bound {
+            Some(p) => (&p.model, &p.endpoint),
+            None => (&self.settings.model, &self.settings.endpoint),
+        }
+    }
+
     // Do not copy CC Switch keys into editable text boxes or persisted settings.
     pub(super) fn model_settings(&self) -> Result<(Settings, bool)> {
         if self.models.source == Source::Manual {
@@ -141,6 +168,8 @@ impl App {
     }
 
     fn discard_model_context(&mut self) {
+        self.disable_control("模型接入已变化，请重新授权游戏操作。");
+        self.reset_voice_consent();
         self.history.clear();
         self.frozen = None;
         self.texture = None;
@@ -158,17 +187,24 @@ impl App {
         self.stop_speech();
         self.request_id += 1;
         let id = self.request_id;
-        self.mood = Mood::Thinking;
+        self.begin_request();
         self.notice = "正在测试文字问答。测试不含画面和对话历史。".into();
         let tx = self.tx.clone();
+        let scope = Arc::downgrade(&self.request_scope);
         thread::spawn(move || {
-            let result = assistant::ask_with_transport(
+            let result = assistant::ask_with_images(
                 &settings,
                 "连接测试，请只回复“收到”。",
                 None,
                 &[],
-                None,
+                &[],
                 allow_http,
+                &mut |attempt| {
+                    ensure!(scope.upgrade().is_some(), "连接测试已取消");
+                    let _ = tx.send(Event::Retry(id, attempt));
+                    context.request_repaint();
+                    Ok(())
+                },
             )
             .map(|_| ());
             let _ = tx.send(Event::Tested(id, result));
@@ -186,6 +222,9 @@ impl App {
             });
             if source != self.models.source {
                 self.discard_model_context();
+                if self.manual_models() {
+                    self.models.image_check = Check::Editing;
+                }
                 self.notice = "已切换问答来源，不会向新模型转发之前的对话。".into();
             }
             match self.models.source {
@@ -195,16 +234,50 @@ impl App {
                 Source::Switch => self.switch_controls(ui),
                 Source::Manual => self.manual_controls(ui),
             }
+            self.hybrid_controls(ui);
             if !self.has_model() {
+                if self.manual_models() {
+                    self.realtime_controls(ui);
+                }
                 return;
             }
-            if ui
-                .button("测试文字连接")
-                .on_hover_text("只发送一条测试文本，可能产生少量费用。")
-                .clicked()
-            {
-                self.test_model(ui.ctx().clone());
-            }
+            ui.horizontal_wrapped(|ui| {
+                self.models
+                    .image_check
+                    .show(ui, "图片", self.vision_destination().0);
+                let stream_model = if self.separate_stream() {
+                    &self.watch.settings.model
+                } else if self.models.realtime_model.is_empty() {
+                    self.vision_destination().0
+                } else {
+                    &self.models.realtime_model
+                };
+                self.models.stream_check.show(
+                    ui,
+                    "视频流",
+                    &format!("{stream_model} · Realtime 连续帧"),
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button("测试文字连接")
+                    .on_hover_text("只发送一条测试文本，可能产生少量费用。")
+                    .clicked()
+                {
+                    self.test_model(ui.ctx().clone());
+                }
+                let running =
+                    self.models.image_check.running() || self.models.stream_check.running();
+                if ui
+                    .add_enabled(!running, egui::Button::new("重新检测"))
+                    .on_hover_text(
+                        "分别检测图片和 Realtime 连续帧。只发送合成测试图，可能产生费用。",
+                    )
+                    .clicked()
+                {
+                    self.models.queue_checks();
+                }
+            });
             let can_start = self.watch.has_picture() && !self.busy();
             ui.collapsing("定时看图  /  普通视觉模型", |ui| {
                 ui.label("需支持图片输入。画面有变化时约每 10 秒对比一次，提问时立即看图。");
@@ -225,43 +298,10 @@ impl App {
                     }
                 }
             });
-            if let Some(profile) = self.models.bound.as_ref() {
-                if let Some(endpoint) = profile.realtime_endpoint() {
-                    ui.collapsing("全双工视频解说  /  Realtime", |ui| {
-                        ui.label("仅当该网关提供 Realtime 图像输入时可用。沿用同一供应商密钥。");
-                        ui.colored_label(ACCENT, &endpoint);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.models.realtime_model)
-                                .desired_width(265.0)
-                                .hint_text("实时模型名称"),
-                        );
-                        ui.colored_label(
-                            ACCENT,
-                            "将持续发送完整窗口，含聊天和角色名，最多约每秒 1 帧，可能持续计费。",
-                        );
-                        if !can_start {
-                            ui.colored_label(MUTED, "先开始捕捉并核对预览。");
-                        }
-                        if ui
-                            .add_enabled(can_start, egui::Button::new("同意并开始实时推流"))
-                            .clicked()
-                        {
-                            match self.model_settings() {
-                                Ok((mut config, _)) => {
-                                    config.endpoint = endpoint;
-                                    config.model = self.models.realtime_model.clone();
-                                    self.start_online(config, false, false);
-                                }
-                                Err(error) => self.notice = error.to_string(),
-                            }
-                        }
-                    });
-                } else {
-                    ui.colored_label(
-                        MUTED,
-                        "远程 HTTP 仅支持问答和定时看图。全双工需要安全的 Realtime 地址。",
-                    );
-                }
+            if self.models.bound.as_ref().is_some_and(|p| p.insecure) {
+                ui.colored_label(MUTED, "远程 HTTP 可附图问答，实时推流需 HTTPS。");
+            } else {
+                self.realtime_controls(ui);
             }
         });
     }
@@ -337,6 +377,10 @@ impl App {
                 "仅本次允许向上方地址明文发送",
             );
         }
+        ui.colored_label(
+            MUTED,
+            "接入后用合成图自动检测图片和视频流，可能计费。提问默认附带当前窗口图。",
+        );
         if ui
             .add_enabled(
                 !p.insecure || self.models.confirm_http,
@@ -349,9 +393,12 @@ impl App {
                     self.history.clear();
                     self.models.bound = Some(p.clone());
                     self.notice = format!(
-                        "已接入 {} · {}。尚未联网，可测试文字连接或开始看图。",
+                        "已接入 {} · {}。图片和视频流检测结果见「模型接入」。",
                         p.name, p.model
                     );
+                    self.models.queue_checks();
+                    self.reset_voice_consent();
+                    self.disable_control("模型接入已变化，请重新授权游戏操作。");
                 }
                 Err(error) => self.notice = error.to_string(),
             }
@@ -363,37 +410,28 @@ impl App {
             MUTED,
             "Chat Completions 可填基础地址，Responses 请填完整的 /responses 路径。",
         );
-        if ui
-            .add(
-                egui::TextEdit::singleline(&mut self.settings.endpoint)
-                    .desired_width(275.0)
-                    .hint_text("接口地址，例如 https://host/v1"),
-            )
-            .changed()
-        {
-            self.settings.key.clear();
-            self.discard_model_context();
-        }
-        if ui
-            .add(
-                egui::TextEdit::singleline(&mut self.settings.model)
-                    .desired_width(275.0)
-                    .hint_text("模型名称"),
-            )
-            .changed()
-        {
+        ui.colored_label(
+            MUTED,
+            "结束编辑后用合成图自动检测，可能计费。提问默认附带当前窗口图。",
+        );
+        let (changed, focused) = connection_fields(ui, &mut self.settings, false);
+        if changed {
+            self.reset_voice_consent();
+            self.disable_control("模型设置已变化，请重新授权游戏操作。");
             self.history.clear();
+            self.frozen = None;
+            self.texture = None;
+            self.models.image_check = Check::Editing;
+            if !self.models.custom_realtime {
+                self.models.stream_check = Check::Idle;
+            }
         }
-        if ui
-            .add(
-                egui::TextEdit::singleline(&mut self.settings.key)
-                    .password(true)
-                    .desired_width(275.0)
-                    .hint_text("API Key（仅本次运行）"),
-            )
-            .changed()
-        {
-            self.history.clear();
+        if matches!(self.models.image_check, Check::Editing) {
+            let ready = !self.settings.model.trim().is_empty()
+                && assistant::endpoint(&self.settings.endpoint).is_ok();
+            if self.models.image_check.finish_edit(focused, ready) && !self.models.custom_realtime {
+                self.models.stream_check = Check::Queued;
+            }
         }
         if ui.button("保存地址和模型").clicked() {
             self.notice = match save_settings(&self.settings) {
@@ -402,6 +440,116 @@ impl App {
             };
         }
     }
+
+    fn realtime_controls(&mut self, ui: &mut egui::Ui) {
+        ui.collapsing("全双工视频解说  /  Realtime", |ui| {
+            if self.manual_models()
+                && self.has_model()
+                && ui
+                    .checkbox(&mut self.models.custom_realtime, "单独填写实时地址和密钥")
+                    .changed()
+            {
+                self.models.stream_check = Check::Queued;
+            }
+            if self.separate_stream() {
+                ui.label("独立的实时连接。结束编辑后用合成图检测，可能计费。");
+                let config = &mut self.watch.settings;
+                let (changed, focused) = connection_fields(ui, config, true);
+                if changed {
+                    self.models.stream_check = Check::Editing;
+                }
+                self.models.stream_check.finish_edit(
+                    focused,
+                    !config.endpoint.trim().is_empty() && !config.model.trim().is_empty(),
+                );
+                if !self.has_model() {
+                    self.models
+                        .stream_check
+                        .show(ui, "视频流", "Realtime 连续帧");
+                    if ui
+                        .add_enabled(
+                            !self.models.stream_check.running(),
+                            egui::Button::new("检测视频流"),
+                        )
+                        .clicked()
+                    {
+                        self.models.stream_check = Check::Queued;
+                    }
+                }
+            } else {
+                ui.label("使用同一网关和密钥，实时模型留空时沿用问答模型。");
+                if let Some(endpoint) = cc_switch::realtime_endpoint(self.vision_destination().1) {
+                    ui.colored_label(ACCENT, endpoint);
+                }
+                let hint = self.vision_destination().0.to_owned();
+                let model = ui.add(
+                    egui::TextEdit::singleline(&mut self.models.realtime_model)
+                        .desired_width(265.0)
+                        .hint_text(hint),
+                );
+                if model.changed() {
+                    self.models.stream_check = Check::Editing;
+                }
+                self.models
+                    .stream_check
+                    .finish_edit(model.has_focus(), true);
+            }
+            ui.colored_label(
+                ACCENT,
+                "将持续发送完整窗口，含聊天、角色名等。最多约每秒 1 帧，可能持续计费。",
+            );
+            if !self.watch.has_picture() {
+                ui.colored_label(MUTED, "先开始捕捉，核对预览后再连接。");
+            }
+            if ui
+                .add_enabled(
+                    self.watch.has_picture(),
+                    egui::Button::new("同意并开始实时推流"),
+                )
+                .clicked()
+            {
+                match self.stream_settings() {
+                    Ok(config) => self.start_online(config, false, false),
+                    Err(error) => self.notice = error.to_string(),
+                }
+            }
+        });
+    }
+}
+
+// Commit edits only when leaving the group. Never probe a partially typed key.
+fn connection_fields(ui: &mut egui::Ui, config: &mut Settings, realtime: bool) -> (bool, bool) {
+    let endpoint = ui.add(
+        egui::TextEdit::singleline(&mut config.endpoint)
+            .desired_width(275.0)
+            .hint_text(if realtime {
+                "wss://主机/v1/realtime"
+            } else {
+                "接口地址，例如 https://host/v1"
+            }),
+    );
+    if endpoint.changed() {
+        config.key.clear();
+    }
+    let model = ui.add(
+        egui::TextEdit::singleline(&mut config.model)
+            .desired_width(275.0)
+            .hint_text(if realtime {
+                "实时模型名"
+            } else {
+                "模型名称"
+            }),
+    );
+    let key = ui.add(
+        egui::TextEdit::singleline(&mut config.key)
+            .password(true)
+            .desired_width(275.0)
+            .hint_text("API Key（仅本次运行）"),
+    );
+    (
+        endpoint.changed() || model.changed() || key.changed(),
+        endpoint.has_focus() || model.has_focus() || key.has_focus(),
+    )
 }
 
 #[cfg(test)]
@@ -486,11 +634,13 @@ mod tests {
         assert!(labels.contains_key("http://example.invalid:8000/openai/v1/responses"));
         click(&mut app, &ctx, "一键接入");
         assert!(!app.has_model());
+        assert!(!app.models.image_check.running() && !app.models.stream_check.running());
         let consent = "仅本次允许向上方地址明文发送";
         click(&mut app, &ctx, consent);
         assert!(app.models.confirm_http && !app.has_model());
         click(&mut app, &ctx, "一键接入");
         assert!(app.cc_bound());
+        assert!(app.models.image_check.running() && app.models.stream_check.running());
         let (chosen, approved) = app.model_settings()?;
         assert!(approved);
         assert_eq!(chosen.key, "hidden-test-key");
@@ -499,8 +649,15 @@ mod tests {
         let labels = draw(&mut app, &ctx, vec![]);
         assert!(labels.contains_key("测试文字连接"));
         assert!(!labels.contains_key("全双工视频解说  /  Realtime"));
+        // No request to the simulated remote HTTP gateway. Exercise the
+        // transport restriction separately from the queued image probe.
+        app.models.image_check = Check::Idle;
+        app.poll_capabilities(&ctx);
+        assert!(matches!(app.models.stream_check, Check::Unavailable));
+        assert!(!app.image_unsupported());
         click(&mut app, &ctx, "解除接入");
         assert!(!app.has_model() && !app.models.confirm_http);
+        assert!(matches!(app.models.stream_check, Check::Idle));
         click(&mut app, &ctx, consent);
         click(&mut app, &ctx, "刷新配置");
         assert!(!app.has_model() && !app.models.confirm_http);
@@ -512,5 +669,117 @@ mod tests {
         std::fs::remove_file(file)?;
         std::fs::remove_dir(dir)?;
         Ok(())
+    }
+
+    #[test]
+    fn manual_realtime_uses_current_model_or_its_own_credentials() -> Result<()> {
+        let mut app = App::new();
+        app.models = Models::new(true);
+        app.settings = Settings {
+            endpoint: "https://example.invalid/gateway/v1/responses".into(),
+            model: "chat-model".into(),
+            key: "hidden-test-key".into(),
+        };
+        let ctx = Context::default();
+        draw(&mut app, &ctx, vec![]);
+        assert!(app.models.image_check.running() && app.models.stream_check.running());
+        let shared = app.stream_settings()?;
+        assert_eq!(shared.endpoint, "wss://example.invalid/gateway/v1/realtime");
+        assert_eq!(shared.model, "chat-model");
+        assert_eq!(shared.key, app.settings.key);
+        app.models.realtime_model = "other-model".into();
+        assert_eq!(app.stream_settings()?.model, "other-model");
+        app.models.custom_realtime = true;
+        app.watch.settings.endpoint = "wss://alternate.invalid/v1/realtime".into();
+        assert!(app.stream_settings()?.key.is_empty());
+        app.watch.settings.key = "separate".into();
+        assert_eq!(app.stream_settings()?.key, "separate");
+        assert_eq!(app.model_settings()?.0.key, "hidden-test-key");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn detection_is_once_per_connection_and_does_not_block_questions() {
+        use axum::{
+            Json, Router,
+            http::StatusCode,
+            routing::{get, post},
+        };
+        use serde_json::{Value, json};
+        use std::{
+            sync::mpsc,
+            time::{Duration, Instant},
+        };
+        let (tx, rx) = mpsc::channel();
+        let stream = tx.clone();
+        let api = Router::new()
+            .route(
+                "/v1/responses",
+                post(move |Json(body): Json<Value>| async move {
+                    assert_eq!(body["model"], "current");
+                    assert_eq!(body["input"].as_array().unwrap().len(), 1);
+                    assert_eq!(body["input"][0]["content"][1]["type"], "input_image");
+                    assert!(!body.to_string().contains("私密消息"));
+                    tx.send("image").unwrap();
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error":{"code":"unsupported_image_input"}})),
+                    )
+                }),
+            )
+            .route(
+                "/v1/realtime",
+                get(move || async move {
+                    stream.send("stream").unwrap();
+                    StatusCode::UNAUTHORIZED
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut app = App::new();
+        app.models = Models::new(true);
+        app.settings = Settings {
+            endpoint: format!("http://{}/v1/responses", listener.local_addr().unwrap()),
+            model: "current".into(),
+            key: String::new(),
+        };
+        app.history.push(super::super::Turn {
+            question: "私密消息".into(),
+            answer: "历史".into(),
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+        let ctx = Context::default();
+        for pass in 0..2 {
+            if pass == 1 {
+                click(&mut app, &ctx, "重新检测");
+            }
+            let start = Instant::now();
+            loop {
+                draw(&mut app, &ctx, vec![]);
+                app.poll_capabilities(&ctx);
+                assert!(!app.busy() && app.watch.live.is_none() && app.captions.is_empty());
+                if !app.models.image_check.running() && !app.models.stream_check.running() {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(5));
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(app.image_unsupported());
+            assert!(matches!(app.models.stream_check, Check::Unknown(_)));
+            let mut calls = rx.try_iter().collect::<Vec<_>>();
+            calls.sort();
+            assert_eq!(calls, ["image", "stream"]);
+        }
+        let (late, old) = mpsc::channel();
+        let active = Arc::new(());
+        let scope = Arc::downgrade(&active);
+        app.models.image_check = Check::Running {
+            rx: old,
+            _active: active,
+        };
+        app.discard_model_context();
+        assert!(scope.upgrade().is_none());
+        assert!(late.send(Ok(())).is_err());
+        assert!(matches!(app.models.image_check, Check::Idle));
+        server.abort();
     }
 }
