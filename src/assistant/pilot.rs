@@ -12,6 +12,7 @@ const INSTRUCTIONS: &str = r#"你是《魔兽世界：无限》的 PvE 游戏助
 动作已发出不代表成功。只根据可见证据更新进度，目标消失不证明击杀，计数达标不证明已交付。短暂等待已知变化才 wait。委托不明、无法安全确认下一步、持续无进展、游戏失去正常场景、聊天输入打开、出现无关面板或有风险时 stop。禁止 PvP、聊天、交易、购物、丢弃物品、改设置、操作其他菜单或替玩家选择奖励。需要选择奖励时 stop 交还玩家。
 只输出一个严格 JSON 对象，格式为 {"progress":"当前阶段及已确认的进度","step":{"action":"wait"}}。两字段必填，禁止 Markdown、额外字段、脚本、动作序列和推理过程。progress 为最多 200 字的单行状态摘要，可用空字符串。摘要供下一帧参考，简述当前目标、已确认进度、已试路线与结果、剩余阶段和下一小步，不能将拟议动作写成已完成。step 只能取下列格式之一，数字必须为整数。
 {"action":"move","key":"W","ms":400} 仅大写 W 前进、S 后退、A 左转、D 右转、Q 左移、E 右移，持续 100 到 800 毫秒。
+{"action":"approach","x":500,"y":420} 前方直路安全、无遮挡时优先用一次 approach 代替反复短按 W。选沿路可见、纹理清晰的静止地面标记（如 NPC 脚边的石板角），x=390..610，y=300..530。禁止选姓名板、天空、界面、自身或移动单位。本机跟踪标记，按住 W 并用 A/D 微调，接近、丢失、受阻、有风险或满 6 秒即松键。不会点击，停下后须重新核实目标。
 {"action":"map"} 切换地图。
 {"action":"journal"} 切换任务日志。
 {"action":"target"} 按本机配置选中目标。
@@ -48,6 +49,7 @@ pub enum DialogButton {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Move { key: String, ms: u64 },
+    Approach { x: u16, y: u16 },
     Target,
     Attack,
     Cast { slot: u8 },
@@ -80,6 +82,7 @@ struct Envelope {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Reply {
     Move { key: String, ms: u64 },
+    Approach { x: u16, y: u16 },
     Target {},
     Attack {},
     Cast { slot: u8 },
@@ -97,6 +100,11 @@ enum Reply {
     Wait {},
     Done { reason: String },
     Stop { reason: String },
+}
+
+/// Ground landmarks are limited to a narrow forward corridor in the full frame.
+pub fn valid_waypoint(x: u16, y: u16) -> bool {
+    (390..=610).contains(&x) && (300..=530).contains(&y)
 }
 
 fn single_line(text: &str, max: usize) -> bool {
@@ -129,6 +137,7 @@ pub fn parse(text: &str) -> Result<Decision> {
         {
             Action::Move { key, ms }
         }
+        Reply::Approach { x, y } if valid_waypoint(x, y) => Action::Approach { x, y },
         Reply::Target {} => Action::Target,
         Reply::Attack {} => Action::Attack,
         Reply::Cast { slot } if (1..=10).contains(&slot) => Action::Cast { slot },
@@ -278,7 +287,7 @@ mod tests {
         let text = scoped_instructions(r#"{"allowed_actions":["stop","wait","dialog"]}"#);
         assert!(text.contains(r#"{"action":"dialog""#) && text.contains(r#"{"action":"stop""#));
         for other in [
-            "attack", "flight", "done", "journal", "npc", "point", "cast", "jump",
+            "attack", "flight", "done", "journal", "npc", "point", "cast", "jump", "approach",
         ] {
             assert!(!text.contains(&format!(r#""action":"{other}""#)));
         }
@@ -326,6 +335,30 @@ mod tests {
             ),
         ] {
             assert_eq!(propose(text).unwrap(), action);
+        }
+    }
+
+    #[test]
+    fn approach_only_accepts_one_forward_waypoint_without_input_parameters() {
+        for (x, y) in [(390, 300), (610, 530), (500, 420)] {
+            let step = json!({"action":"approach","x":x,"y":y});
+            assert_eq!(
+                propose(&step.to_string()).unwrap(),
+                Action::Approach { x, y }
+            );
+        }
+        for bad in [
+            r#"{"action":"approach","x":389,"y":420}"#,
+            r#"{"action":"approach","x":611,"y":420}"#,
+            r#"{"action":"approach","x":500,"y":299}"#,
+            r#"{"action":"approach","x":500,"y":531}"#,
+            r#"{"action":"approach","x":500,"y":420,"ms":6000}"#,
+            r#"{"action":"approach","x":500,"y":420,"key":"W"}"#,
+            r#"{"action":"approach","x":500,"x":495,"y":420}"#,
+            r#"{"action":"approach","x":500.5,"y":420}"#,
+            r#"{"action":"approach","x":500}"#,
+        ] {
+            assert!(propose(bad).is_err(), "{bad}");
         }
     }
 

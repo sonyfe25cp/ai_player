@@ -306,6 +306,25 @@ const pilotRequest = {
 const move = { action: "move", key: "W", ms: 400 };
 const proposal = step => JSON.stringify({ progress: "", step });
 
+test("pilot | approach needs an explicit action grant and a bounded ground landmark", async () => {
+  const approach = { action: "approach", x: 500, y: 420 };
+  const ask = (request, step) => runTurn(request, async () => ({ text: proposal(step) }));
+  await assert.rejects(ask(pilotRequest, approach));
+  const request = { ...pilotRequest, question: JSON.stringify({
+    goal: "走到桥头", state: JSON.stringify({ allowed_actions: ["approach", "move", "stop"] }), history: [],
+  }) };
+  for (const [x, y] of [[390, 300], [610, 530], [500, 420]]) {
+    const step = { ...approach, x, y };
+    assert.equal(await ask(request, step), proposal(step));
+  }
+  for (const fields of [
+    { x: 389 }, { x: 611 }, { y: 299 }, { y: 531 }, { x: "500" }, { y: 400.5 },
+    { key: "W" }, { ms: 800 }, { x: undefined },
+  ]) {
+    await assert.rejects(ask(request, { ...approach, ...fields }));
+  }
+});
+
 test("pilot | strict schema rejects ungranted, malformed and coerced proposals", async () => {
   const invalid = [
     { action: "attack" }, { action: "wait", key: "W" }, { ...move, key: "F4" },

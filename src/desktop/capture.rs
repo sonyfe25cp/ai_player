@@ -43,6 +43,7 @@ use windows_capture::{
 
 type CaptureError = Box<dyn std::error::Error + Send + Sync>;
 const VIDEO_INTERVAL: Duration = Duration::from_millis(166);
+const STEERING_INTERVAL: Duration = Duration::from_millis(75);
 const OCR_INTERVAL: Duration = Duration::from_millis(600);
 const PLAYER_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -206,6 +207,7 @@ struct FeedState {
 // appended to chat, the recognition protocol or the observation history.
 struct GameOcr {
     since: Instant,
+    steering: bool,
     samples: VecDeque<(Instant, (u32, u32), GameObservation)>,
 }
 
@@ -401,10 +403,19 @@ impl Session {
         if enabled {
             state.game.get_or_insert_with(|| GameOcr {
                 since: Instant::now(),
+                steering: false,
                 samples: VecDeque::new(),
             });
         } else {
             state.game = None;
+        }
+    }
+
+    // Request lower latency only during turns, local searches and pointer
+    // paths. The game OCR and remote model retain their own independent limits.
+    pub(super) fn set_steering(&self, active: bool) {
+        if let Some(game) = self.feed.state.lock().unwrap().game.as_mut() {
+            game.steering = active;
         }
     }
 
@@ -496,11 +507,23 @@ impl GraphicsCaptureApiHandler for Sampler {
         control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
         let now = Instant::now();
-        if self
-            .last
-            .is_some_and(|last| now.duration_since(last) < VIDEO_INTERVAL)
-            || !self.feed.accepts(now)
-        {
+        if let Some(last) = self.last {
+            let elapsed = now.duration_since(last);
+            if elapsed < STEERING_INTERVAL
+                || (elapsed < VIDEO_INTERVAL
+                    && !self
+                        .feed
+                        .state
+                        .lock()
+                        .unwrap()
+                        .game
+                        .as_ref()
+                        .is_some_and(|g| g.steering))
+            {
+                return Ok(());
+            }
+        }
+        if !self.feed.accepts(now) {
             return Ok(());
         }
         self.last = Some(now);

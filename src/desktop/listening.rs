@@ -491,6 +491,8 @@ pub(super) fn probe() -> Result<String> {
         ("向前走", Order::Move(Direction::Forward)),
         ("哎，控制人物往前走。", Order::Move(Direction::Forward)),
         ("快点往前走。", Order::Move(Direction::Forward)),
+        ("用技能二。", Order::Cast(2)),
+        ("按按技能二。", Order::Cast(2)),
         ("OK，已经可以了，快去找尸体。", Order::Goal),
         ("向前走到路口然后左转", Order::Goal),
         ("帮我攻击前面的敌人", Order::Goal),
@@ -2111,6 +2113,8 @@ mod tests {
                 "OK已经可以了，快去找尸体。",
                 "你可以替我移动。",
                 "哎，控制人物往前走。",
+                "用技能2。",
+                "按按技能2。",
             ] {
                 app.listening_cancel = Some(Arc::new(AtomicBool::new(false)));
                 let before = app.captions.len();
@@ -2132,6 +2136,7 @@ mod tests {
         for text in [
             "第二句",
             "向前走",
+            "用技能2。",
             "快去找尸体",
             "你可以替我移动",
             "停止操作",

@@ -13,6 +13,7 @@ const line = (maxLength, minLength = 1) => str({
 const scene = { x: range(120, 820), y: range(180, 760) };
 const steps = {
   move: { key: oneOf(["W", "A", "S", "D", "Q", "E"]), ms: range(100, 800) },
+  approach: { x: range(390, 610), y: range(300, 530) },
   target: {}, attack: {}, cast: { slot: range(1, 10) }, interact: {},
   npc: scene, flight_service: {}, flight_ready: {},
   flight: { destination: line(48), x: range(25, 900), y: range(65, 915) },

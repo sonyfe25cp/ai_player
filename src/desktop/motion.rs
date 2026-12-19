@@ -1,13 +1,13 @@
-//! Portable v1 motion profiles. This module only computes timed window pixels.
-//! Algorithm: https://github.com/sonyfe25cp/input-motion-profile/blob/main/motionprofile/model.py
-//! Synthetic curve: https://github.com/sonyfe25cp/input-motion-profile/blob/main/go/motionprofile/profile_test.go
+//! Smooth default motion and optional portable v1 profiles. This module only
+//! computes timed window pixels.
+//! v1: https://github.com/sonyfe25cp/input-motion-profile/blob/main/motionprofile/model.py
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{fs::File, io::Read, path::Path, time::Duration};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Profile {
-    bands: [Band; 3],
+    bands: Option<[Band; 3]>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -23,19 +23,6 @@ struct Band {
     ms: f64,
     along: [f64; 9],
     across: [f64; 9],
-}
-
-impl Default for Profile {
-    fn default() -> Self {
-        Self {
-            // The upstream Go test's synthetic knots with local distance timings.
-            bands: [180., 300., 440.].map(|ms| Band {
-                ms,
-                along: [0., 0.04, 0.15625, 0.32, 0.5, 0.68, 0.84, 0.96, 1.],
-                across: [0., 0.02, 0.05, 0.08, 0.09, 0.08, 0.05, 0.02, 0.],
-            }),
-        }
-    }
 }
 
 impl Profile {
@@ -91,7 +78,9 @@ impl Profile {
                 "轨迹模型中的按键时间分位数无效"
             );
         }
-        Ok(Self { bands: data.bands })
+        Ok(Self {
+            bands: Some(data.bands),
+        })
     }
 
     /// Points carry deadlines relative to one start time. Preserve excursions
@@ -118,22 +107,40 @@ impl Profile {
         let (x, y) = (f64::from(start.0), f64::from(start.1));
         let (dx, dy) = (f64::from(end.0) - x, f64::from(end.1) - y);
         let distance = dx.hypot(dy);
-        let band = &self.bands[usize::from(distance >= 160.) + usize::from(distance >= 400.)];
-        let count = ((band.ms * f64::from(hz) / 1000.).ceil() as usize).max(2);
+        // Preserve v1's distance bands when the player supplied a profile.
+        // The default has continuous timing, including short corrections and
+        // long sweeps that used to share one fixed duration above 400 px.
+        let band = self
+            .bands
+            .as_ref()
+            .map(|bands| &bands[usize::from(distance >= 160.) + usize::from(distance >= 400.)]);
+        let ms = band.map_or_else(
+            || (90. + 7. * distance.sqrt() + 0.26 * distance).clamp(100., 1500.),
+            |b| b.ms,
+        );
+        let count = ((ms * f64::from(hz) / 1000.).ceil() as usize).max(2);
         let mut points = Vec::with_capacity(count + 1);
         points.push(first);
         for i in 1..count {
             let t = i as f64 / count as f64;
-            let a = spline(&band.along, t);
-            let b = spline(&band.across, t);
+            let (a, b) = if let Some(band) = band {
+                (spline(&band.along, t), spline(&band.across, t))
+            } else {
+                // Minimum-jerk progress: velocity and acceleration are zero
+                // at both ends. Keep the lateral offset under 24 pixels even
+                // on a full-width sweep and negligible for short corrections.
+                let a = t.powi(3) * (10. + t * (6. * t - 15.));
+                let bend = 24. / (800. + distance);
+                (a, 4. * a * (1. - a) * bend)
+            };
             points.push(Point {
-                time: Duration::from_secs_f64(band.ms * t / 1000.),
+                time: Duration::from_secs_f64(ms * t / 1000.),
                 x: (x + dx * a - dy * b).round() as i32,
                 y: (y + dy * a + dx * b).round() as i32,
             });
         }
         points.push(Point {
-            time: Duration::from_secs_f64(band.ms / 1000.),
+            time: Duration::from_secs_f64(ms / 1000.),
             x: end.0 as i32,
             y: end.1 as i32,
         });
@@ -184,8 +191,12 @@ mod tests {
     }
 
     #[test]
-    fn samples_distance_bands_and_signed_rotations_at_120_hz() {
-        let p = Profile::default();
+    fn imported_profiles_keep_distance_bands_and_signed_rotations_at_120_hz() {
+        let mut data = sample();
+        for (index, ms) in [180, 300, 440].into_iter().enumerate() {
+            data["bands"][index]["ms"] = json!(ms);
+        }
+        let p = Profile::read(data.to_string().as_bytes()).unwrap();
         for (distance, ms, count) in [
             (159, 180, 23),
             (160, 300, 37),
@@ -215,6 +226,32 @@ mod tests {
         );
         assert!(p.move_to((u32::MAX, 0), (1, 1)).is_empty());
         assert_eq!(p.move_to((200, 100), (0, 100))[18].y, 82);
+    }
+
+    #[test]
+    fn default_timing_scales_continuously_and_the_arc_remains_shallow() {
+        let p = Profile::default();
+        let duration = |px| p.move_to((0, 0), (px, 0)).last().unwrap().time;
+        for boundary in [160, 400] {
+            let delta = duration(boundary) - duration(boundary - 1);
+            assert!(delta < Duration::from_millis(1));
+        }
+        assert!(duration(12) < duration(100));
+        assert!(duration(400) < duration(900));
+        assert!(duration(900) < duration(1600));
+        for width in [12, 160, 400, 1200, 3840] {
+            let path = p.move_to((0, 0), (width, 0));
+            assert!(path.iter().all(|p| (0..=24).contains(&p.y)));
+            assert!(
+                path.windows(2)
+                    .all(|w| w[0].x <= w[1].x && w[0].time < w[1].time)
+            );
+            assert_eq!(path.last().unwrap().x, width as i32);
+            assert_eq!(path.last().unwrap().y, 0);
+            let distance = |i: usize| path[i + 1].x - path[i].x;
+            assert!(distance(0) < distance(path.len() / 2));
+            assert!(distance(path.len() - 2) < distance(path.len() / 2));
+        }
     }
 
     #[test]

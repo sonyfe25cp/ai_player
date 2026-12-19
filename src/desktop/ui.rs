@@ -204,17 +204,14 @@ impl App {
                         {
                             self.settings_open = !self.settings_open;
                         }
-                        if self.control.enabled() {
-                            if ui
+                        self.control_switch(ui);
+                        if self.control.enabled()
+                            && ui
                                 .add(Button::new(RichText::new("立即停止").color(ALERT)))
-                                .on_hover_text("关闭游戏操作  ·  Ctrl+Alt+F9")
+                                .on_hover_text("关闭游戏操作  ·  Ctrl+Alt+F9 或 F12")
                                 .clicked()
-                            {
-                                self.disable_control("已急停，游戏操作已关闭。");
-                            }
-                            if ui.available_width() > 350. {
-                                ui.colored_label(ALERT, "键鼠已开启");
-                            }
+                        {
+                            self.disable_control("已急停，游戏操作已关闭。");
                         }
                         if self.watch.live.is_some()
                             && ui
@@ -225,24 +222,22 @@ impl App {
                             self.stop_live();
                         }
                         ui.add_space(10.);
-                        let (label, color) = match self.mood {
-                            Mood::Idle if self.voice_active() => (self.input.status(), MINT),
-                            Mood::Idle => ("待命", MUTED),
-                            Mood::Listening => (self.input.status(), MINT),
-                            Mood::Thinking => ("正在思考", ACCENT),
-                            Mood::Speaking if self.narrator.previewing => ("正在试听", ACCENT),
-                            Mood::Speaking => ("正在播报", ACCENT),
-                        };
-                        if self.mood == Mood::Speaking && !self.narrator.previewing {
-                            if ui
-                                .add(Button::new((icon("\u{e71a}", ACCENT), "停止播报")))
-                                .clicked()
-                            {
-                                self.suspend_chat_feedback();
-                                self.stop_speech();
+                        match self.mood {
+                            Mood::Idle if !self.voice_active() => {}
+                            Mood::Idle | Mood::Listening => status(ui, self.input.status(), MINT),
+                            Mood::Thinking => status(ui, "正在思考", ACCENT),
+                            Mood::Speaking if self.narrator.previewing => {
+                                status(ui, "正在试听", ACCENT)
                             }
-                        } else {
-                            status(ui, label, color);
+                            Mood::Speaking => {
+                                if ui
+                                    .add(Button::new((icon("\u{e71a}", ACCENT), "停止播报")))
+                                    .clicked()
+                                {
+                                    self.suspend_chat_feedback();
+                                    self.stop_speech();
+                                }
+                            }
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.add(
@@ -253,6 +248,74 @@ impl App {
                     });
                 });
             });
+    }
+
+    fn control_switch(&mut self, ui: &mut Ui) {
+        let supported = self.options.game == azeroth_companion::model::GAME;
+        let ready = supported && self.session.is_some() && self.watch.has_picture();
+        let enabled = self.control.enabled();
+        ui.add_enabled(enabled || ready, |ui: &mut Ui| {
+            let (id, rect) = ui.allocate_space(vec2(110., 34.));
+            // A stop or capture loss between press and release must never re-arm.
+            let mut response = ui.interact(rect, id.with(enabled), egui::Sense::click());
+            if response.clicked() {
+                self.toggle_control();
+            }
+            let on = self.control.enabled();
+            if on != enabled {
+                response.mark_changed();
+            }
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::Checkbox,
+                    ui.is_enabled(),
+                    on,
+                    "授权操作",
+                )
+            });
+            let painter = ui.painter();
+            if response.hovered() || response.has_focus() {
+                let visuals = ui.style().interact(&response);
+                painter.rect(
+                    rect,
+                    7,
+                    visuals.bg_fill,
+                    visuals.bg_stroke,
+                    egui::StrokeKind::Inside,
+                );
+            }
+            painter.text(
+                rect.left_center() + vec2(6., 0.),
+                egui::Align2::LEFT_CENTER,
+                "授权操作",
+                FontId::proportional(14.),
+                if on { MINT } else { TEXT },
+            );
+            let center = rect.right_center() - vec2(23., 0.);
+            let track = egui::Rect::from_center_size(center, vec2(34., 18.));
+            painter.rect_filled(
+                track,
+                9,
+                if on {
+                    MINT
+                } else {
+                    Color32::from_rgb(76, 94, 104)
+                },
+            );
+            painter.circle_filled(
+                center + vec2(if on { 8. } else { -8. }, 0.),
+                6.5,
+                if on { BACKGROUND } else { TEXT },
+            );
+            response
+        })
+        .on_disabled_hover_text(if supported {
+            "请先开始捕捉，等待游戏画面出现。"
+        } else {
+            "当前游戏仅支持观察和问答。"
+        })
+        .on_hover_text(self.control.switch_hint())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
     }
 
     fn notice_line(&self, ui: &mut Ui) {

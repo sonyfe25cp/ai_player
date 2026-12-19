@@ -25,6 +25,7 @@ const INDEX: &str = r#"溪灯 · 离线 Skill 开发工具
   wow quest complete --title "雾中回音"
   wow interact
   wow move forward --ms 400
+  wow approach --x 500 --y 420
   wow cast --slot 1
   wow flight select --destination "湖畔镇" --x 300 --y 400
 
@@ -102,6 +103,7 @@ const DRY_RUN: &str = r#"wow dry-run <游戏目标> <动作 JSON 或 @动作文�
 快捷检查使用固定示例目标，不读取观测。参数次序如下。
   wow move <方向> --ms <100–800>                  forward/back/left/right/strafe-left/strafe-right
                                                   或对应大写 W/S/A/D/Q/E
+  wow approach --x <390–610> --y <300–530>       直路上可跟踪的静止地面路标，持续前进，最多 6 秒
   wow cast --slot <1–10>                         第 10 格对应数字键 0
   wow interact
   wow quest complete --title <完整单行任务名>     1–64 字，含文字或数字，不能以 / 开头
@@ -164,7 +166,7 @@ pub fn print(topic: &[&str]) -> Result<()> {
             println!("{OBSERVE}\n");
             DRY_RUN
         }
-        ["dry-run" | "move" | "cast" | "interact" | "flight"]
+        ["dry-run" | "move" | "approach" | "cast" | "interact" | "flight"]
         | ["quest", "complete"]
         | ["flight", "select"] => DRY_RUN,
         ["replay" | "verify"] => REPLAY,

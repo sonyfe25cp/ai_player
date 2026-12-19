@@ -166,7 +166,7 @@ impl SkillPage {
         if locked {
             ui.colored_label(
                 ACCENT,
-                "本次游戏操作使用授权时选定的版本。请先在「游戏操作」关闭授权，再修改 Skill。",
+                "本次游戏操作使用授权时选定的版本。请先关闭右上角的「授权操作」，再修改 Skill。",
             );
         }
         if let Some((color, message)) = &self.message {

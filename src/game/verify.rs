@@ -171,6 +171,11 @@ fn navigation_goal(clause: &str) -> Option<String> {
         "走向",
         "跑向",
         "绕到",
+        "移动到",
+        "移动至",
+        "靠近",
+        "走近",
+        "前进到",
     ]
     .iter()
     .find_map(|v| text.split_once(v).map(|(_, tail)| tail))?;
@@ -242,7 +247,7 @@ impl Verifier {
         self.result = Some(Outcome::new(self.action_id, name, status, text));
     }
 
-    fn finish(&mut self, evidence: String) {
+    pub(super) fn finish(&mut self, evidence: String) {
         self.report(Status::Verified, evidence.clone());
         self.completed = Some(evidence);
     }
@@ -413,6 +418,12 @@ impl Verifier {
         } else {
             self.report(Status::Uncertain, "未取得独立结果证据，按新画面核对");
         }
+    }
+
+    pub fn pending_zone(&self) -> bool {
+        self.stable_zone == 1
+            && self.completed.is_none()
+            && !self.result.as_ref().is_some_and(Outcome::terminal_error)
     }
 
     pub fn awaiting_total(&self) -> bool {

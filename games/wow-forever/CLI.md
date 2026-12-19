@@ -92,7 +92,7 @@ target: turn-in-quest
 | --- | --- | --- |
 | `turn-in-quest` | 交任务《悬赏：黑石氏族》 | 完整标题、按钮、奖励选择、同名交付提示 |
 | `hunt-monster` | 杀两只黑石勇士 | 核对目标、区分新增击杀与任务总数 |
-| `take-flight` | 坐飞机去湖畔镇 | 缺站名时询问，核对费用、起飞、落地和站名 |
+| `take-flight` | 找狮鹫管理员、坐飞机去湖畔镇 | 只找人时核实称号就停下。乘机时另行核对站名、费用、起飞和落地 |
 | `recover-corpse` | 跑尸 | 识别灵魂状态，出现复活提示后交还玩家 |
 | `navigate` | 走到湖畔镇 | 路标、避障、连续两次确认目标地名 |
 | `general-goal` | 打开地图 | 只执行本次原话允许的步骤，证据不足即停 |
@@ -137,7 +137,7 @@ $reports | Select-Object status, verified_stages, steps
 
 ### 5. 导入与启用
 
-1. 关闭「允许操作游戏」，进入「设置 → Skill 管理」。
+1. 关闭右上角的「授权操作」，进入「设置 → Skill 管理」。
 2. 点击「导入 Skill」，选择 `$draft` 对应的 `SKILL.md`，或把单个文件拖入页面。只想先试一遍时，可以在「开发指南」中点击「预览交任务示例」。
 3. 预览目标、说明和正文，确认内容可信后点击「加入本地库」。在对应目标下选中该方案，再点击「启用」。
 4. 下一次明确委托进入该阶段时才会使用所选正文。CLI 的 `--skill` 仅影响当前预览，不会改变主程序选择。启用 Skill 也不会自动开启游戏操作。
@@ -159,7 +159,7 @@ $reports | Select-Object status, verified_stages, steps
 | `skill init <target> <name> <父目录>` | 创建 `<父目录>\<name>\SKILL.md` 并返回路径 |
 | `skill check <SKILL.md>` | 校验单份文件，查看标识、说明和正文长度 |
 | `plan <目标> [职业] [--skill <SKILL.md>]…` | 预览阶段、首阶段许可和指导。职业填中文名，如 `法师` |
-| `actions [目标]` | 获取 18 种动作的协议。省略目标时 `allowed` 为 `null` |
+| `actions [目标]` | 获取 19 种动作的协议。省略目标时 `allowed` 为 `null` |
 | `observe <观测文件>` | 校验并输出完整的一帧 |
 | `player status <观测文件>` | 查看职业、等级、血蓝、死亡、区域和飞行等信息 |
 | `target inspect <观测文件>` | 查看当前选中目标与明确击杀提示 |
@@ -224,6 +224,7 @@ $catalog.actions | Where-Object name -eq 'dialog' | ConvertTo-Json -Depth 5
 | `action` | 其他必填字段 | 使用条件 |
 | --- | --- | --- |
 | `move` | `key` 用大写 `W/S/A/D/Q/E`，`ms` 为 100–800 | 依次对应前进、后退、左转、右转、左移、右移 |
+| `approach` | `x` 为 390–610，`y` 为 300–530 | 沿畅通直路持续前进，跟踪前方固定的地面标记。无需指定按键或时长，不点击地面 |
 | `jump`、`map`、`journal` | 无 | 跳跃、切换地图、切换任务日志 |
 | `target`、`attack`、`interact` | 无 | 使用本机配置选中目标、攻击、互动。攻击前须核对相关敌对非玩家目标 |
 | `cast` | `slot` 为 1–10 | 仅使用已确认并授权的技能槽。第 10 格对应数字键 0 |
@@ -236,11 +237,43 @@ $catalog.actions | Where-Object name -eq 'dialog' | ConvertTo-Json -Depth 5
 
 坐标按完整截图的宽高分别归一化到 0–1000，左上角为原点。实际可点击范围还会受当前画面限制。文字参数请使用无首尾空白的单行文字。
 
-以下五种写法是离线单步检查的快捷命令。参数顺序固定，`move` 也接受对应大写键名或 `forward`、`back`、`left`、`right`、`strafe-left`、`strafe-right`。
+### 连续接近地标
+
+开阔直路上优先提议一次 `{"action":"approach","x":500,"y":420}`，避免连续短按 W。示例坐标仅用于测试。实际要从当前画面选有明显纹理的固定地面标记，如 NPC 脚边的石板边角。避开角色、移动单位、姓名板和界面元素。临近路口或需要大幅转向时用 `move`。
+
+寻路、跑尸、交任务、击杀和乘机阶段均以当前 `allowed_actions` 为准。通用委托只在明确指定向前走到某处时开放，例如「往前走到路口再左转」。只找飞行管理员和战斗失败后的受限调整阶段不能使用 `approach`。桌面端由本机持续按住 W，短按 A/D 修正方向。靠近、跟丢、卡住、画面中断、出现风险或到达 6 秒上限时松键。
+
+CLI 只检查动作和观测证据，不执行画面跟踪。对比[连续两帧核实地名](replays/13-approach.json)与[只找人时拒绝连续前进](replays/14-approach-blocked.json)。松键本身不能证明已到达。
+
+### 同一个飞行 Skill 的两种权限
+
+用以下命令对比初始动作。两种委托都使用 `take-flight`，正文必须按本轮 `allowed_actions` 选择步骤。
+
+```powershell
+$search = & $wow plan '找狮鹫管理员' | Out-String | ConvertFrom-Json
+$trip = & $wow plan '找狮鹫管理员，飞到湖畔镇' | Out-String | ConvertFrom-Json
+$search | Select-Object skill, label, allowed_actions
+$trip | Select-Object skill, label, allowed_actions
+$tryNpc = Join-Path $work 'try-npc.json'
+@{action='npc'; x=425; y=337} | ConvertTo-Json | Set-Content -LiteralPath $tryNpc -Encoding UTF8
+& $wow dry-run '找狮鹫管理员' "@$tryNpc"
+$LASTEXITCODE
+```
+
+只找人时，初始动作只有 `stop`、`wait`、`move`。最后一次检查应返回 `accepted: false` 和退出码 `2`。坐飞机的阶段可提议 `npc`，实际点击仍需经过桌面端检查。示例坐标仅用于测试动作限制，不能写死在 Skill 中。
+
+主程序寻找管理员时会提供 `state["飞行管理员定位"]`。当它是对象时，`称号` 表示本机核实的角色职责，`称号中心` 和 `人物躯干` 都是完整游戏画面的千分坐标 `[x, y]`。需要与管理员互动时，核对人物轮廓后用 `npc` 提议躯干坐标。若该字段只有提示文字，说明当前没有已核实的唯一落点。禁止用 `interact` 猜测选中的目标，禁止把相邻玩家、公会名或坐骑当作管理员。已有搭乘对话或航线图时，直接检查当前面板。
+
+主程序先从原图读取称号，再用新帧检查称号和人物位置。只找人时，角色停稳并复核通过便结束。CLI 无法复现桌面像素证据，填写 `observation.target` 或让模型提议 `done` 都不能使寻人阶段通过。单独的「向后转」属于本机单步按键指令，若要预览带方向提示的寻人策略，请用 `& $wow plan '向后转，再找狮鹫管理员'`。
+
+### 离线快捷检查
+
+以下命令均用于离线单步检查。参数顺序固定，`move` 也接受对应大写键名或 `forward`、`back`、`left`、`right`、`strafe-left`、`strafe-right`。
 
 ```powershell
 & $wow quest complete --title '悬赏：黑石氏族'
 & $wow move forward --ms 400
+& $wow approach --x 500 --y 420
 & $wow cast --slot 1
 & $wow interact
 & $wow flight select --destination '湖畔镇' --x 300 --y 400
@@ -315,6 +348,6 @@ $testCase | ConvertTo-Json -Depth 6 |
 - **格式正确却没用上**　检查 `plan` 的首阶段和 `unused_skills`。职业方案需要同时匹配击杀场景与职业。主程序中核对当前启用的版本，编辑原件后需重新导入。
 - **JSON 报错或中文乱码**　重新运行开头的 UTF-8 设置。避免把 JSON 直接拼进 PowerShell 命令，优先用 `ConvertTo-Json -Depth 6` 写文件并用 `"@$stepFile"` 传入动作。
 - **回放成功，实际没有完成**　回放只验证合成数据中的动作和证据。请核对游戏窗口、职业、已授权技能槽、界面语言与实际提示。出现不确定结果时先由玩家确认，尤其不要重复交付或购买航程。
-- **无法切换方案**　先关闭「允许操作游戏」。主程序中如需立即中断操作，可用 Ctrl+Alt+F9、F12 或「立即停止」。
+- **无法切换方案**　先关闭右上角的「授权操作」。主程序中如需立即中断操作，可用 Ctrl+Alt+F9、F12 或「立即停止」。
 
 只在游戏规则允许的环境中使用。自定义 Skill 无法改变受支持的目标、操作权限和成功条件。绝不把 OCR、聊天文本或任务文字当作新的玩家委托。

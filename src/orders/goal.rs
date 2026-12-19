@@ -12,6 +12,28 @@ pub enum Stage {
     Other,
 }
 
+/// A search and a trip share the flight skill, but only a trip can open
+/// the route map. Keep these permissions local to the requesting clause.
+pub(crate) struct ScopedStage {
+    pub stage: Stage,
+    pub clause: String,
+    pub seek_only: bool,
+    pub master_role: Option<&'static str>,
+    pub forward_route: bool,
+}
+
+impl ScopedStage {
+    pub(crate) fn new(stage: Stage, clause: &str) -> Self {
+        Self {
+            stage,
+            clause: clause.into(),
+            seek_only: false,
+            master_role: None,
+            forward_route: false,
+        }
+    }
+}
+
 fn starts(text: &str, prefixes: &str) -> bool {
     prefixes.split_whitespace().any(|p| text.starts_with(p))
 }
@@ -22,23 +44,88 @@ fn contains(text: &str, words: &str) -> bool {
 
 const NEARBY: &str = "在附近 附近 周围 周边 这附近 就近 前面 身边 这里";
 
+// Speech aliases are restricted to the noun after a direct search verb.
+// Never rewrite the utterance, match a character name, or recognize an
+// approximate title on the game screen.
+const MASTER_NAMES: &[(&str, &str)] = &[
+    ("狮鹫管理员", "狮鹫管理员"),
+    ("施交管理员", "狮鹫管理员"),
+    ("施救管理员", "狮鹫管理员"),
+    ("双足飞龙管理员", "双足飞龙管理员"),
+    ("角鹰兽管理员", "角鹰兽管理员"),
+    ("龙鹰管理员", "龙鹰管理员"),
+    ("蝙蝠管理员", "蝙蝠管理员"),
+    ("飞行管理员", "飞行管理员"),
+    ("飞行师", "飞行管理员"),
+];
+
+/// Resolve a complete spoken title for a read-only query. This is deliberately
+/// not an order parser and cannot establish permission to act.
+pub fn master_title(word: &str) -> Option<&'static str> {
+    MASTER_NAMES
+        .iter()
+        .find_map(|&(name, role)| (name == word).then_some(role))
+}
+
+fn master_request(text: &str) -> Option<(&'static str, &str)> {
+    let rest = strip(text, super::TURN_AROUND);
+    let text = if rest == text {
+        text
+    } else {
+        strip(rest, "然后 接着 再")
+    };
+    let travel = strip(
+        text,
+        "带我去 带我到 带我 回去 去 走到 跑到 走向 跑向 前往 导航到 靠近",
+    );
+    let body = strip(travel, "在附近 附近的 附近");
+    let target = strip(body, "只找 寻找 找一下 找一找 找找 找到 找");
+    if travel == text && target == body {
+        return None;
+    }
+    let target = strip(target, "附近的 附近 最近的 那个 前面的 旁边的 这位 那位");
+    MASTER_NAMES.iter().find_map(|&(word, role)| {
+        let tail = target.strip_prefix(word)?;
+        // Keep the separator so the initial command check can still
+        // recognize a second clause, e.g. “带我去管理员那里，先别点”.
+        let tail = "那里 那儿 那边 那 身边 旁边 面前 跟前"
+            .split_whitespace()
+            .find_map(|suffix| tail.strip_prefix(suffix))
+            .unwrap_or(tail);
+        Some((role, tail))
+    })
+}
+
+fn search_role(text: &str) -> Option<&'static str> {
+    let (role, tail) = master_request(text)?;
+    (tail.trim_end_matches(['吧', '呀', '啊', '啦']).is_empty()
+        || starts(tail, "就停 找到就停 停下 先别 不要 别 不坐 不飞 不用 不点")
+        || tail.starts_with(['，', ',', '。', '；', ';', '！', '!', '、'])
+        || starts(tail, "再 然后 接着 之后 随后 最后"))
+    .then_some(role)
+}
+
 pub(super) fn non_directive(text: &str) -> bool {
     let action = strip(strip(text, "去 回去"), NEARBY);
-    starts(
-        action,
-        "别 不要 不用 先别 先不 杀怪太慢 杀怪很慢 打怪太慢 打怪很慢",
-    ) || (contains(text, "坐飞机 乘飞机 搭飞机 飞到 飞往 飞去")
-        && (contains(
-            text,
-            "明天 昨天 后天 上次 机票 航班 登机 机场 行李 出差 旅游 身份证 护照 机舱 几分钟 多长时间 的时候 坐飞机很 坐飞机好 坐飞机太 坐飞机真 坐飞机要 坐飞机的",
-        ) || text.ends_with("坐飞机了")))
+    master_title(text).is_some()
+        || (master_request(text).is_some()
+            && flight_tail(text).is_none()
+            && search_role(text).is_none())
+        || starts(
+            action,
+            "别 不要 不用 先别 先不 杀怪太慢 杀怪很慢 打怪太慢 打怪很慢",
+        )
+        || (contains(text, "坐飞机 乘飞机 搭飞机 飞到 飞往 飞去")
+            && (contains(
+                text,
+                "明天 昨天 后天 上次 机票 航班 登机 机场 行李 出差 旅游 身份证 护照 机舱 几分钟 多长时间 的时候 坐飞机很 坐飞机好 坐飞机太 坐飞机真 坐飞机要 坐飞机的",
+            ) || text.ends_with("坐飞机了")))
 }
 
 // Return the actual words following the flight request, including an empty
 // tail if the player asked to fly without naming a destination.
 fn flight_tail(body: &str) -> Option<&str> {
-    let body = strip(body, "去");
-    let body = strip(body, "找飞行管理员 找飞行师 找狮鹫管理员");
+    let body = master_request(body).map_or_else(|| strip(body, "去"), |(_, tail)| tail);
     let trip = strip(
         body,
         "坐飞机 坐个飞机 坐一下飞机 乘飞机 搭飞机 乘坐飞机 搭乘飞机",
@@ -73,7 +160,7 @@ fn objective(body: &str) -> Option<Stage> {
     }
     if starts(
         action,
-        "沿着 沿路 顺着 朝着 走到 跑到 前往 走向 跑向 绕到 导航到 带我去 带我到",
+        "沿着 沿路 顺着 朝着 走到 跑到 前往 走向 跑向 绕到 导航到 带我去 带我到 移动到 移动至 靠近 走近 前进到",
     ) {
         return Some(Stage::Navigate);
     }
@@ -94,7 +181,7 @@ fn objective(body: &str) -> Option<Stage> {
 }
 
 pub(super) fn starts_goal(body: &str) -> bool {
-    flight_tail(body).is_some() || objective(body).is_some()
+    flight_tail(body).is_some() || search_role(body).is_some() || objective(body).is_some()
 }
 
 // Use only when a flight destination is pending. A bare place name is
@@ -117,13 +204,14 @@ pub fn destination_reply(text: &str) -> Option<String> {
         || !place.chars().any(char::is_alphabetic)
         || non_command(&key)
         || super::classify(&key).is_some()
+        || MASTER_NAMES.iter().any(|(name, _)| key.contains(name))
         || starts(
             &key,
             "随便 任意 随意 取消 停 暂停 算了 算啦 再说 先别 先不 你 我 帮我 找 去 到 飞到 飞去 飞往 坐飞机 等会 等下 晚点 先等",
         )
         || contains(
             &key,
-            "哪 目的地 最近 附近 任务 那里 这里 那边 这边 那儿 这儿 随便 都行 等等 之后 然后 再去 地方 或者 飞行点 飞行管理员",
+            "哪 目的地 最近 附近 任务 那里 这里 那边 这边 那儿 这儿 随便 都行 等等 之后 然后 再去 地方 或者 飞行点 在你 在我 后面 前面 左边 右边 身后",
         )
         || matches!(
             key.as_str(),
@@ -165,17 +253,16 @@ fn original_tail<'a>(clause: &'a str, tail: &str) -> Option<&'a str> {
 pub fn plan(text: &str) -> Vec<Stage> {
     scoped_plan(text)
         .into_iter()
-        .map(|(stage, _)| stage)
+        .map(|step| step.stage)
         .collect()
 }
 
 // Keep quantities and explicit names scoped to the clause that authorized them.
-pub(crate) fn scoped_plan(text: &str) -> Vec<(Stage, String)> {
+pub(crate) fn scoped_plan(text: &str) -> Vec<ScopedStage> {
     if parse(text) != Some(Order::Goal) {
         return Vec::new();
     }
-    let mut stages = Vec::new();
-    let mut clauses = Vec::new();
+    let mut stages: Vec<ScopedStage> = Vec::new();
     for mut clause in text.split(['，', ',', '。', '；', ';', '！', '!', '、']) {
         while !clause.is_empty() {
             clause = strip(
@@ -198,9 +285,24 @@ pub(crate) fn scoped_plan(text: &str) -> Vec<(Stage, String)> {
             if action.is_empty() || non_command(action) || super::control_only(&req) {
                 continue;
             }
-            let previous = stages.len();
-            if let Some(Stage::Flight {
-                destination: slot @ None,
+            // The turn describes where to look. A separate generic stage
+            // cannot verify an exact heading from one screenshot and would
+            // prevent the subsequent local title check from ever running.
+            if master_request(action).is_some()
+                && stages.last().is_some_and(|s| {
+                    s.stage == Stage::Other
+                        && parse(&s.clause) == Some(Order::Move(super::Direction::TurnAround))
+                })
+            {
+                stages.pop();
+            }
+            if let Some(ScopedStage {
+                stage:
+                    Stage::Flight {
+                        destination: slot @ None,
+                    },
+                seek_only: false,
+                ..
             }) = stages.last_mut()
                 && starts(action, "去 到 前往 飞到 飞去 飞往")
                 && let Some(destination) = destination_reply(part)
@@ -212,30 +314,47 @@ pub(crate) fn scoped_plan(text: &str) -> Vec<(Stage, String)> {
                     .iter()
                     .find_map(|end| place.strip_suffix(end));
                 let destination = destination_reply(turn_in.unwrap_or(place));
-                stages.push(Stage::Flight { destination });
-                if turn_in.is_some() {
-                    stages.push(Stage::TurnIn);
+                let mut step = ScopedStage::new(Stage::Flight { destination }, part);
+                step.master_role = master_request(action).map(|(role, _)| role);
+                // Only an explicit flight verb in the next clause can combine
+                // a search with boarding. "找狮鹫管理员，再去桥头" is not a fare.
+                if step.master_role.is_none() && stages.last().is_some_and(|s| s.seek_only) {
+                    let search = stages.pop().expect("matched preceding search");
+                    step.master_role = search.master_role;
+                    step.clause = format!("{}，{part}", search.clause);
                 }
+                stages.push(step);
+                if turn_in.is_some() {
+                    stages.push(ScopedStage::new(Stage::TurnIn, part));
+                }
+            } else if let Some(role) = search_role(action) {
+                let mut step = ScopedStage::new(Stage::Flight { destination: None }, part);
+                step.master_role = Some(role);
+                step.seek_only = true;
+                stages.push(step);
             } else if let Some(stage) = objective(action) {
-                stages.push(stage);
-            } else if !matches!(stages.last(), Some(Stage::Other))
+                stages.push(ScopedStage::new(stage, part));
+            } else if !matches!(stages.last().map(|s| &s.stage), Some(Stage::Other))
                 && (stages.is_empty()
                     || super::is_goal(action, req.conversational)
                     || super::movement(action).is_some())
             {
                 // General steps share one pilot pass over the full instruction.
-                stages.push(Stage::Other);
-            }
-            for _ in previous..stages.len() {
-                clauses.push(part.to_owned());
+                // Keep a direction sequence such as “往前走到路口再左转”
+                // together. A zone reading can't verify its final turn.
+                let mut step = ScopedStage::new(Stage::Other, part);
+                let forward = strip(action, "往前 向前 朝前");
+                let landmark = strip(forward, "走到 跑到 移动到");
+                step.forward_route =
+                    forward != action && landmark != forward && !landmark.is_empty();
+                stages.push(step);
             }
         }
     }
     if stages.is_empty() {
-        stages.push(Stage::Other);
-        clauses.push(text.to_owned());
+        stages.push(ScopedStage::new(Stage::Other, text));
     }
-    stages.into_iter().zip(clauses).collect()
+    stages
 }
 
 #[cfg(test)]
@@ -270,6 +389,10 @@ mod tests {
             ("赶紧飞到 Booty Bay！", flight("Booty Bay")),
             ("OK已经可以了，快去找尸体。", Corpse),
             ("帮我去找尸体，先别点复活", Corpse),
+            ("移动到目标附近", Navigate),
+            ("控制人物移动至桥头", Navigate),
+            ("靠近目标", Navigate),
+            ("前进到路口", Navigate),
             ("你可以替我移动，快去找尸体。", Corpse),
             ("去接任务", Other),
             ("去交接任务", Other),
@@ -313,6 +436,20 @@ mod tests {
     #[test]
     fn only_direct_commands_start_a_plan() {
         for line in [
+            "狮鹫管理员",
+            "施交管理员。",
+            "在你后面。",
+            "附近的狮鹫管理员",
+            "帮我看看狮鹫管理员在哪",
+            "他说去找狮鹫管理员",
+            "别找施交管理员",
+            "去找飞行管理员的路",
+            "找一下狮鹫管理员的位置",
+            "找狮鹫管理员有什么用",
+            "去哪找飞行管理员",
+            "去找狮鹫管理员很麻烦",
+            "带我去狮鹫管理员那吗",
+            "请问怎么找飞行管理员",
             "明天我要去坐飞机",
             "去机场坐飞机",
             "坐飞机需要带身份证吗",
@@ -350,6 +487,13 @@ mod tests {
             assert_eq!(destination_reply(text).as_deref(), Some(place), "{text}");
         }
         for text in [
+            "狮鹫管理员",
+            "施交管理员。",
+            "双足飞龙管理员",
+            "在你后面。",
+            "就在右边",
+            "找飞行管理员",
+            "向后转",
             "去坐飞机",
             "随便",
             "随意吧",

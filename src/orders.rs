@@ -9,14 +9,16 @@ pub enum Order {
     Jump,
     NextTarget,
     Interact,
+    Cast(u8),
     Goal,
 }
 
-/// A capability question is answered locally but can never reach the executor.
+/// Only commands can reach the executor. Clarifications stay local.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GameRequest {
     Command(Order),
     Status,
+    SkillSlotNeeded,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +27,7 @@ pub enum Direction {
     Backward,
     TurnLeft,
     TurnRight,
+    TurnAround,
     StrafeLeft,
     StrafeRight,
 }
@@ -119,9 +122,16 @@ fn control_only(request: &Request<'_>) -> bool {
         )
 }
 
+const TURN_AROUND: &str = "向后转身 向后转一下 向后转 往后转身 往后转一下 往后转 转一下身 转个身 转身一下 转身 转过身去 转过身";
+
 // Match the entire action. A destination, duration or second step must
 // stay attached to the original goal for the vision model.
 fn movement(body: &str) -> Option<Direction> {
+    // A request to turn around is a single bounded key hold. Never infer a
+    // turn from a relative location ("在你后面") or discard a following goal.
+    if TURN_AROUND.split_whitespace().any(|s| body == s) {
+        return Some(Direction::TurnAround);
+    }
     let action = [
         "一下",
         "一小步",
@@ -150,13 +160,57 @@ fn movement(body: &str) -> Option<Direction> {
     })
 }
 
+// Require both an action verb and the whole skill phrase. In particular,
+// “按按” is one spoken request, and “技能2” alone is not an instruction.
+fn skill_request(body: &str) -> Option<GameRequest> {
+    let target = strip(body, "使用 施放 释放 用 放 按一按 按按 按");
+    if target == body {
+        return None;
+    }
+    let target = strip(target, "一下");
+    let target = target.strip_suffix("一下").unwrap_or(target);
+    let number = target
+        .strip_prefix("技能")
+        .or_else(|| target.strip_suffix("技能"))?;
+    // “第二个技能” identifies a slot, “两个技能” is only a count.
+    let number = if let Some(ordinal) = number.strip_prefix('第') {
+        ordinal.strip_suffix(['号', '格', '个']).unwrap_or(ordinal)
+    } else if number.ends_with('个') {
+        return Some(GameRequest::SkillSlotNeeded);
+    } else {
+        number.strip_suffix(['号', '格']).unwrap_or(number)
+    };
+    let slot = match number {
+        "1" | "一" => 1,
+        "2" | "二" | "两" => 2,
+        "3" | "三" => 3,
+        "4" | "四" => 4,
+        "5" | "五" => 5,
+        "6" | "六" => 6,
+        "7" | "七" => 7,
+        "8" | "八" => 8,
+        "9" | "九" => 9,
+        "10" | "十" | "0" | "零" => 10,
+        // Never turn missing or out-of-range numbers into an open-ended goal.
+        "" | "了" => return Some(GameRequest::SkillSlotNeeded),
+        s if s
+            .chars()
+            .all(|c| c.is_numeric() || "零一二两三四五六七八九十百".contains(c)) =>
+        {
+            return Some(GameRequest::SkillSlotNeeded);
+        }
+        _ => return None,
+    };
+    Some(GameRequest::Command(Order::Cast(slot)))
+}
+
 /// Recognize single actions and the request form for open-ended goals.
 /// "帮我" and "执行" are open-ended. A name or an overheard fragment by
 /// itself does not authorize uploading a conversation to the vision model.
 pub fn parse(utterance: &str) -> Option<Order> {
     match classify(utterance)? {
         GameRequest::Command(order) => Some(order),
-        GameRequest::Status => None,
+        GameRequest::Status | GameRequest::SkillSlotNeeded => None,
     }
 }
 
@@ -166,10 +220,6 @@ pub fn classify(utterance: &str) -> Option<GameRequest> {
     if control_only(&request) {
         return Some(GameRequest::Status);
     }
-    command(utterance, request).map(GameRequest::Command)
-}
-
-fn command(utterance: &str, request: Request<'_>) -> Option<Order> {
     // SenseVoice can render “哎，控制人物…” as “I控制人物…”.
     // Accept that spelling only immediately before a character prefix.
     let subject = strip(request.body, "i");
@@ -188,35 +238,39 @@ fn command(utterance: &str, request: Request<'_>) -> Option<Order> {
         .split_whitespace()
         .any(|s| s == body)
     {
-        return Some(Order::Stop);
+        return Some(GameRequest::Command(Order::Stop));
     }
     let single = strip(body, "再 先");
     if non_command(single) || (explicit && crate::assistant::focus::eligible(utterance)) {
         return None;
     }
-    if let Some(direction) = movement(single) {
-        return Some(Order::Move(direction));
+    if let Some(skill) = skill_request(single) {
+        return Some(skill);
     }
-    match single {
-        "跳" | "跳一下" | "跳跃" | "跳一跳" => Some(Order::Jump),
+    if let Some(direction) = movement(single) {
+        return Some(GameRequest::Command(Order::Move(direction)));
+    }
+    let order = match single {
+        "跳" | "跳一下" | "跳跃" | "跳一跳" => Order::Jump,
         "切换目标"
         | "下一个目标"
         | "切换到下一个目标"
         | "选下一个目标"
         | "换个目标"
-        | "切个目标" => Some(Order::NextTarget),
+        | "切个目标" => Order::NextTarget,
         "和目标互动"
         | "与目标互动"
         | "与目标交互"
         | "跟目标对话"
         | "跟目标互动"
         | "与目标互动一下"
-        | "和目标对话" => Some(Order::Interact),
+        | "和目标对话" => Order::Interact,
         _ if explicit || body.starts_with("再打") || is_goal(single, request.conversational) => {
-            Some(Order::Goal)
+            Order::Goal
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    Some(GameRequest::Command(order))
 }
 
 fn non_command(body: &str) -> bool {
@@ -287,6 +341,10 @@ mod tests {
             ("嗯，后退一点。", Direction::Backward),
             ("麻烦你让人物往后走吧", Direction::Backward),
             ("向左转", Direction::TurnLeft),
+            ("向后转。", Direction::TurnAround),
+            ("请你控制人物往后转一下", Direction::TurnAround),
+            ("转身", Direction::TurnAround),
+            ("转个身吧", Direction::TurnAround),
             ("操作人物往右转一下", Direction::TurnRight),
             ("往左走", Direction::StrafeLeft),
             ("小溪，控制我的角色向右平移", Direction::StrafeRight),
@@ -322,7 +380,8 @@ mod tests {
             "溪灯，沿着石墙走到断桥另一端",
             "完成当前追踪的任务",
             "回去交任务",
-            "施放一号技能",
+            "施放一号技能，然后后退",
+            "施放火球术",
             "执行：在红色旗帜附近等商队经过",
             "请替我收集 37 枚符文，只打挡路的怪",
             "哎，控制人物往前走到路口，然后左转。",
@@ -333,6 +392,7 @@ mod tests {
             "控制角色守住桥头",
             "向前走三秒",
             "向左转九十度",
+            "向后转再去找狮鹫管理员",
             "攻击当前目标",
             "走到门口",
             "打死两只飞蛾",
@@ -342,6 +402,47 @@ mod tests {
             "帮我守住石碑，直到护送的人离开",
         ] {
             assert_eq!(parse(line), Some(Order::Goal), "{line}");
+        }
+    }
+
+    #[test]
+    fn only_complete_numbered_skill_requests_press_one_key() {
+        for (text, slot) in [
+            ("用技能2。", 2),
+            ("按按技能2。", 2),
+            ("按一下技能二", 2),
+            ("溪灯，帮我释放第二个技能吧！", 2),
+            ("施放一号技能", 1),
+            ("放3技能", 3),
+            ("再用一下技能 4", 4),
+            ("使用第十格技能", 10),
+            ("放技能0", 10),
+        ] {
+            assert_eq!(parse(text), Some(Order::Cast(slot)), "{text}");
+        }
+        for text in [
+            "放技能了。",
+            "使用技能",
+            "请释放技能11",
+            "帮我按十二号技能",
+            "放两个技能",
+        ] {
+            assert_eq!(classify(text), Some(GameRequest::SkillSlotNeeded), "{text}");
+            assert_eq!(parse(text), None, "{text}");
+        }
+        for text in [
+            "技能2",
+            "2",
+            "按2",
+            "不要用技能2",
+            "他说用技能2。",
+            "按按技能2吗？",
+            "使用技能2要多久",
+            "怎么放二技能",
+            "用技能2了",
+            "用技能2还是3",
+        ] {
+            assert_eq!(parse(text), None, "{text}");
         }
     }
 
@@ -397,6 +498,10 @@ mod tests {
             "今天还挺热",
             "OK，已经可以了。",
             "快去吃饭",
+            "不要向后转",
+            "向后转吗？",
+            "他说转身",
+            "在你后面。",
             "你可以走了。",
             "现在移动速度太慢了",
             "OK，已经可以了，别去找尸体。",

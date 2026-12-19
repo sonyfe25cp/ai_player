@@ -8,10 +8,13 @@ mod echo;
 mod edge;
 mod fixture;
 mod flight;
+mod flight_master;
 mod game_input;
 mod game_observe;
 mod hybrid;
 mod listening;
+mod master_query;
+mod master_scan;
 mod microphone;
 mod motion;
 mod narration;
@@ -159,6 +162,7 @@ enum Event {
 }
 
 struct PendingAnswer {
+    master_query: Option<master_query::Query>,
     binding: Option<companion::Binding>,
     dialogue: bool,
     started: Instant,
@@ -173,6 +177,7 @@ struct PendingAnswer {
 impl PendingAnswer {
     fn new() -> Self {
         Self {
+            master_query: None,
             binding: None,
             dialogue: false,
             started: Instant::now(),
@@ -570,6 +575,7 @@ impl App {
             self.watch_vitals(context, video);
         }
         self.poll_live(context);
+        self.poll_master_query(context);
         if let Some(next) = next {
             match next {
                 Ok(frame) if video.is_some() && fresh(&frame) => {
@@ -761,13 +767,24 @@ impl App {
         voice: bool,
     ) {
         self.companion.prioritize_question();
-        if self.watch.live.is_some() && self.companion.live_question.is_some() {
+        // A manually attached preview always keeps its approved destination.
+        let master = attachment
+            .is_none()
+            .then(|| self.master_query(&question))
+            .flatten();
+        if master.is_some() && self.watch.live.is_some() {
+            self.interrupt_agent();
+        } else if self.watch.live.is_some() && self.companion.live_question.is_some() {
             self.finish_question(false);
         }
         self.player_talked(&question, attachment.is_some());
         self.pending_caption = self.captions.len().checked_sub(1);
         self.first_audio = None;
         self.network.clear();
+        if let Some(query) = master {
+            self.start_master_query(context, query);
+            return;
+        }
         if self.watch.live.is_some() {
             self.companion.event = None;
             self.ask_live(question, voice);
@@ -1367,23 +1384,31 @@ mod tests {
                     })
                     .unwrap_or_else(|| panic!("找不到 {name} @ {size:?}"))
             };
+            let pointer = |app: &mut App, pos, pressed| {
+                let _ = draw(app, vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary,
+                        pressed, modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+            };
             let click = |app: &mut App, name: &str| {
                 let _ = draw(app, vec![]);
                 let pos = locate(&draw(app, vec![]), name);
                 for pressed in [true, false] {
-                    let _ = draw(app, vec![
-                        egui::Event::PointerMoved(pos),
-                        egui::Event::PointerButton {
-                            pos, button: egui::PointerButton::Primary,
-                            pressed, modifiers: egui::Modifiers::NONE,
-                        },
-                    ]);
+                    pointer(app, pos, pressed);
                 }
             };
             app.draft = "我正在输入的问题".into();
             app.caption("你", "上一个问题".into());
             let _ = draw(&mut app, vec![]);
             let output = draw(&mut app, vec![]);
+            let switch = locate(&output, "授权操作");
+            let settings = locate(&output, "设置");
+            assert!((switch.y - settings.y).abs() < 2.);
+            assert!((80.0..140.0).contains(&(settings.x - switch.x)));
+            assert!(!app.control.enabled());
             for name in ["看图提问", "按一下说话", "连续语音", "预览附图", "停止捕捉", "上一个问题"] {
                 locate(&output, name);
             }
@@ -1400,13 +1425,16 @@ mod tests {
                 ("语音输入", "输入设备"),
                 ("语音播报", "播报音色"),
                 ("游戏画面", "目标框位置"),
-                ("游戏操作", "允许操作游戏"),
+                ("游戏操作", "AI 看图执行"),
                 ("Skill 管理", "导入 Skill"),
                 ("知识与记忆", "重新加载知识包"),
                 ("外观与浮窗", "显示桌面浮窗（鼠标穿透）"),
             ] {
                 click(&mut app, tab);
-                locate(&draw(&mut app, vec![]), label);
+                let output = draw(&mut app, vec![]);
+                locate(&output, label);
+                let switch = locate(&output, "授权操作");
+                assert!((switch.y - locate(&output, "返回对话").y).abs() < 2.);
             }
             click(&mut app, "返回对话");
             assert!(!app.settings_open && app.session.is_some() && app.watch.has_picture());
@@ -1443,6 +1471,42 @@ mod tests {
             click(&mut app, "丢弃画面");
             assert!(app.texture.is_none() && app.frozen.is_none());
             assert_eq!(app.draft, "我正在输入的问题");
+
+            // A synthetic capture cannot bind a game. A failed click must
+            // stay off and explain why without navigating to settings.
+            click(&mut app, "授权操作");
+            assert!(!app.control.enabled() && !app.settings_open);
+            assert!(app.captions.last().unwrap().1.contains("未能授权操作"));
+            app.control.arm_inert_order();
+            app.mood = Mood::Thinking;
+            let active = draw(&mut app, vec![]);
+            assert_eq!(switch, locate(&active, "授权操作"));
+            locate(&active, "正在思考");
+            locate(&active, "立即停止");
+            click(&mut app, "授权操作");
+            assert!(!app.control.enabled() && app.control.subtitle().is_none());
+            assert!(app.session.is_some() && app.watch.has_picture());
+            app.mood = Mood::Idle;
+            // An emergency stop during a click on the track must not turn
+            // the release into a new attempt to grant permission.
+            let track = switch + vec2(53., 0.);
+            let before = app.captions.len();
+            app.control.arm_inert_order();
+            let _ = draw(&mut app, vec![]);
+            pointer(&mut app, track, true);
+            app.disable_control("已急停。");
+            pointer(&mut app, track, false);
+            assert!(!app.control.enabled() && app.captions.len() == before);
+            app.control.arm_inert_order();
+            let _ = draw(&mut app, vec![]);
+            pointer(&mut app, track, true);
+            pointer(&mut app, track, false);
+            assert!(!app.control.enabled());
+            app.stop_capture();
+            let before = app.captions.len();
+            click(&mut app, "授权操作");
+            assert_eq!(app.captions.len(), before);
+            assert!(!app.control.enabled());
         }
     }
 

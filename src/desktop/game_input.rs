@@ -1,12 +1,12 @@
 //! All desktop input goes through a short-lived binding to the captured game.
-//! There is no input queue, focus switching or text entry. A single movement
-//! key can be held briefly, with release managed independently of the UI.
+//! There is no input queue, focus switching or text entry. The watchdog releases
+//! both movement and optional steering keys independently of the UI.
 use super::capture::Choice;
 use anyhow::{Context, Result, ensure};
 use std::{
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -37,6 +37,18 @@ use windows::{
     core::{Owned, PWSTR},
 };
 use windows_capture::window::Window;
+
+/// Player input supersedes the current order, without revoking the window binding.
+#[derive(Debug)]
+pub(super) struct PlayerInput(&'static str);
+
+impl std::fmt::Display for PlayerInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for PlayerInput {}
 
 pub(super) enum Action<'a> {
     Key(&'a str),
@@ -70,13 +82,28 @@ pub(super) struct GameWindow {
     // Keep the process object alive so its ID cannot be recycled during a session.
     _process: Owned<HANDLE>,
     stopped: Arc<AtomicBool>,
-    held: Arc<Mutex<Option<HeldKey>>>,
+    held: Arc<Mutex<HeldKeys>>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
 struct HeldKey {
     key: VIRTUAL_KEY,
     until: Instant,
+}
+
+#[derive(Default)]
+struct HeldKeys {
+    movement: Option<HeldKey>,
+    turn: Option<HeldKey>,
+    // A brief takeover must still cancel the plan when the UI wakes up.
+    interrupted: bool,
+    // Only start_forward grants renewal. A timed W must still end on schedule.
+    forward_limit: Option<Instant>,
+}
+
+enum Hold {
+    Timed(VIRTUAL_KEY, Duration),
+    Forward(Instant),
 }
 
 fn game_identity(title: &str, path: &Path) -> bool {
@@ -122,7 +149,7 @@ impl GameWindow {
         // Windows reserves F12 for debuggers, so poll it only as a second stop.
         let stopped = Arc::new(AtomicBool::new(false));
         let signal = stopped.clone();
-        let held = Arc::new(Mutex::new(None::<HeldKey>));
+        let held = Arc::new(Mutex::new(HeldKeys::default()));
         let active_key = held.clone();
         let id = choice.id;
         let (ready, registered) = mpsc::sync_channel(1);
@@ -145,19 +172,19 @@ impl GameWindow {
                     }
                     // Release on time even if rendering or OCR stops making progress.
                     let mut slot = active_key.lock().unwrap_or_else(|e| e.into_inner());
-                    if slot.is_some() && (!focused(hwnd) || IsIconic(hwnd).as_bool()) {
+                    if slot.holding() && (!focused(hwnd) || IsIconic(hwnd).as_bool()) {
                         signal.store(true, Ordering::Release);
                     }
                     let stopping = signal.load(Ordering::Acquire);
-                    if !release_due(&mut slot, Instant::now(), stopping, send_batch) {
+                    if !slot.watch(Instant::now(), stopping, pressed, send_batch) {
                         signal.store(true, Ordering::Release);
+                        // A failed key-up is still owned. Retry even if the UI is hung.
+                        slot.release(Instant::now(), true, send_batch);
                     }
                     if stopping {
                         break;
                     }
-                    let delay = slot.as_ref().map_or(Duration::MAX, |key| {
-                        key.until.saturating_duration_since(Instant::now())
-                    });
+                    let delay = slot.delay(Instant::now());
                     drop(slot);
                     thread::sleep(delay.min(Duration::from_millis(8)));
                 }
@@ -201,47 +228,83 @@ impl GameWindow {
 
     fn check_input(&self) -> Result<()> {
         let hwnd = HWND(self.window.as_raw_hwnd());
-        ensure!(!conflicting_input(pressed), "玩家正在使用修饰键或鼠标按键");
         ensure!(
             focused(hwnd) && self.is_foreground(),
             "游戏窗口失去焦点或有其他控件正在接收输入"
         );
         ensure!(!self.stop_requested(), "已急停游戏操作");
+        self.check_interruption()?;
+        ensure!(
+            !conflicting_input(pressed),
+            PlayerInput("玩家正在使用修饰键或鼠标按键")
+        );
         Ok(())
+    }
+
+    pub(super) fn check_interruption(&self) -> Result<()> {
+        self.held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .check_interruption()
     }
 
     pub(super) fn holding(&self) -> bool {
         self.held
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .is_some()
+            .holding()
+    }
+
+    fn movement_guard(&self) -> Result<MutexGuard<'_, HeldKeys>> {
+        // Check process/title outside the watchdog's lock. Recheck focus and
+        // cancellation inside it, immediately before publishing a press.
+        self.check_input()?;
+        let slot = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        slot.check_interruption()?;
+        ensure!(
+            !slot.other_movement(pressed),
+            PlayerInput("玩家正在使用移动按键")
+        );
+        ensure!(
+            !self.stop_requested() && focused(HWND(self.window.as_raw_hwnd())),
+            "已急停或游戏失去焦点"
+        );
+        Ok(slot)
     }
 
     pub(super) fn hold(&mut self, key: &str, duration: Duration) -> Result<()> {
         let key = movement_key(key, duration)?;
-        let mut slot = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        ensure!(slot.is_none(), "已有移动按键按下");
-        ensure!(
-            !MOVEMENT.iter().copied().any(pressed),
-            "玩家正在使用移动按键"
-        );
-        self.check_input()?;
-        let until = Instant::now() + duration;
-        ensure!(
-            send_batch(&key_events(key)[..1]) == 1,
-            "Windows 未发送移动按键"
-        );
-        // Publish only a successful press while still holding the same lock
-        // used by the emergency-stop worker. It cannot miss this release.
-        *slot = Some(HeldKey { key, until });
-        Ok(())
+        self.movement_guard()?
+            .start(Instant::now(), Hold::Timed(key, duration), send_batch)
+    }
+
+    pub(super) fn start_forward(&mut self, until: Instant) -> Result<()> {
+        self.movement_guard()?
+            .start(Instant::now(), Hold::Forward(until), send_batch)
+    }
+
+    pub(super) fn renew_forward(
+        &mut self,
+        until: Instant,
+        turn: Option<(&str, Duration)>,
+    ) -> Result<bool> {
+        self.movement_guard()?
+            .renew(Instant::now(), until, turn, send_batch)
     }
 
     pub(super) fn cancel_hold(&mut self) {
         let mut slot = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        if !release_due(&mut slot, Instant::now(), true, send_batch) {
+        if !slot.release(Instant::now(), true, send_batch) {
             self.stopped.store(true, Ordering::Release);
         }
+    }
+
+    pub(super) fn end_order(&mut self) {
+        self.cancel_hold();
+        self.held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .interrupted = false;
     }
 
     pub(super) fn cursor(&self, width: u32, height: u32) -> Result<(u32, u32)> {
@@ -259,7 +322,7 @@ impl GameWindow {
         let events: &[INPUT] = match action {
             Action::Key(name) => {
                 let key = virtual_key(name).context("不支持此游戏按键")?;
-                ensure!(!pressed(key), "玩家正在使用该按键");
+                ensure!(!pressed(key), PlayerInput("玩家正在使用该按键"));
                 &key_events(key)
             }
             Action::Move {
@@ -343,6 +406,132 @@ fn movement_key(name: &str, duration: Duration) -> Result<VIRTUAL_KEY> {
         .context("仅可长按 WASDQE 或方向键")
 }
 
+fn check_lease(now: Instant, until: Instant) -> Result<()> {
+    ensure!(
+        now < until && until <= now + Duration::from_millis(350),
+        "连续移动需要 350 毫秒内的有效截止时间"
+    );
+    Ok(())
+}
+
+impl HeldKey {
+    fn press(key: VIRTUAL_KEY, until: Instant, send: impl FnOnce(&[INPUT]) -> u32) -> Result<Self> {
+        ensure!(send(&key_events(key)[..1]) == 1, "Windows 未发送移动按键");
+        Ok(Self { key, until })
+    }
+}
+
+impl HeldKeys {
+    fn watch(
+        &mut self,
+        now: Instant,
+        stopping: bool,
+        down: impl Fn(VIRTUAL_KEY) -> bool,
+        send: impl FnMut(&[INPUT]) -> u32,
+    ) -> bool {
+        if self.holding() && (conflicting_input(&down) || self.other_movement(down)) {
+            self.interrupted = true;
+        }
+        self.release(now, stopping || self.interrupted, send)
+    }
+
+    fn check_interruption(&self) -> Result<()> {
+        ensure!(!self.interrupted, PlayerInput("玩家已接管移动"));
+        Ok(())
+    }
+
+    fn holding(&self) -> bool {
+        self.movement.is_some() || self.turn.is_some()
+    }
+
+    fn other_movement(&self, down: impl FnMut(VIRTUAL_KEY) -> bool) -> bool {
+        MOVEMENT
+            .into_iter()
+            .filter(|&key| {
+                self.movement.as_ref().is_none_or(|held| held.key != key)
+                    && self.turn.as_ref().is_none_or(|held| held.key != key)
+            })
+            .any(down)
+    }
+
+    fn delay(&self, now: Instant) -> Duration {
+        self.movement
+            .iter()
+            .chain(&self.turn)
+            .map(|key| key.until.saturating_duration_since(now))
+            .min()
+            .unwrap_or(Duration::MAX)
+    }
+
+    fn start(
+        &mut self,
+        now: Instant,
+        hold: Hold,
+        send: impl FnOnce(&[INPUT]) -> u32,
+    ) -> Result<()> {
+        ensure!(!self.holding(), "已有移动按键按下");
+        let (key, until, limit) = match hold {
+            Hold::Timed(key, duration) => (key, now + duration, None),
+            Hold::Forward(until) => {
+                check_lease(now, until)?;
+                (VK_W, until, Some(now + Duration::from_secs(6)))
+            }
+        };
+        // Publish only a successful press under the watchdog's lock.
+        self.movement = Some(HeldKey::press(key, until, send)?);
+        self.forward_limit = limit;
+        Ok(())
+    }
+
+    fn renew(
+        &mut self,
+        now: Instant,
+        until: Instant,
+        turn: Option<(&str, Duration)>,
+        send: impl FnOnce(&[INPUT]) -> u32,
+    ) -> Result<bool> {
+        let (Some(movement), Some(limit)) = (&mut self.movement, self.forward_limit) else {
+            return Ok(false);
+        };
+        // A late UI tick must never revive a hold, even if it beats the
+        // watchdog to the lock. W is never re-sent here.
+        if now >= movement.until {
+            return Ok(false);
+        }
+        check_lease(now, until)?;
+        ensure!(until <= limit, "连续移动超过六秒上限");
+        if let Some((key, duration)) = turn {
+            ensure!(
+                matches!(key, "A" | "D")
+                    && (Duration::from_millis(10)..=Duration::from_millis(60)).contains(&duration),
+                "前进时只可用 A/D 微调 10–60 毫秒"
+            );
+            if self.turn.is_none() && now + duration <= until {
+                let key = if key == "A" { VK_A } else { VK_D };
+                self.turn = Some(HeldKey::press(key, now + duration, send)?);
+            }
+        }
+        movement.until = until;
+        Ok(true)
+    }
+
+    fn release(
+        &mut self,
+        now: Instant,
+        force: bool,
+        mut send: impl FnMut(&[INPUT]) -> u32,
+    ) -> bool {
+        let stopping = force || self.movement.as_ref().is_none_or(|held| now >= held.until);
+        let turn_ok = release_due(&mut self.turn, now, stopping, &mut send);
+        // Always try both releases. A failed turn release also stops W.
+        if stopping || !turn_ok {
+            self.forward_limit = None;
+        }
+        let movement_ok = release_due(&mut self.movement, now, stopping || !turn_ok, send);
+        turn_ok && movement_ok
+    }
+}
+
 fn release_due(
     slot: &mut Option<HeldKey>,
     now: Instant,
@@ -390,6 +579,13 @@ fn conflicting_input(down: impl FnMut(VIRTUAL_KEY) -> bool) -> bool {
 
 pub(super) fn valid_key(name: &str) -> bool {
     virtual_key(name).is_some()
+}
+
+/// Slots are one-based. The tenth slot is the top-row zero key.
+pub(super) fn skill_key(allowed: &str, slot: u8) -> Option<&'static str> {
+    const KEYS: [&str; 10] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
+    let key = *KEYS.get(usize::from(slot.checked_sub(1)?))?;
+    allowed.contains(key).then_some(key)
 }
 
 fn virtual_key(name: &str) -> Option<VIRTUAL_KEY> {
@@ -584,6 +780,21 @@ fn desktop_position(screen: POINT) -> Result<(i32, i32)> {
 mod tests {
     use super::*;
 
+    impl GameWindow {
+        // No HWND, worker or hotkeys. This binding can only be disarmed.
+        pub(in crate::desktop) fn inert() -> Self {
+            Self {
+                window: Window::from_raw_hwnd(std::ptr::null_mut()),
+                title: String::new(),
+                pid: 0,
+                _process: Default::default(),
+                stopped: Default::default(),
+                held: Default::default(),
+                worker: None,
+            }
+        }
+    }
+
     #[test]
     fn title_alone_cannot_authorize_another_app() {
         let game = Path::new(r"C:\Games\Wow.EXE");
@@ -592,6 +803,31 @@ mod tests {
         assert!(!game_identity("魔兽世界 - Edge", game));
         assert!(!game_identity("魔兽世界", Path::new("FakeWow.exe")));
         assert!(!game_identity("魔兽世界", Path::new("Wow.exe/other.exe")));
+    }
+
+    #[test]
+    fn allowed_skill_slots_generate_one_top_row_press_and_release() {
+        for (slot, key) in [(2, VK_2), (10, VK_0)] {
+            let name = skill_key("20", slot).unwrap();
+            let events = key_events(virtual_key(name).unwrap());
+            let mut calls = 0;
+            send_events(&events, |batch| {
+                calls += 1;
+                assert_eq!(batch.len(), 2);
+                for (index, event) in batch.iter().enumerate() {
+                    assert_eq!(event.r#type, INPUT_KEYBOARD);
+                    let keyboard = unsafe { event.Anonymous.ki };
+                    assert_eq!(keyboard.wVk, key);
+                    assert_eq!(keyboard.dwFlags.contains(KEYEVENTF_KEYUP), index == 1);
+                }
+                2
+            })
+            .unwrap();
+            assert_eq!(calls, 1);
+        }
+        for slot in [0, 1, 11, 12, 20] {
+            assert_eq!(skill_key("20", slot), None);
+        }
     }
 
     #[test]
@@ -729,6 +965,154 @@ mod tests {
             assert!(release_due(&mut slot, until, true, |_| panic!(
                 "unowned key"
             )));
+        }
+    }
+
+    fn key_event(batch: &[INPUT]) -> (VIRTUAL_KEY, bool) {
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].r#type, INPUT_KEYBOARD);
+        let input = unsafe { batch[0].Anonymous.ki };
+        (input.wVk, input.dwFlags.contains(KEYEVENTF_KEYUP))
+    }
+
+    #[test]
+    fn player_takeover_releases_keys_and_stays_latched_until_the_order_is_cancelled() {
+        let now = Instant::now();
+        let until = now + Duration::from_millis(300);
+        for takeover in [VK_SHIFT, VK_RBUTTON, VK_D] {
+            let mut window = GameWindow::inert();
+            {
+                let mut keys = window.held.lock().unwrap();
+                keys.start(now, Hold::Forward(until), |_| 1).unwrap();
+                keys.renew(now, until, Some(("A", Duration::from_millis(40))), |_| 1)
+                    .unwrap();
+                let mut events = vec![];
+                assert!(keys.watch(
+                    now,
+                    false,
+                    |k| k == takeover,
+                    |batch| {
+                        events.push(key_event(batch));
+                        1
+                    }
+                ));
+                assert_eq!(events, [(VK_A, true), (VK_W, true)]);
+                assert!(!keys.holding());
+                assert!(keys.watch(now, false, |_| false, |_| panic!("replayed input")));
+            }
+            assert!(window.check_interruption().unwrap_err().is::<PlayerInput>());
+            window.end_order();
+            assert!(window.check_interruption().is_ok());
+            assert!(!window.stopped.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn steering_releases_separately_and_forward_is_pressed_only_once() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut keys = HeldKeys::default();
+        let mut events = vec![];
+        let mut send = |batch: &[INPUT]| {
+            events.push(key_event(batch));
+            1
+        };
+        keys.start(start, Hold::Forward(at(300)), &mut send)
+            .unwrap();
+        let pulse = Duration::from_millis(40);
+        assert!(
+            keys.renew(at(100), at(400), Some(("A", pulse)), &mut send)
+                .unwrap()
+        );
+        assert!(!keys.other_movement(|k| k == VK_A || k == VK_W));
+        assert!(keys.other_movement(|k| k == VK_D));
+        assert_eq!(keys.delay(at(120)), Duration::from_millis(20));
+        assert!(
+            keys.renew(at(120), at(420), Some(("D", pulse)), &mut send)
+                .unwrap()
+        );
+        assert!(keys.release(at(140), false, &mut send));
+        assert!(keys.other_movement(|k| k == VK_A));
+        assert!(keys.holding());
+        assert!(keys.renew(at(400), at(700), None, &mut send).unwrap());
+        assert!(keys.release(at(699), false, &mut send));
+        assert!(keys.holding());
+        assert!(keys.release(at(700), false, &mut send));
+        assert!(!keys.holding());
+        assert_eq!(
+            events,
+            [(VK_W, false), (VK_A, false), (VK_A, true), (VK_W, true)]
+        );
+    }
+
+    #[test]
+    fn renewals_require_a_live_forward_lease_and_obey_both_deadlines() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut keys = HeldKeys::default();
+        let never = |_: &[INPUT]| panic!("Unexpected key event");
+        for until in [start, at(351)] {
+            assert!(keys.start(start, Hold::Forward(until), never).is_err());
+        }
+        assert!(keys.start(start, Hold::Forward(at(300)), |_| 0).is_err());
+        assert!(!keys.holding());
+        assert!(!keys.renew(start, at(300), None, never).unwrap());
+        keys.start(start, Hold::Timed(VK_W, Duration::from_millis(500)), |_| 1)
+            .unwrap();
+        assert!(!keys.renew(start, at(300), None, never).unwrap());
+        assert!(keys.release(start, true, |_| 1));
+        keys.start(start, Hold::Forward(at(350)), |_| 1).unwrap();
+        for (key, ms) in [("A", 9), ("D", 61), ("S", 30), ("Q", 20)] {
+            assert!(
+                keys.renew(
+                    at(10),
+                    at(360),
+                    Some((key, Duration::from_millis(ms))),
+                    never
+                )
+                .is_err()
+            );
+        }
+        assert!(keys.renew(at(10), at(361), None, never).is_err());
+        assert!(keys.renew(at(10), at(10), None, never).is_err());
+        for ms in (300..=5700).step_by(300) {
+            assert!(
+                keys.renew(at(ms), at(ms + 350).min(at(6000)), None, never)
+                    .unwrap()
+            );
+        }
+        assert!(keys.renew(at(5800), at(6001), None, never).is_err());
+        // The worker has not yet observed expiry.
+        assert!(!keys.renew(at(6000), at(6200), None, never).unwrap());
+        assert!(keys.release(at(6000), false, |_| 1));
+        assert!(!keys.renew(at(6001), at(6300), None, never).unwrap());
+    }
+
+    #[test]
+    fn cancellation_retries_only_the_failed_release_and_never_restores_renewal() {
+        let now = Instant::now();
+        let until = now + Duration::from_millis(300);
+        let turn = Some(("D", Duration::from_millis(30)));
+        for failed in [VK_D, VK_W] {
+            let mut keys = HeldKeys::default();
+            keys.start(now, Hold::Forward(until), |_| 1).unwrap();
+            assert!(keys.renew(now, until, turn, |_| 0).is_err());
+            assert!(keys.turn.is_none());
+            assert!(keys.renew(now, until, turn, |_| 1).unwrap());
+            let mut events = vec![];
+            assert!(!keys.release(now, true, |batch| {
+                let event = key_event(batch);
+                events.push(event);
+                u32::from(event.0 != failed)
+            }));
+            assert_eq!(events, [(VK_D, true), (VK_W, true)]);
+            assert!(keys.holding());
+            assert!(!keys.renew(now, until, None, |_| panic!()).unwrap());
+            assert!(keys.release(now, true, |batch| {
+                assert_eq!(key_event(batch), (failed, true));
+                1
+            }));
+            assert!(!keys.holding());
         }
     }
 

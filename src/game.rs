@@ -44,6 +44,7 @@ impl Action {
         use Action::*;
         match self {
             Move { .. } => "move",
+            Approach { .. } => "approach",
             Target => "target",
             Attack => "attack",
             Cast { .. } => "cast",
@@ -105,7 +106,7 @@ impl Experience {
                 Some("distance")
             }
             (Status::Uncertain, Some(r)) if r.action == "dialog" => Some("no_receipt"),
-            (Status::Uncertain, Some(r)) if r.action == "move" => Some("path"),
+            (Status::Uncertain, Some(r)) if matches!(r.action, "move" | "approach") => Some("path"),
             _ => Some("unconfirmed"),
         };
         self.decisions += decisions;

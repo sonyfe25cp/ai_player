@@ -181,7 +181,8 @@ fn all_action_examples_parse_and_availability_uses_the_plan() {
             assert!(!action[key].as_str().unwrap().is_empty());
         }
     }
-    assert_eq!(names.len(), 18);
+    assert_eq!(names.len(), 19);
+    assert!(names.contains("approach"));
     for goal in ["交任务", "击杀三只怪", "飞到湖畔镇"] {
         let catalog = success(&["actions", goal]);
         let allowed = Plan::new(goal).allowed_actions();
@@ -192,6 +193,24 @@ fn all_action_examples_parse_and_availability_uses_the_plan() {
                 allowed.contains(&action["name"].as_str().unwrap())
             );
         }
+    }
+}
+
+#[test]
+fn approach_shortcut_checks_the_same_waypoint_and_grants_as_dry_run() {
+    let step = r#"{"action":"approach","x":500,"y":420}"#;
+    let output = success(&["approach", "--x", "500", "--y", "420"]);
+    assert_eq!(output, success(&["dry-run", "走到路口", step]));
+    assert_eq!(output["accepted"], true);
+    assert_eq!(output["skill"], "navigate");
+    assert_eq!(output["dry_run"], true);
+    assert!(run(&["approach", "--help"], 0).contains("390–610"));
+    for (x, y) in [("389", "420"), ("500", "531"), ("500.5", "420")] {
+        run(&["approach", "--x", x, "--y", y], 1);
+    }
+    for goal in ["找狮鹫管理员", "打开地图"] {
+        let blocked: Value = serde_json::from_str(&run(&["dry-run", goal, step], 2)).unwrap();
+        assert_eq!(blocked["accepted"], false);
     }
 }
 

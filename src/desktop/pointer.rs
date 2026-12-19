@@ -8,13 +8,17 @@ use anyhow::{Result, ensure};
 use std::time::{Duration, Instant};
 
 const MAX_TICK_GAP: Duration = Duration::from_millis(250);
+// A delayed UI frame may stretch the gesture, never fast-forward the pointer
+// through an entire series of positions in one visible update.
+const MAX_ADVANCE: Duration = Duration::from_millis(20);
 
 pub(super) struct Pointer {
     size: (u32, u32),
     started: Instant,
     last_tick: Instant,
     path: Vec<Point>,
-    index: usize,
+    elapsed: Duration,
+    expected: (u32, u32),
 }
 
 impl Pointer {
@@ -49,13 +53,28 @@ impl Pointer {
             started: now,
             last_tick: now,
             path,
-            index: 0,
+            elapsed: Duration::ZERO,
+            expected: start,
         })
     }
 
     pub fn destination(&self) -> (u32, u32) {
         let last = self.path.last().expect("validated pointer path");
         (last.x as u32, last.y as u32)
+    }
+
+    /// Interpolate between preflighted pixels at the actual render time.
+    /// Rounding down to the last 120 Hz sample causes a brief stop followed
+    /// by a double step when a display refresh falls just before a deadline.
+    fn position(&self, elapsed: Duration) -> (u32, u32) {
+        let next = self.path.partition_point(|p| p.time <= elapsed);
+        let Some(b) = self.path.get(next) else {
+            return self.destination();
+        };
+        let a = self.path[next - 1]; // The first sample is at time zero.
+        let f = (elapsed - a.time).div_duration_f64(b.time - a.time);
+        let lerp = |from: i32, to: i32| (f64::from(from) + f64::from(to - from) * f).round() as u32;
+        (lerp(a.x, b.x), lerp(a.y, b.y))
     }
 
     pub fn tick(&mut self, window: &GameWindow, size: (u32, u32)) -> Result<bool> {
@@ -79,31 +98,32 @@ impl Pointer {
         send: impl FnOnce(u32, u32) -> Result<()>,
     ) -> Result<bool> {
         ensure!(size == self.size, "鼠标移动期间游戏画面尺寸已变化");
+        let gap = now.duration_since(self.last_tick);
+        let duration = self.path.last().expect("validated pointer path").time;
+        ensure!(gap <= MAX_TICK_GAP, "鼠标移动超时");
+        // Never let repeated stalls prolong input indefinitely. Once at the
+        // endpoint, the calling verification step has its own timeout.
         ensure!(
-            now.duration_since(self.last_tick) <= MAX_TICK_GAP,
-            "鼠标移动超时"
+            self.elapsed >= duration
+                || now.duration_since(self.started) <= duration * 2 + MAX_TICK_GAP,
+            "画面更新过慢，已取消鼠标移动"
         );
-        let prior = self.path[self.index];
         ensure!(
-            cursor.0.abs_diff(prior.x as u32) <= 1 && cursor.1.abs_diff(prior.y as u32) <= 1,
+            cursor.0.abs_diff(self.expected.0) <= 1 && cursor.1.abs_diff(self.expected.1) <= 1,
             "检测到玩家移动鼠标，已停止操作"
         );
         self.last_tick = now;
-        let elapsed = now.duration_since(self.started);
-        let due = self.path.partition_point(|p| p.time <= elapsed) - 1;
-        if due > self.index {
-            let point = self.path[due];
-            let target = (point.x as u32, point.y as u32);
-            if cursor != target {
-                send(target.0, target.1)?;
-                self.index = due;
-                // SendInput success only means the event was queued. The
-                // next UI tick must observe its effect before declaring arrival.
-                return Ok(false);
-            }
-            self.index = due;
+        self.elapsed = (self.elapsed + gap.min(MAX_ADVANCE)).min(duration);
+        let target = self.position(self.elapsed);
+        let changed = self.expected != target;
+        self.expected = target;
+        if changed && cursor != target {
+            send(target.0, target.1)?;
+            // SendInput success only means the event was queued. The
+            // next UI tick must observe its effect before declaring arrival.
+            return Ok(false);
         }
-        Ok(self.index + 1 == self.path.len())
+        Ok(self.elapsed == duration)
     }
 }
 
@@ -120,24 +140,68 @@ mod tests {
     }
 
     #[test]
-    fn follows_one_clock_skips_overdue_samples_and_rechecks_arrival() -> Result<()> {
+    fn delayed_render_does_not_skip_to_target_or_replay_stale_samples() -> Result<()> {
         let t = Instant::now();
-        let at = |ms| t + Duration::from_millis(ms);
+        let size = (1600, 900);
+        let end = (1100, 50);
+        let mut p = Pointer::plan(&Profile::default(), FROM, size, end, t)?;
+        let mut cursor = FROM;
+        let mut now = t;
+        let mut done = false;
+        for i in 0..60 {
+            let ms = if i == 17 { 180 } else { 16 };
+            now += Duration::from_millis(ms);
+            let prior = cursor;
+            done = p.advance(now, size, cursor, |x, y| {
+                cursor = (x, y);
+                Ok(())
+            })?;
+            assert!((prior.0..=prior.0 + 67).contains(&cursor.0));
+            if i == 17 {
+                assert!(cursor.0 < 700, "clock fast-forwarded on a delayed frame");
+            }
+            if done {
+                assert_eq!(cursor, prior, "arrival needs a separate cursor read");
+                break;
+            }
+        }
+        assert!(done);
+        assert_eq!(cursor, end);
+        assert!(p.advance(now, size, (1099, 51), no_move)?);
+        assert!(p.advance(now, size, (1102, 50), no_move).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn motion_is_interpolated_between_samples_even_on_fast_displays() -> Result<()> {
+        let t = Instant::now();
+        let p = Pointer::plan(&Profile::default(), FROM, SIZE, TO, t)?;
+        let a = p.path[p.path.len() / 2];
+        let b = p.path[p.path.len() / 2 + 1];
+        let (x, _) = p.position((a.time + b.time) / 2);
+        assert!(a.x < x as i32 && (x as i32) < b.x);
+        assert_eq!(p.position(Duration::ZERO), FROM);
+        assert_eq!(p.position(p.path.last().unwrap().time), TO);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_short_stalls_cannot_keep_a_gesture_alive() -> Result<()> {
+        let t = Instant::now();
         let mut p = Pointer::plan(&Profile::default(), FROM, SIZE, TO, t)?;
-        assert_eq!(p.destination(), TO);
-        assert!(!p.advance(at(1), SIZE, FROM, no_move)?);
-        let mut moves = Vec::new();
-        let mut record = |x, y| {
-            moves.push((x, y));
-            Ok(())
-        };
-        assert!(!p.advance(at(90), SIZE, FROM, &mut record)?);
-        assert!(!p.advance(at(91), SIZE, (150, 59), no_move)?);
-        assert!(!p.advance(at(180), SIZE, (150, 59), &mut record)?);
-        assert_eq!(moves, [(150, 59), TO]);
-        assert!(p.advance(at(190), SIZE, (199, 51), no_move)?);
-        assert!(p.advance(at(210), SIZE, TO, no_move)?);
-        assert!(p.advance(at(220), SIZE, (202, 50), no_move).is_err());
+        let mut cursor = FROM;
+        for ms in [200, 400, 600] {
+            assert!(
+                !p.advance(t + Duration::from_millis(ms), SIZE, cursor, |x, y| {
+                    cursor = (x, y);
+                    Ok(())
+                })?
+            );
+        }
+        assert!(
+            p.advance(t + Duration::from_millis(800), SIZE, cursor, no_move)
+                .is_err()
+        );
         Ok(())
     }
 

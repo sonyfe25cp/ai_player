@@ -1,0 +1,11 @@
+{
+  "goal": "走到湖畔镇",
+  "expected": "verified",
+  "events": [
+    {"observe": {"seq": 1, "zone": "赤脊山"}},
+    {"step": {"action": "approach", "x": 500, "y": 420}},
+    {"observe": {"seq": 2, "zone": "湖畔镇"}},
+    {"observe": {"seq": 3, "zone": "湖畔镇"}},
+    {"step": {"action": "done", "reason": "连续两次观察到湖畔镇"}}
+  ]
+}

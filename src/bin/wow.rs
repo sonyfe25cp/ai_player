@@ -268,6 +268,11 @@ fn run(args: &[&str]) -> Result<Value> {
             &json!({"action":"cast","slot":slot.parse::<u8>()?}).to_string(),
             None,
         ),
+        ["approach", "--x", x, "--y", y] => dry_run(
+            "走到路口",
+            &json!({"action":"approach","x":x.parse::<u16>()?, "y":y.parse::<u16>()?}).to_string(),
+            None,
+        ),
         ["move", direction, "--ms", ms] => {
             let key = match *direction {
                 "forward" | "W" => "W",

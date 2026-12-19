@@ -5,8 +5,8 @@ use super::{
     verify::{Verifier, same},
 };
 use crate::{
-    assistant::pilot::{Action, DialogButton},
-    orders::goal::{self, Stage},
+    assistant::pilot::{Action, DialogButton, valid_waypoint},
+    orders::goal::{self, ScopedStage, Stage},
 };
 
 fn any(text: &str, words: &str) -> bool {
@@ -66,11 +66,11 @@ fn restricted_fare(words: &str) -> bool {
 }
 
 pub struct Plan {
-    stages: Vec<Stage>,
+    stages: Vec<ScopedStage>,
     index: usize,
     last_seq: u64,
+    last_master_seq: u64,
     verifier: Verifier,
-    clauses: Vec<String>,
     title: Option<String>,
     flight_map: bool,
     no_fare: bool,
@@ -78,20 +78,18 @@ pub struct Plan {
 
 impl Plan {
     pub fn new(text: &str) -> Self {
-        let (mut stages, mut clauses): (Vec<_>, Vec<_>) =
-            goal::scoped_plan(text).into_iter().unzip();
+        let mut stages = goal::scoped_plan(text);
         if stages.is_empty() {
-            stages.push(Stage::Other);
-            clauses.push(text.to_owned());
+            stages.push(ScopedStage::new(Stage::Other, text));
         }
         let words: String = text.chars().filter(|c| !c.is_whitespace()).collect();
         let no_fare = restricted_fare(&words);
         Self {
+            verifier: Verifier::new(&stages[0].clause, 0),
             stages,
             index: 0,
             last_seq: 0,
-            verifier: Verifier::new(&clauses[0], 0),
-            clauses,
+            last_master_seq: 0,
             title: None,
             flight_map: false,
             no_fare,
@@ -99,7 +97,7 @@ impl Plan {
     }
 
     pub fn current(&self) -> &Stage {
-        &self.stages[self.index]
+        &self.stages[self.index].stage
     }
 
     pub fn turning_in(&self) -> bool {
@@ -107,7 +105,39 @@ impl Plan {
     }
 
     pub fn needs_destination(&self) -> bool {
-        matches!(self.current(), Stage::Flight { destination: None })
+        !self.seeking_flight_master()
+            && matches!(self.current(), Stage::Flight { destination: None })
+    }
+
+    pub fn seeking_flight_master(&self) -> bool {
+        self.stages[self.index].seek_only
+    }
+
+    /// None means any locally verified flight master is acceptable.
+    pub fn flight_master_role(&self) -> Option<&'static str> {
+        self.stages[self.index]
+            .master_role
+            .filter(|role| *role != "飞行管理员")
+    }
+
+    /// Called only by the desktop after local title and frame checks. Its
+    /// frame can coincide with the HUD sample, but cannot be from a prior
+    /// stage or cause later HUD observations to be skipped.
+    pub fn confirm_flight_master(&mut self, seq: u64) -> bool {
+        if !self.seeking_flight_master()
+            || seq <= self.last_master_seq
+            || seq < self.last_seq
+            || (seq == self.last_seq && self.observation().is_none())
+            || self.confirmed().is_some()
+            || self.result().is_some_and(Outcome::terminal_error)
+        {
+            return false;
+        }
+        let role = self.flight_master_role().unwrap_or("飞行管理员");
+        self.last_master_seq = seq;
+        self.verifier
+            .finish(format!("已在画面中核实「{role}」称号，未进行互动"));
+        true
     }
 
     pub fn paused(&self) -> bool {
@@ -116,7 +146,7 @@ impl Plan {
 
     pub fn set_destination(&mut self, name: String) {
         if self.needs_destination() {
-            self.stages[self.index] = Stage::Flight {
+            self.stages[self.index].stage = Stage::Flight {
                 destination: Some(name),
             };
         }
@@ -126,6 +156,7 @@ impl Plan {
         let name = match self.current() {
             Stage::Hunt => "附近杀怪",
             Stage::TurnIn => "交任务",
+            Stage::Flight { .. } if self.seeking_flight_master() => "寻找飞行管理员",
             Stage::Flight { .. } => "坐飞机",
             Stage::Corpse => "跑尸",
             Stage::Navigate => "寻路",
@@ -142,6 +173,13 @@ impl Plan {
         let path = match self.current() {
             Stage::Hunt => "选附近的敌对怪物 → 靠近 → 战斗 → 核实击杀",
             Stage::TurnIn => "核对可交任务 → 找交付人 → 对话交付 → 确认结果",
+            Stage::Flight { .. } if self.seeking_flight_master() => {
+                let role = self.flight_master_role().unwrap_or("飞行管理员");
+                return format!(
+                    "{} · 找到「{role}」称号后停下，不互动、不选站。",
+                    self.label()
+                );
+            }
             Stage::Flight { .. } if self.no_fare => "找飞行管理员 → 查看航线后停下，不购买航程",
             Stage::Flight { destination: None } => {
                 "先找飞行管理员，打开航线图后等你说站名。搭乘会花费游戏币。"
@@ -173,7 +211,9 @@ impl Plan {
             self.briefing(),
             selection.guidance(self.current(), class)
         );
-        if self.no_fare && matches!(self.current(), Stage::Flight { .. }) {
+        if self.seeking_flight_master() {
+            text.push_str("\n本阶段只寻人。先检查当前画面；若可见候选称号，请 wait 等待本机核实。只在必要时小幅调整朝向，禁止互动、打开面板、购票或自行报告完成。");
+        } else if self.no_fare && matches!(self.current(), Stage::Flight { .. }) {
             text.push_str("\n仅查看航线图，禁止选站、付款。");
         }
         if let Some(title) = &self.title {
@@ -205,6 +245,10 @@ impl Plan {
     pub fn confirmed(&self) -> Option<&str> {
         self.verifier.completed.as_deref()
     }
+    /// Brake at the first matching zone, but wait for independent confirmation.
+    pub fn arrival_pending(&self) -> bool {
+        matches!(self.current(), Stage::Navigate) && self.verifier.pending_zone()
+    }
     pub fn awaiting_hand_in(&self) -> bool {
         self.verifier.hand_in.is_some() && self.confirmed().is_none()
     }
@@ -213,8 +257,8 @@ impl Plan {
             return;
         }
         self.last_seq = sample.seq;
-        self.verifier
-            .observe(&self.stages[self.index], &self.clauses[self.index], sample);
+        let step = &self.stages[self.index];
+        self.verifier.observe(&step.stage, &step.clause, sample);
     }
 
     pub fn allowed_actions(&self) -> Vec<&'static str> {
@@ -227,11 +271,16 @@ impl Plan {
             return actions;
         }
         actions.push("wait");
+        if self.seeking_flight_master() {
+            actions.push("move");
+            return actions;
+        }
         if self.result().is_some_and(|r| r.retryable) {
             actions.extend(["move", "target"]);
             return actions;
         }
         if self.awaiting_hand_in()
+            || self.arrival_pending()
             || (matches!(self.current(), Stage::Hunt) && self.verifier.awaiting_total())
         {
             return actions;
@@ -247,6 +296,22 @@ impl Plan {
             return actions;
         }
         actions.extend(["move", "jump", "map", "journal"]);
+        let ground_route = self.stages[self.index].forward_route
+            || matches!(
+                self.current(),
+                Stage::Navigate
+                    | Stage::Corpse
+                    | Stage::TurnIn
+                    | Stage::Flight { .. }
+                    | Stage::Hunt
+            );
+        if ground_route
+            && !self.observation().is_some_and(|s| {
+                s.dialog.is_some() || s.reward_choice || s.airborne == Some(true) || s.resurrect
+            })
+        {
+            actions.push("approach");
+        }
         match self.current() {
             Stage::TurnIn => actions.extend(["dialog", "npc", "interact"]),
             Stage::Flight { destination } => {
@@ -270,7 +335,7 @@ impl Plan {
                 }
             }
             Stage::Other => {
-                let clause = &self.clauses[self.index];
+                let clause = &self.stages[self.index].clause;
                 let task = any(clause, "护送 委托")
                     || (any(clause, "完成 做完 解决") && clause.contains("任务"));
                 if task
@@ -317,6 +382,9 @@ impl Plan {
             {
                 return Err("航点与玩家指定的站名不符，未点击。");
             }
+            Approach { x, y } if !valid_waypoint(*x, *y) => {
+                return Err("地面路标超出前方允许范围。");
+            }
             Point { x, y } | Npc { x, y }
                 if !(120..=820).contains(x) || !(180..=760).contains(y) =>
             {
@@ -336,7 +404,7 @@ impl Plan {
                 if self.title.as_ref().is_some_and(|s| !same(s, title)) {
                     return Err("对话中的任务标题与本次任务不一致。");
                 }
-                let clause = &self.clauses[self.index];
+                let clause = &self.stages[self.index].clause;
                 if self.turning_in() && requested_title(clause).is_some_and(|s| !same(s, title)) {
                     return Err("任务标题与玩家指定的任务不一致。");
                 }
@@ -384,7 +452,132 @@ impl Plan {
         self.index += 1;
         self.flight_map = false;
         self.title = None;
-        self.verifier = Verifier::new(&self.clauses[self.index], self.verifier.action_id);
+        self.verifier = Verifier::new(&self.stages[self.index].clause, self.verifier.action_id);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        game::Status,
+        orders::{Order, parse},
+    };
+
+    #[test]
+    fn a_search_uses_the_flight_skill_but_grants_no_interaction_or_fare() {
+        for (text, role) in [
+            ("找狮鹫管理员", Some("狮鹫管理员")),
+            ("向后转，再去找狮鹫管理员", Some("狮鹫管理员")),
+            ("转身找狮鹫管理员", Some("狮鹫管理员")),
+            ("转身，然后找狮鹫管理员", Some("狮鹫管理员")),
+            ("去找飞行管理员", None),
+            ("找一下飞行师吧", None),
+            ("请帮我去附近找狮鹫管理员。", Some("狮鹫管理员")),
+            ("找附近的双足飞龙管理员", Some("双足飞龙管理员")),
+            ("带我去狮鹫管理员那", Some("狮鹫管理员")),
+            ("带我去狮鹫管理员那里，先别点", Some("狮鹫管理员")),
+            ("帮我找施交管理员。", Some("狮鹫管理员")),
+            ("先去找施救管理员，不要花钱", Some("狮鹫管理员")),
+            ("只找狮鹫管理员", Some("狮鹫管理员")),
+        ] {
+            assert_eq!(parse(text), Some(Order::Goal), "{text}");
+            let mut plan = Plan::new(text);
+            assert_eq!(skills::id(plan.current()), "take-flight", "{text}");
+            assert!(plan.seeking_flight_master(), "{text}");
+            assert_eq!(plan.flight_master_role(), role);
+            assert!(!plan.needs_destination());
+            assert!(!plan.paused());
+            plan.set_destination("湖畔镇".into());
+            assert_eq!(plan.current(), &Stage::Flight { destination: None });
+            assert_eq!(plan.allowed_actions(), ["stop", "wait", "move"]);
+            for action in [
+                Action::Done {
+                    reason: "看到了".into(),
+                },
+                Action::Interact,
+                Action::Approach { x: 500, y: 420 },
+                Action::Npc { x: 420, y: 333 },
+                Action::FlightService,
+                Action::FlightReady,
+                Action::Flight {
+                    destination: "湖畔镇".into(),
+                    x: 520,
+                    y: 323,
+                },
+            ] {
+                assert!(plan.validate(&action).is_err(), "{text} {action:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_an_explicit_trip_opens_the_route_workflow() {
+        for text in [
+            "去找狮鹫管理员坐飞机去湖畔镇",
+            "先去找狮鹫管理员，然后飞到湖畔镇",
+            "带我去狮鹫管理员那里再坐飞机去湖畔镇",
+        ] {
+            let mut plan = Plan::new(text);
+            assert_eq!(
+                plan.current(),
+                &Stage::Flight {
+                    destination: Some("湖畔镇".into())
+                },
+                "{text}"
+            );
+            assert_eq!(plan.flight_master_role(), Some("狮鹫管理员"));
+            assert!(!plan.seeking_flight_master());
+            assert!(plan.allowed_actions().contains(&"flight"));
+            assert!(!plan.confirm_flight_master(1));
+        }
+        let mut plan = Plan::new("找狮鹫管理员，然后前往湖畔镇");
+        assert!(plan.seeking_flight_master());
+        assert!(plan.confirm_flight_master(1));
+        assert!(plan.advance());
+        assert_eq!(plan.current(), &Stage::Navigate);
+        assert_eq!(plan.flight_master_role(), None);
+        assert!(!plan.seeking_flight_master());
+        assert!(!plan.allowed_actions().contains(&"flight"));
+    }
+
+    #[test]
+    fn only_current_local_evidence_can_complete_a_search() {
+        let goal = "去找狮鹫管理员";
+        let mut plan = Plan::new(goal);
+        let sample = |seq| Observation {
+            seq,
+            target: Some("狮鹫管理员".into()),
+            ..Default::default()
+        };
+        plan.observe(sample(8));
+        assert!(!plan.confirm_flight_master(0));
+        assert!(!plan.confirm_flight_master(7));
+        assert!(plan.confirmed().is_none());
+        assert!(plan.confirm_flight_master(8));
+        assert!(!plan.confirm_flight_master(9));
+        assert!(plan.confirmed().unwrap().contains("狮鹫管理员"));
+        assert_eq!(plan.result().unwrap().status, Status::Verified);
+        assert_eq!(plan.allowed_actions(), ["stop", "done"]);
+
+        let mut blocked = Plan::new(goal);
+        blocked.observe(Observation {
+            dead: Some(true),
+            ..sample(1)
+        });
+        assert!(!blocked.confirm_flight_master(2));
+        assert_eq!(blocked.result().unwrap().status, Status::Blocked);
+
+        let mut mixed = Plan::new("找狮鹫管理员，然后去找双足飞龙管理员，再去交任务");
+        mixed.observe(sample(8));
+        assert!(mixed.confirm_flight_master(12));
+        assert!(mixed.advance());
+        assert!(!mixed.confirm_flight_master(8));
+        assert_eq!(mixed.flight_master_role(), Some("双足飞龙管理员"));
+        mixed.observe(sample(9));
+        assert_eq!(mixed.observation().unwrap().seq, 9);
+        assert!(!mixed.confirm_flight_master(12));
+        assert!(mixed.confirm_flight_master(13));
     }
 }

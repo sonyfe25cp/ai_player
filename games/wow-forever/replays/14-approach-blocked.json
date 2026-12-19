@@ -1,0 +1,8 @@
+{
+  "goal": "找狮鹫管理员",
+  "expected": "blocked",
+  "events": [
+    {"observe": {"seq": 1, "zone": "湖畔镇"}},
+    {"step": {"action": "approach", "x": 500, "y": 420}}
+  ]
+}

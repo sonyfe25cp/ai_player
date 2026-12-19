@@ -19,6 +19,108 @@ fn complete(title: &str) -> Action {
 }
 
 #[test]
+fn approach_is_a_bounded_ground_action_and_never_a_completion_receipt() {
+    let step = Action::Approach { x: 500, y: 420 };
+    for goal in [
+        "走到桥头",
+        "移动到目标附近",
+        "靠近目标",
+        "往前走到路口再左转",
+        "跑尸",
+        "去交任务",
+        "飞到湖畔镇",
+        "去附近杀怪",
+    ] {
+        let mut plan = Plan::new(goal);
+        plan.validate(&step).unwrap();
+        assert!(plan.validate(&Action::Approach { x: 389, y: 420 }).is_err());
+        assert!(plan.validate(&Action::Approach { x: 500, y: 531 }).is_err());
+        plan.record(&step);
+        assert_eq!(plan.result().unwrap().status, Status::Dispatched);
+        plan.observe(sample(1));
+        assert_eq!(plan.result().unwrap().status, Status::Uncertain);
+        assert!(plan.confirmed().is_none());
+    }
+    for goal in [
+        "打开地图",
+        "找狮鹫管理员",
+        "去接任务",
+        "往前走两步",
+        "帮我向后退",
+    ] {
+        assert!(Plan::new(goal).validate(&step).is_err(), "{goal}");
+    }
+    let mut trip = Plan::new("去坐飞机");
+    trip.record(&Action::FlightReady);
+    assert!(trip.validate(&step).is_err());
+    for frame in [
+        Observation {
+            dialog: Some("雾中回音".into()),
+            ..sample(1)
+        },
+        Observation {
+            airborne: Some(true),
+            ..sample(1)
+        },
+        Observation {
+            reward_choice: true,
+            ..sample(1)
+        },
+        Observation {
+            resurrect: true,
+            ..sample(1)
+        },
+    ] {
+        let mut plan = Plan::new("走到桥头");
+        plan.observe(frame);
+        assert!(plan.validate(&step).is_err());
+    }
+}
+
+#[test]
+fn navigation_brakes_on_first_match_and_only_confirms_two_fresh_readings() {
+    let step = Action::Approach { x: 500, y: 420 };
+    let zone = |seq| Observation {
+        zone: Some("湖畔镇".into()),
+        ..sample(seq)
+    };
+    let mut plan = Plan::new("前往湖畔镇，然后去交任务");
+    plan.record(&step);
+    plan.observe(zone(1));
+    assert!(plan.arrival_pending());
+    assert_eq!(plan.allowed_actions(), ["stop", "wait"]);
+    assert!(plan.validate(&step).is_err());
+    assert!(
+        plan.validate(&Action::Move {
+            key: "W".into(),
+            ms: 400
+        })
+        .is_err()
+    );
+    assert!(!plan.advance());
+    plan.observe(zone(1));
+    assert!(plan.arrival_pending());
+    plan.observe(sample(2));
+    assert!(!plan.arrival_pending());
+    plan.validate(&step).unwrap();
+    plan.observe(zone(3));
+    assert!(plan.arrival_pending());
+    plan.observe(zone(4));
+    assert!(!plan.arrival_pending());
+    assert!(plan.advance());
+    assert!(!plan.arrival_pending());
+
+    let mut blocked = Plan::new("走到湖畔镇");
+    blocked.observe(zone(1));
+    blocked.observe(Observation {
+        dead: Some(true),
+        ..zone(2)
+    });
+    assert!(!blocked.arrival_pending());
+    assert_eq!(blocked.allowed_actions(), ["stop"]);
+}
+
+#[test]
 fn only_requested_titles_can_receive_a_click_and_old_notices_cannot_verify_it() {
     let title = "悬赏：黑石氏族";
     let click = complete(title);
@@ -206,6 +308,7 @@ fn recoverable_range_errors_allow_repositioning_but_never_replay_an_attack() {
         });
         assert!(p.validate(&Action::Attack).is_err());
         assert_eq!(p.result().unwrap().retryable, retry < 2);
+        assert!(p.validate(&Action::Approach { x: 500, y: 420 }).is_err());
         let reposition = Action::Move {
             key: "W".into(),
             ms: 200,
