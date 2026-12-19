@@ -1,6 +1,8 @@
 //! The switch owns the input capability. Disarming drops both the window
 //! binding and its plan, so reopening can never replay an old instruction.
 mod boarding;
+mod npc;
+mod npc_hover;
 mod steering;
 use super::{
     ACCENT, App, MUTED, Mood,
@@ -25,6 +27,7 @@ use azeroth_companion::{
     realtime::VideoFrame,
 };
 use boarding::Boarding;
+use npc::{LocalClick, Retry};
 use serde::{Deserialize, Serialize};
 use std::{
     path::Path,
@@ -150,6 +153,7 @@ struct Armed {
     profile: Profile,
     id: usize,
     running: Option<Running>,
+    retry: Option<Retry>,
     previous: String,
 }
 
@@ -157,6 +161,7 @@ impl Armed {
     fn cancel_order(&mut self, session: Option<&Session>) {
         self.window.end_order();
         self.running = None;
+        self.retry = None;
         if let Some(session) = session {
             session.set_dialog_ocr(false);
             session.set_game_ocr(false);
@@ -170,6 +175,7 @@ struct Running {
     // None means we are waiting for the user to return to the game.
     after: Option<Instant>,
     ai: Option<Pilot>,
+    npc: Option<LocalClick>,
     click: Option<Click>,
     travel: Option<Travel>,
     last_dialog: Option<(String, DialogButton)>,
@@ -191,12 +197,17 @@ impl Running {
         match order {
             Order::Goal if !use_ai => {
                 return Err(
-                    "当前只支持单步按键。请先关闭右上角的「授权操作」，接入看图模型并在「设置 → 游戏操作」勾选「AI 看图执行」，再打开授权并重说指令。",
+                    "当前只支持本机单步操作。请先关闭右上角的「授权操作」，接入看图模型并在「设置 → 游戏操作」勾选「AI 看图执行」，再打开授权并重说指令。",
                 );
             }
             Order::Interact if keys.interact.trim().is_empty() => {
                 return Err("请先在游戏按键里设置与目标互动键。");
             }
+            Order::Map if keys.map.trim().is_empty() => return Err("请先在游戏按键里设置地图键。"),
+            Order::Journal if keys.journal.trim().is_empty() => {
+                return Err("请先在游戏按键里设置任务日志键。");
+            }
+            Order::ClickAgain => return Err(npc::NEED_TARGET),
             Order::Cast(slot) if skill_key(&keys.slots, slot).is_none() => {
                 return Err(SLOT_DISABLED);
             }
@@ -204,7 +215,7 @@ impl Running {
             _ => {}
         }
         let now = Instant::now();
-        // Exact one-step commands have a known binding, even in vision mode.
+        // Direct requests never grant an open-ended vision task.
         let ai =
             (order == Order::Goal).then(|| Pilot::new(text.trim().to_owned(), previous.to_owned()));
         Ok(Self {
@@ -212,6 +223,7 @@ impl Running {
             issued: now,
             after: focused.then_some(now),
             ai,
+            npc: LocalClick::from_order(order, text)?,
             click: None,
             travel: None,
             last_dialog: None,
@@ -225,6 +237,9 @@ fn tap_once(order: Order, keys: &Keys, send: impl FnOnce(&str) -> Result<()>) ->
         Order::Jump => ("跳跃", "Space"),
         Order::NextTarget => ("切换目标", keys.find.trim()),
         Order::Interact => ("互动", keys.interact.trim()),
+        Order::Map => ("地图", keys.map.trim()),
+        Order::Journal => ("任务日志", keys.journal.trim()),
+        Order::Attack => ("攻击", keys.attack.trim()),
         Order::Cast(slot) => ("技能", skill_key(&keys.slots, slot).context(SLOT_DISABLED)?),
         _ => anyhow::bail!("该指令不能用单次按键执行"),
     };
@@ -309,13 +324,13 @@ impl Click {
         }
     }
 
-    fn tick(
+    fn prepare(
         &mut self,
         window: &GameWindow,
         profile: &Profile,
         captured: &QuestionFrame,
         frame: Option<&Snapshot>,
-    ) -> Result<bool> {
+    ) -> Result<Option<(Instant, Action<'static>)>> {
         let now = Instant::now();
         let video = &captured.video;
         let size = captured.original.dimensions();
@@ -327,7 +342,7 @@ impl Click {
         {
             ensure!(
                 master.still_visible(&captured.original),
-                "管理员称号已移动或消失，未点击"
+                "NPC 姓名板已移动或消失，未点击"
             );
         }
         if let Aim::Flight(boarding) = &self.aim {
@@ -341,7 +356,7 @@ impl Click {
                 ),
                 Aim::Dialog(check) => {
                     let Some(dest) = check.observe(frame, size, now)? else {
-                        return Ok(false);
+                        return Ok(None);
                     };
                     dest
                 }
@@ -351,7 +366,7 @@ impl Click {
         }
         let path = self.path.as_mut().expect("validated pointer path");
         if !path.tick(window, size)? {
-            return Ok(false);
+            return Ok(None);
         }
         let arrived = *self.arrived.get_or_insert_with(Instant::now);
         let timeout = if matches!(self.aim, Aim::Flight(_)) {
@@ -364,12 +379,12 @@ impl Click {
             "等待点击复核超时"
         );
         if video.time <= arrived {
-            return Ok(false);
+            return Ok(None);
         }
         let (x, y) = path.destination();
         if let Aim::Dialog(check) = &self.aim {
             let Some(frame) = frame.filter(|f| f.time > arrived) else {
-                return Ok(false);
+                return Ok(None);
             };
             check.verify(frame, size, (x, y))?;
             let point = ((x * 1000 / size.0) as u16, (y * 1000 / size.1) as u16);
@@ -385,10 +400,13 @@ impl Click {
         if let Aim::Flight(boarding) = &mut self.aim
             && !boarding.ready(captured, arrived)?
         {
-            return Ok(false);
+            return Ok(None);
         }
-        let (width, height) = size;
-        window.send(if matches!(self.decision.action, Proposal::Npc { .. }) {
+        Ok(Some((arrived, self.button_at((x, y), size))))
+    }
+
+    fn button_at(&self, (x, y): (u32, u32), (width, height): (u32, u32)) -> Action<'static> {
+        if matches!(self.decision.action, Proposal::Npc { .. }) {
             Action::RightClick {
                 x,
                 y,
@@ -402,8 +420,7 @@ impl Click {
                 width,
                 height,
             }
-        })?;
-        Ok(true)
+        }
     }
 }
 
@@ -490,12 +507,13 @@ impl App {
             id: choice.id,
             previous: String::new(),
             running: None,
+            retry: None,
         });
         self.cancel_input();
         self.control.status = if self.control.uses_model() {
             "切回游戏并关闭聊天框，可说「附近杀怪」「回去交任务」「坐飞机去暴风城」"
         } else {
-            "切回游戏并关闭聊天框，可说「往前走」或「跳一下」。寻路需开启 AI 看图执行。"
+            "切回游戏并关闭聊天框，可说「用技能2」或「右键点击狮鹫管理员」。寻路需要 AI 看图执行。"
         }
         .into();
         Ok(())
@@ -530,7 +548,7 @@ impl App {
         if self.options.game != azeroth_companion::model::GAME {
             return None;
         }
-        orders::classify(text).or_else(|| {
+        orders::classify_desktop(text).or_else(|| {
             self.control
                 .armed
                 .as_ref()?
@@ -549,6 +567,20 @@ impl App {
         text: &str,
         request: GameRequest,
     ) {
+        if request == GameRequest::Command(Order::ClickAgain)
+            && let Some(armed) = &mut self.control.armed
+        {
+            if armed.running.as_ref().is_some_and(|run| run.npc.is_some()) {
+                self.game_feedback(context, self.control.status.clone());
+            } else if let Some(retry) = armed.retry.take().filter(Retry::fresh) {
+                // Rebuild the unsent player request. Never reuse a position or model reply.
+                self.game_command(context, &retry.text, GameRequest::Command(retry.order));
+            } else {
+                self.game_feedback(context, npc::NEED_TARGET.into());
+            }
+            return;
+        }
+        self.control.forget_click();
         let GameRequest::Command(parsed) = request else {
             // A clarification must neither grant permission nor replace a goal.
             let message = match &self.control.armed {
@@ -627,7 +659,9 @@ impl App {
                         }
                         self.control.status = ai.briefing();
                         if !focused {
-                            self.control.status.push_str("。请在十五秒内切回游戏，关闭聊天框。");
+                            self.control
+                                .status
+                                .push_str("。请在十五秒内切回游戏，关闭聊天框。");
                         }
                         self.game_feedback(context, self.control.status.clone());
                         return;
@@ -646,10 +680,11 @@ impl App {
                     let reply = match run {
                         Err(message) => message.to_owned(),
                         Ok(mut run) => {
-                            if let Some(ai)=&mut run.ai {
+                            if let Some(ai) = &mut run.ai {
                                 ai.learn(self.control.experience.get(ai.skill()));
                             }
-                            let mut message = run.ai.as_ref().map(Pilot::briefing).unwrap_or_default();
+                            let mut message =
+                                run.ai.as_ref().map(Pilot::briefing).unwrap_or_default();
                             armed.running = Some(run);
                             if !focused {
                                 message.push_str(" 请在十五秒内切回游戏，关闭聊天框。");
@@ -673,10 +708,12 @@ impl App {
         if self.control.armed.is_none() {
             return;
         }
-        match self
-            .control
-            .tick(self.session.as_ref(), self.snapshot.as_deref(), context)
-        {
+        match self.control.tick(
+            self.session.as_ref(),
+            self.snapshot.as_deref(),
+            self.options.language,
+            context,
+        ) {
             Ok(false) => (),
             Ok(true) => self.game_feedback(context, self.control.status.clone()),
             Err(error) => {
@@ -772,13 +809,13 @@ impl App {
                     )
                     .on_hover_text(url);
                 } else {
-                    ui.colored_label(MUTED, "本机支持移动、转向、跳跃、切换目标、互动和按编号放技能");
+                    ui.colored_label(MUTED, "本机可按键或点选友方 NPC，例如「右键点击狮鹫管理员」");
                 }
             });
         } else {
             ui.colored_label(
                 MUTED,
-                "本机支持移动、转向、跳跃、切换目标、互动和按编号放技能。寻路需要看图模型。",
+                "本机可按键或点选友方 NPC，例如「右键点击狮鹫管理员」。寻路需要看图模型。",
             );
         }
         if self.control.enabled() {
@@ -894,13 +931,19 @@ fn next_hand_in(previous: DialogButton, visible: DialogAction) -> Option<DialogB
 }
 
 impl Control {
+    pub(super) fn forget_click(&mut self) {
+        if let Some(armed) = &mut self.armed {
+            armed.retry = None;
+        }
+    }
+
     pub(super) fn switch_hint(&self) -> &'static str {
         if self.enabled() {
             "已授权操作本次捕捉的前台游戏窗口。关闭会立即取消当前指令并释放按键。\n急停 · Ctrl+Alt+F9 或 F12"
         } else if self.use_ai {
             "允许执行语音和文字指令。已选「AI 看图执行」，复杂目标会向已选模型发送游戏画面和指令，可能计费。"
         } else {
-            "允许按语音和文字指令操作本次捕捉的前台游戏窗口。自动寻路等目标可在「设置 → 游戏操作」配置。"
+            "允许按语音和文字指令操作本次捕捉的前台游戏窗口，包括按键和点击点名的友方 NPC。自动寻路等目标可在「设置 → 游戏操作」配置。"
         }
     }
 
@@ -929,6 +972,7 @@ impl Control {
         &mut self,
         session: Option<&Session>,
         frame: Option<&Snapshot>,
+        language: &'static str,
         context: &egui::Context,
     ) -> Result<bool> {
         let Some(armed) = &mut self.armed else {
@@ -1047,6 +1091,28 @@ impl Control {
             return Ok(false);
         }
 
+        if run.npc.is_some() {
+            let result = run.advance_npc(
+                &captured,
+                language,
+                context,
+                &armed.window,
+                &armed.profile,
+                &mut self.status,
+            )?;
+            let Some(outcome) = result else {
+                return Ok(false);
+            };
+            self.status = match outcome {
+                npc::Outcome::Sent(message) => message,
+                npc::Outcome::Missed(message, retry) => {
+                    armed.retry = Some(retry);
+                    message
+                }
+            };
+            armed.running = None;
+            return Ok(true);
+        }
         let Some(ai) = &mut run.ai else {
             self.status = if let Order::Move(direction) = run.order {
                 move_once(direction, self.keys.turn_ms, |key, duration| {
@@ -1067,9 +1133,12 @@ impl Control {
         }
         if let Some(click) = &mut run.click {
             ai.validate(&click.decision.action)?;
-            if !click.tick(&armed.window, &armed.profile, &captured, frame)? {
+            let Some((_, action)) =
+                click.prepare(&armed.window, &armed.profile, &captured, frame)?
+            else {
                 return Ok(false);
-            }
+            };
+            armed.window.send(action)?;
             let click = run.click.take().expect("completed click");
             if let Proposal::Dialog { title, button } = &click.decision.action {
                 run.last_dialog = Some((title.clone(), *button));
@@ -1259,6 +1328,7 @@ mod tests {
             self.armed = Some(Armed {
                 window: GameWindow::inert(),
                 model: None,
+                retry: None,
                 profile: Profile::default(),
                 id: 0,
                 running: Some(
@@ -1359,6 +1429,41 @@ mod tests {
                 Some(SLOT_DISABLED)
             );
             assert!(tap_once(order, &keys, |_| panic!("unauthorized key")).is_err());
+        }
+    }
+
+    #[test]
+    fn direct_keys_use_the_configured_binding_and_never_start_a_model() {
+        let mut keys = Keys {
+            map: "F2".into(),
+            journal: "J".into(),
+            attack: "3".into(),
+            ..Keys::default()
+        };
+        for (text, expected) in [
+            ("打开地图", "F2"),
+            ("打开任务日志", "J"),
+            ("攻击当前目标", "3"),
+        ] {
+            let Some(GameRequest::Command(order)) = orders::classify_desktop(text) else {
+                panic!("{text}");
+            };
+            for vision in [false, true] {
+                let run = Running::new(order, text, "", vision, true, &keys).unwrap();
+                assert!(run.ai.is_none() && run.npc.is_none());
+                let mut sent = None;
+                tap_once(run.order, &keys, |key| {
+                    sent = Some(key.to_string());
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(sent.as_deref(), Some(expected));
+            }
+        }
+        keys.map.clear();
+        keys.journal.clear();
+        for order in [Order::Map, Order::Journal] {
+            assert!(Running::new(order, "", "", true, true, &keys).is_err());
         }
     }
 
@@ -1467,6 +1572,10 @@ mod tests {
             "向左转",
             "用技能2。",
             "按按技能2。",
+            "右键点击杜假尔朗德瑞克施救管理员。",
+            "你点呀。",
+            "右键点击旅店老板",
+            "打开地图",
             "施放火球术",
             "停止操作",
         ] {

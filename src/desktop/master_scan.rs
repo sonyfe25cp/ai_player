@@ -1,4 +1,4 @@
-//! Flight master observations only exist during the corresponding command.
+//! NPC observations only exist during the corresponding command.
 //! At most one title OCR job is in flight. A late result must agree with
 //! independent, newer native pixels before it can guide a proposal or end a search.
 use super::{
@@ -17,12 +17,24 @@ use std::{
 };
 use windows::{Globalization::Language, Media::Ocr::OcrEngine, core::HSTRING};
 
-pub(super) fn scan(frame: &RgbaImage, language: &str) -> Result<Option<FlightMaster>> {
+#[derive(Clone, Default)]
+pub(super) enum Subject {
+    #[default]
+    FlightMaster,
+    NamedMaster(String),
+    Friendly(String),
+}
+
+fn scan(frame: &RgbaImage, language: &str, subject: &Subject) -> Result<Option<FlightMaster>> {
     let _apartment = Apartment::new()?;
     let language = Language::CreateLanguage(&HSTRING::from(language))?;
     let engine = OcrEngine::TryCreateFromLanguage(&language)
         .context("无法加载姓名板 OCR，请检查 Windows 语言包")?;
-    flight_master::locate(&engine, frame)
+    match subject {
+        Subject::FlightMaster => flight_master::locate(&engine, frame),
+        Subject::NamedMaster(name) => flight_master::locate_named(&engine, frame, Some(name)),
+        Subject::Friendly(name) => flight_master::locate_npc(&engine, frame, name),
+    }
 }
 
 struct Read {
@@ -33,6 +45,7 @@ struct Read {
 
 #[derive(Default)]
 pub(super) struct Survey {
+    subject: Subject,
     pending: Option<Read>,
     last_scan: Option<Instant>,
     observed: Option<(Arc<VideoFrame>, (u32, u32), FlightMaster)>,
@@ -42,6 +55,13 @@ pub(super) struct Survey {
 }
 
 impl Survey {
+    pub fn new(subject: Subject) -> Self {
+        Self {
+            subject,
+            ..Self::default()
+        }
+    }
+
     #[cfg(test)]
     pub fn submit_reading(&mut self, frame: &QuestionFrame, hit: FlightMaster) {
         let (tx, result) = mpsc::sync_channel(1);
@@ -131,13 +151,14 @@ impl Survey {
             return;
         }
         self.last_scan = Some(now);
+        let subject = self.subject.clone();
         let pixels = frame.original.clone();
         let ctx = ctx.clone();
         let (tx, result) = mpsc::sync_channel(1);
         if thread::Builder::new()
-            .name("flight-master".into())
+            .name("npc-label".into())
             .spawn(move || {
-                let found = scan(&pixels, language);
+                let found = scan(&pixels, language, &subject);
                 if tx.send(found).is_ok() {
                     ctx.request_repaint();
                 }

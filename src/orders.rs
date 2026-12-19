@@ -9,6 +9,13 @@ pub enum Order {
     Jump,
     NextTarget,
     Interact,
+    Map,
+    Journal,
+    Attack,
+    ClickMaster(&'static str),
+    ClickTarget { right: bool },
+    // The desktop must resolve this against a recent player request.
+    ClickAgain,
     Cast(u8),
     Goal,
 }
@@ -216,9 +223,68 @@ pub fn parse(utterance: &str) -> Option<Order> {
 
 pub fn classify(utterance: &str) -> Option<GameRequest> {
     let line = normalized(utterance);
-    let request = request(&line);
+    classify_line(utterance, &line, false).map(|(request, _)| request)
+}
+
+/// The desktop can use configured bindings for these one-step goals.
+/// Keep their general-goal interpretation for CLI planning and replay.
+pub fn classify_desktop(utterance: &str) -> Option<GameRequest> {
+    let line = normalized(utterance);
+    classify_line(utterance, &line, true).map(|(request, _)| request)
+}
+
+fn direct_key(single: &str) -> Option<Order> {
+    Some(match single {
+        "打开地图" | "打开一下地图" | "打开世界地图" | "打开大地图" | "调出地图" | "按地图键"
+        | "按一下地图键" => Order::Map,
+        "打开任务日志"
+        | "打开一下任务日志"
+        | "调出任务日志"
+        | "按任务日志键"
+        | "按一下任务日志键" => Order::Journal,
+        "攻击当前目标"
+        | "攻击一下当前目标"
+        | "攻击当前目标一下"
+        | "攻击选中的目标"
+        | "攻击一下"
+        | "按攻击键"
+        | "按一下攻击键" => Order::Attack,
+        _ => return None,
+    })
+}
+
+/// Return only the name the player supplied in a direct flight-master click.
+/// Preserve ASR spellings for the desktop's independent name check.
+pub fn master_click_name(utterance: &str) -> Option<String> {
+    let line = normalized(utterance);
+    let (GameRequest::Command(Order::ClickMaster(_)), name) =
+        classify_line(utterance, &line, true)?
+    else {
+        return None;
+    };
+    name.map(str::to_owned)
+}
+
+/// A generic click needs a player-supplied name or title for a local match.
+/// “这个 NPC” alone does not identify one.
+pub fn click_target(utterance: &str) -> Option<String> {
+    let line = normalized(utterance);
+    let (GameRequest::Command(Order::ClickTarget { .. }), target) =
+        classify_line(utterance, &line, true)?
+    else {
+        return None;
+    };
+    target.map(str::to_owned)
+}
+
+fn classify_line<'a>(
+    utterance: &str,
+    line: &'a str,
+    desktop: bool,
+) -> Option<(GameRequest, Option<&'a str>)> {
+    let request = request(line);
     if control_only(&request) {
-        return Some(GameRequest::Status);
+        return Some((GameRequest::Status, None));
     }
     // SenseVoice can render “哎，控制人物…” as “I控制人物…”.
     // Accept that spelling only immediately before a character prefix.
@@ -238,17 +304,24 @@ pub fn classify(utterance: &str) -> Option<GameRequest> {
         .split_whitespace()
         .any(|s| s == body)
     {
-        return Some(GameRequest::Command(Order::Stop));
+        return Some((GameRequest::Command(Order::Stop), None));
     }
     let single = strip(body, "再 先");
     if non_command(single) || (explicit && crate::assistant::focus::eligible(utterance)) {
         return None;
     }
+    if desktop && let Some(order) = direct_key(single) {
+        return Some((GameRequest::Command(order), None));
+    }
     if let Some(skill) = skill_request(single) {
-        return Some(skill);
+        return Some((skill, None));
     }
     if let Some(direction) = movement(single) {
-        return Some(GameRequest::Command(Order::Move(direction)));
+        return Some((GameRequest::Command(Order::Move(direction)), None));
+    }
+    if let Some(target) = goal::click_object(single) {
+        let (order, name) = goal::click_order(single, target)?;
+        return Some((GameRequest::Command(order), name));
     }
     let order = match single {
         "跳" | "跳一下" | "跳跃" | "跳一跳" => Order::Jump,
@@ -270,7 +343,7 @@ pub fn classify(utterance: &str) -> Option<GameRequest> {
         }
         _ => return None,
     };
-    Some(GameRequest::Command(order))
+    Some((GameRequest::Command(order), None))
 }
 
 fn non_command(body: &str) -> bool {
@@ -402,6 +475,145 @@ mod tests {
             "帮我守住石碑，直到护送的人离开",
         ] {
             assert_eq!(parse(line), Some(Order::Goal), "{line}");
+        }
+    }
+
+    #[test]
+    fn desktop_bindings_only_replace_complete_single_step_goals() {
+        for (text, order) in [
+            ("打开地图", Order::Map),
+            ("溪灯，帮我打开一下地图。", Order::Map),
+            ("请按一下地图键", Order::Map),
+            ("帮我打开任务日志", Order::Journal),
+            ("调出任务日志", Order::Journal),
+            ("攻击当前目标。", Order::Attack),
+            ("按攻击键", Order::Attack),
+            ("请再按一下攻击键吧", Order::Attack),
+        ] {
+            assert_eq!(
+                classify_desktop(text),
+                Some(GameRequest::Command(order)),
+                "{text}"
+            );
+        }
+        for text in [
+            "打开地图",
+            "打开任务日志",
+            "帮我打开任务日志",
+            "攻击当前目标",
+        ] {
+            assert_eq!(parse(text), Some(Order::Goal), "{text}");
+            assert_eq!(
+                classify(text),
+                Some(GameRequest::Command(Order::Goal)),
+                "{text}"
+            );
+        }
+        for text in [
+            "如何打开地图",
+            "请问怎么打开任务日志",
+            "不要攻击当前目标",
+            "帮我看看任务日志",
+            "你说按攻击键",
+            "攻击当前目标吗？",
+        ] {
+            assert_eq!(classify_desktop(text), None, "{text}");
+        }
+        for text in [
+            "去攻击当前目标",
+            "一直攻击当前目标",
+            "攻击当前目标再后退",
+            "打开地图，然后往前走",
+            "帮我打开任务日志看看任务目标",
+        ] {
+            assert_eq!(
+                classify_desktop(text),
+                Some(GameRequest::Command(Order::Goal)),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn clicks_keep_names_and_never_infer_a_fare_or_a_retry_target() {
+        for (text, role, name) in [
+            (
+                "右键点击杜假尔朗德瑞克施救管理员。",
+                "狮鹫管理员",
+                Some("杜假尔朗德瑞克"),
+            ),
+            (
+                "溪灯，请帮我右键点击那位狮鹫管理员杜加尔·朗德瑞克。",
+                "狮鹫管理员",
+                Some("杜加尔·朗德瑞克"),
+            ),
+            (
+                "右键点杜加尔·朗德瑞克 <狮鹫管理员>",
+                "狮鹫管理员",
+                Some("杜加尔·朗德瑞克"),
+            ),
+            ("右击前面的这个施交管理员", "狮鹫管理员", None),
+            ("点击一下飞行师", "飞行管理员", None),
+            ("与那个双足飞龙管理员互动", "双足飞龙管理员", None),
+            ("跟角鹰兽管理员对话", "角鹰兽管理员", None),
+        ] {
+            assert_eq!(parse(text), Some(Order::ClickMaster(role)), "{text}");
+            assert_eq!(master_click_name(text).as_deref(), name, "{text}");
+            assert!(goal::plan(text).is_empty());
+        }
+        for text in ["你点呀。", "再点一下", "请你点一次吧", "右键点击。"] {
+            assert_eq!(parse(text), Some(Order::ClickAgain), "{text}");
+            assert_eq!(master_click_name(text), None);
+        }
+        for (text, right, target) in [
+            ("右键点击杜假尔朗德瑞克。", true, Some("杜假尔朗德瑞克")),
+            ("点击杜加尔·朗德瑞克", false, Some("杜加尔·朗德瑞克")),
+            ("右击这个 NPC", true, None),
+            ("点一下旅店老板", false, Some("旅店老板")),
+            ("与铁匠互动", true, Some("铁匠")),
+            ("跟杜加尔对话", true, Some("杜加尔")),
+            ("请你左键点击狮鹫管理员", false, Some("狮鹫管理员")),
+            ("左键点击杜加尔施救管理员", false, Some("杜加尔")),
+            ("用鼠标左键点击 NPC 加尔", false, Some("加尔")),
+        ] {
+            assert_eq!(parse(text), Some(Order::ClickTarget { right }), "{text}");
+            assert_eq!(click_target(text).as_deref(), target, "{text}");
+            assert_eq!(master_click_name(text), None);
+        }
+        for text in [
+            "右键点击狮鹫管理员，然后坐飞机去湖畔镇",
+            "点击施救管理员再去交任务",
+        ] {
+            assert_eq!(parse(text), Some(Order::Goal), "{text}");
+            assert_eq!(master_click_name(text), None);
+        }
+    }
+
+    #[test]
+    fn click_questions_and_non_npc_phrases_do_not_send_a_right_click() {
+        for text in [
+            "左键点击",
+            "左键右键点击狮鹫管理员",
+            "你说右键点击施救管理员",
+            "你点呀？",
+            "不要右键点击狮鹫管理员",
+            "你先别点那个NPC",
+            "右键点击杜假尔朗德瑞克施救管理员吗",
+            "右键点击狮鹫管理员会怎么样",
+            "能不能点击飞行管理员",
+            "点击狮鹫管理员的位置",
+            "点击飞行管理员旁边的玩家",
+            "右键点击狮鹫管理员和双足飞龙管理员",
+            "点个赞",
+            "帮我点个赞",
+            "点菜",
+            "点击链接",
+            "点击这里查看",
+            "右键点击后没有反应",
+            "点一下这个按钮",
+        ] {
+            assert_eq!(parse(text), None, "{text}");
+            assert_eq!(master_click_name(text), None, "{text}");
         }
     }
 

@@ -766,6 +766,7 @@ impl App {
         early: Option<hybrid::Early>,
         voice: bool,
     ) {
+        self.control.forget_click();
         self.companion.prioritize_question();
         // A manually attached preview always keeps its approved destination.
         let master = attachment

@@ -100,7 +100,7 @@ impl Boarding {
     }
 }
 
-fn same_label(old: &RgbaImage, new: &RgbaImage, [l, t, r, b]: [u32; 4]) -> bool {
+pub(super) fn same_label(old: &RgbaImage, new: &RgbaImage, [l, t, r, b]: [u32; 4]) -> bool {
     if old.dimensions() != new.dimensions()
         || r > old.width()
         || b > old.height()

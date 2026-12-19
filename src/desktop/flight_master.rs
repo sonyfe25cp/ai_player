@@ -218,7 +218,8 @@ fn pairs(frame: &RgbaImage, rect: Row) -> Vec<Pair> {
     let lines = rows(frame, rect);
     let mut out = vec![];
     for &title in &lines {
-        if title.w() < 4 * title.h() || title.w() > 16 * title.h() || !brackets(frame, title) {
+        // A short title such as <铁匠> is narrower than a flight master's.
+        if title.w() * 2 < 5 * title.h() || title.w() > 16 * title.h() || !brackets(frame, title) {
             continue;
         }
         let mut names = lines.iter().filter(|name| {
@@ -238,7 +239,7 @@ fn pairs(frame: &RgbaImage, rect: Row) -> Vec<Pair> {
     out
 }
 
-fn role(text: &str) -> Option<&'static str> {
+pub(super) fn role(text: &str) -> Option<&'static str> {
     let text = text
         .chars()
         .filter(|c| !c.is_whitespace())
@@ -259,44 +260,59 @@ fn role(text: &str) -> Option<&'static str> {
     })
 }
 
+fn read_line(
+    engine: &OcrEngine,
+    frame: &RgbaImage,
+    row: Row,
+    trim: u32,
+    cap_height: u32,
+    green_only: bool,
+) -> Result<String> {
+    let mut page = RgbaImage::from_pixel(row.w() - 2 * trim + 24, row.h() + 20, Rgba([255; 4]));
+    for y in row.t..=row.b {
+        for x in (row.l + trim)..=(row.r - trim) {
+            let p = frame.get_pixel(x, y);
+            let shade = 255
+                - if green_only {
+                    p[1]
+                } else {
+                    p[1].saturating_sub(p[0].max(p[2]))
+                };
+            page.put_pixel(
+                x - row.l - trim + 12,
+                y - row.t + 10,
+                Rgba([shade, shade, shade, 255]),
+            );
+        }
+    }
+    let large = imageops::resize(
+        &page,
+        page.width() * cap_height / row.h(),
+        page.height() * cap_height / row.h(),
+        imageops::FilterType::Triangle,
+    );
+    Ok(ocr_pixels(engine, large)?.Text()?.to_string_lossy())
+}
+
 fn read(engine: &OcrEngine, frame: &RgbaImage, row: Row) -> Result<Option<&'static str>> {
     // On thin fonts the brackets can turn 鹫 into 鴛. Re-read the same
     // candidate at different scales instead of accepting a fuzzy title.
     let edge = row.h().div_ceil(2);
     let mut plausible = false;
-    for (trim, cap_height, green_only) in [
+    for (i, (trim, cap_height, green_only)) in [
+        (0, 24, false),
         (edge, 95, false),
         (0, 72, false),
         (edge, 52, true),
         (0, 42, false),
-    ] {
-        if cap_height < 72 && !plausible {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if i >= 3 && !plausible {
             break;
         }
-        let mut page = RgbaImage::from_pixel(row.w() - 2 * trim + 24, row.h() + 20, Rgba([255; 4]));
-        for y in row.t..=row.b {
-            for x in (row.l + trim)..=(row.r - trim) {
-                let p = frame.get_pixel(x, y);
-                let shade = 255
-                    - if green_only {
-                        p[1]
-                    } else {
-                        p[1].saturating_sub(p[0].max(p[2]))
-                    };
-                page.put_pixel(
-                    x - row.l - trim + 12,
-                    y - row.t + 10,
-                    Rgba([shade, shade, shade, 255]),
-                );
-            }
-        }
-        let large = imageops::resize(
-            &page,
-            page.width() * cap_height / row.h(),
-            page.height() * cap_height / row.h(),
-            imageops::FilterType::Triangle,
-        );
-        let text = ocr_pixels(engine, large)?.Text()?.to_string_lossy();
+        let text = read_line(engine, frame, row, trim, cap_height, green_only)?;
         if let Some(title) = role(&text) {
             return Ok(Some(title));
         }
@@ -307,12 +323,85 @@ fn read(engine: &OcrEngine, frame: &RgbaImage, row: Row) -> Result<Option<&'stat
 }
 
 pub(super) fn locate(engine: &OcrEngine, frame: &RgbaImage) -> Result<Option<FlightMaster>> {
-    identify(frame, |row| read(engine, frame, row))
+    identify(frame, |pair| read(engine, frame, pair.title))
+}
+
+pub(super) fn compact_name(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_whitespace() && !"·•．.".contains(*c))
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+// Only the requested full name can carry a speech alias. Never accept
+// approximate lettering in the captured name or weaken title recognition.
+pub(super) fn requested_name(text: &str) -> String {
+    let name = compact_name(text);
+    match name.as_str() {
+        "杜假尔朗德瑞克" | "杜伽尔朗德瑞克" => "杜加尔朗德瑞克".into(),
+        _ => name,
+    }
+}
+
+fn named(engine: &OcrEngine, frame: &RgbaImage, row: Row, requested: &str) -> Result<bool> {
+    for scale in [40, 72] {
+        let text = read_line(engine, frame, row, 0, scale, false)?;
+        if compact_name(&text) == requested {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn exact_title(text: &str, requested: &str) -> bool {
+    text.trim()
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .is_some_and(|s| {
+            s.chars()
+                .filter(|c| !c.is_whitespace())
+                .map(|c| c.to_ascii_lowercase())
+                .eq(requested.chars())
+        })
+}
+
+pub(super) fn locate_named(
+    engine: &OcrEngine,
+    frame: &RgbaImage,
+    name: Option<&str>,
+) -> Result<Option<FlightMaster>> {
+    let hit = locate(engine, frame)?;
+    if let (Some(master), Some(name)) = (hit, name) {
+        let requested = requested_name(name);
+        if requested.is_empty() || !named(engine, frame, master.label.name, &requested)? {
+            return Ok(None);
+        }
+    }
+    Ok(hit)
+}
+
+/// A direct NPC click must identify one green, paired label. A matching
+/// substring in a player name, guild tag or HUD is never sufficient.
+pub(super) fn locate_npc(
+    engine: &OcrEngine,
+    frame: &RgbaImage,
+    target: &str,
+) -> Result<Option<FlightMaster>> {
+    let requested = requested_name(target);
+    if requested.chars().count() < 2 {
+        return Ok(None);
+    }
+    identify(frame, |pair| {
+        let title = read_line(engine, frame, pair.title, 0, 24, false)?;
+        let matches =
+            exact_title(&title, &requested) || named(engine, frame, pair.name, &requested)?;
+        Ok(matches.then_some("友方 NPC"))
+    })
 }
 
 fn identify(
     frame: &RgbaImage,
-    mut recognize: impl FnMut(Row) -> Result<Option<&'static str>>,
+    mut recognize: impl FnMut(Pair) -> Result<Option<&'static str>>,
 ) -> Result<Option<FlightMaster>> {
     let (w, h) = frame.dimensions();
     if w < 320 || h < 200 {
@@ -332,7 +421,7 @@ fn identify(
     }
     let mut found = None;
     for pair in labels {
-        if let Some(role) = recognize(pair.title)? {
+        if let Some(role) = recognize(pair)? {
             if found.is_some() {
                 return Ok(None);
             }
@@ -384,6 +473,36 @@ mod tests {
     }
 
     #[test]
+    fn spoken_aliases_require_the_whole_name_and_never_change_screen_text() {
+        let actual = compact_name("杜 加 尔 · 朗 德 瑞 克");
+        for name in ["杜假尔朗德瑞克", "杜伽尔·朗德瑞克", "杜加尔 · 朗德瑞克"]
+        {
+            assert_eq!(requested_name(name), actual);
+        }
+        for other in [
+            "杜加尔",
+            "朗德瑞克",
+            "杜假尔朗德里克",
+            "杜加尔朗德瑞克的宠物",
+        ] {
+            assert_ne!(requested_name(other), actual);
+        }
+        assert_ne!(compact_name("杜 假 尔 朗 德 瑞 克"), actual);
+        assert_ne!(compact_name("杜 加 尔 朗 德 璃 克"), actual);
+        assert_eq!(requested_name("杜假尔·青山"), "杜假尔青山");
+    }
+
+    #[test]
+    fn generic_click_requires_a_whole_bracketed_title() {
+        assert!(exact_title("< 旅 店 老 板 >", "旅店老板"));
+        assert!(exact_title("<Innkeeper>", "innkeeper"));
+        for text in ["旅店老板", "<旅店老板的宠物>", "<旅店老.板>", "<旅店>"] {
+            assert!(!exact_title(text, "旅店老板"));
+        }
+        assert!(!exact_title("<狮鸳管理员>", "狮鹫管理员"));
+    }
+
+    #[test]
     fn exact_roles_only_no_fuzzy_guild_or_plain_names() {
         assert_eq!(role("<狮 鹫 管 理 员>"), Some("狮鹫管理员"));
         assert_eq!(role("双足飞龙管理员"), Some("双足飞龙管理员"));
@@ -410,7 +529,10 @@ mod tests {
         assert!(hit.still_visible(&frame));
         plate(&mut frame, 780, 200);
         assert!(master(&frame).is_none());
-        let one = identify(&frame, |row| Ok((row.l == 410).then_some("狮鹫管理员"))).unwrap();
+        let one = identify(&frame, |pair| {
+            Ok((pair.title.l == 410).then_some("狮鹫管理员"))
+        })
+        .unwrap();
         assert_eq!(one, Some(hit));
         assert!(master(&sample(410, 560)).is_none());
         assert!(master(&RgbaImage::new(1, 1)).is_none());

@@ -216,7 +216,7 @@ fn transcribe(
     send: &(impl Fn(InputEvent) + Sync),
     capture: impl FnOnce(&mut dyn FnMut(&[i16]) -> bool) -> Result<()>,
 ) -> Result<Outcome> {
-    use azeroth_companion::orders::{Order, parse};
+    use azeroth_companion::orders::{GameRequest, Order, classify_desktop};
 
     let mut phrase = Phrase::default();
     let mut preview_at = 0;
@@ -254,7 +254,8 @@ fn transcribe(
                     && !cancel.load(Ordering::Relaxed)
                 {
                     if let Some((last, at)) = pause {
-                        if control_enabled && parse(&text).is_some_and(|order| order != Order::Goal)
+                        if control_enabled
+                            && matches!(classify_desktop(&text), Some(GameRequest::Command(order)) if order != Order::Goal)
                         {
                             endpoint.store(last, Ordering::Relaxed);
                         }
@@ -493,6 +494,8 @@ pub(super) fn probe() -> Result<String> {
         ("快点往前走。", Order::Move(Direction::Forward)),
         ("用技能二。", Order::Cast(2)),
         ("按按技能二。", Order::Cast(2)),
+        ("右键点击狮鹫管理员。", Order::ClickMaster("狮鹫管理员")),
+        ("你点呀。", Order::ClickAgain),
         ("OK，已经可以了，快去找尸体。", Order::Goal),
         ("向前走到路口然后左转", Order::Goal),
         ("帮我攻击前面的敌人", Order::Goal),
@@ -848,6 +851,7 @@ impl App {
             let early = self.input.early.take();
             self.send_question(context, text, None, early, true);
         } else {
+            self.control.forget_click();
             // An unsent transcript is neither feedback nor evidence of silence.
             self.suspend_chat_feedback();
         }
@@ -2115,6 +2119,10 @@ mod tests {
                 "哎，控制人物往前走。",
                 "用技能2。",
                 "按按技能2。",
+                "右键点击杜假尔朗德瑞克施救管理员。",
+                "你点呀。",
+                "右击旅店老板",
+                "打开任务日志",
             ] {
                 app.listening_cancel = Some(Arc::new(AtomicBool::new(false)));
                 let before = app.captions.len();

@@ -44,9 +44,7 @@ fn contains(text: &str, words: &str) -> bool {
 
 const NEARBY: &str = "在附近 附近 周围 周边 这附近 就近 前面 身边 这里";
 
-// Speech aliases are restricted to the noun after a direct search verb.
-// Never rewrite the utterance, match a character name, or recognize an
-// approximate title on the game screen.
+// Aliases apply only to spoken titles, never to a character name or OCR.
 const MASTER_NAMES: &[(&str, &str)] = &[
     ("狮鹫管理员", "狮鹫管理员"),
     ("施交管理员", "狮鹫管理员"),
@@ -65,6 +63,138 @@ pub fn master_title(word: &str) -> Option<&'static str> {
     MASTER_NAMES
         .iter()
         .find_map(|&(name, role)| (name == word).then_some(role))
+}
+
+// Keep the entire noun phrase. A failed click parse must not fall through
+// to an open-ended goal just because the player started with “请帮我”.
+pub(super) fn click_object(text: &str) -> Option<&str> {
+    let body = strip(text, "用鼠标 鼠标");
+    let keyed = strip(body, "用右键 用左键 右键 左键");
+    let target = strip(keyed, "右击 左击 单击 点击 点 互动 交互");
+    if body != target {
+        return Some(strip(target, "一下"));
+    }
+    let with = strip(text, "跟 和 与");
+    if with == text {
+        return None;
+    }
+    let target = ["互动一下", "互动", "交互", "对话"]
+        .iter()
+        .find_map(|s| with.strip_suffix(s))?;
+    (target != "目标").then_some(target)
+}
+
+fn npc_name(name: &str) -> bool {
+    (2..=24).contains(&name.chars().count())
+        && name.chars().any(char::is_alphabetic)
+        && name.chars().all(|c| c.is_alphabetic() || "·•-".contains(c))
+        && !starts(
+            name,
+            "会 能 可以 没有 为啥 有啥 要去 去找 有用 没用 以后 之前 就 这里 那里 后没",
+        )
+        && !contains(
+            name,
+            "的 了 吗 谁 哪 是不是 不能 不要 先别 别点 再 然后 接着 之后 坐飞机 飞到 飞去 飞往 交任务 \
+             打开 点击 右键 互动 左键 旁边 玩家 名字 位置 协会 按钮 链接 下载 界面 屏幕 头像 菜单 \
+             购买 点赞 个赞 对话框 没反应 没有反应",
+        )
+        && !MASTER_NAMES.iter().any(|(title, _)| name.contains(title))
+}
+
+pub(super) fn click_order<'a>(text: &str, target: &'a str) -> Option<(Order, Option<&'a str>)> {
+    if matches!(
+        text,
+        "点" | "点击"
+            | "点一下"
+            | "点一次"
+            | "点他"
+            | "点它"
+            | "点他一下"
+            | "点它一下"
+            | "点击他"
+            | "点击它"
+            | "点击一下"
+            | "右键点"
+            | "右键点击"
+            | "右键点一下"
+            | "右键点击一下"
+            | "右击"
+    ) {
+        return Some((Order::ClickAgain, None));
+    }
+    // A second action, including travel, needs the complete original goal.
+    for sep in ["然后", "接着", "之后", "再", "，", ","] {
+        if let Some((first, tail)) = target.split_once(sep) {
+            let action = strip(tail, "然后 接着 再");
+            if !non_command(action)
+                && super::is_goal(action, false)
+                && click_npc(text, first.trim_end_matches(['，', ','])).is_some()
+            {
+                return Some((Order::Goal, None));
+            }
+        }
+    }
+    click_npc(text, target)
+}
+
+fn click_npc<'a>(text: &str, target: &'a str) -> Option<(Order, Option<&'a str>)> {
+    let verb = strip(text, "用鼠标 鼠标");
+    let left = starts(verb, "用左键 左键 左击");
+    let right = starts(verb, "用右键 右键 右击 互动 交互 跟 和 与");
+    if (left && contains(text, "右键 右击 互动 交互 对话"))
+        || (right && contains(text, "左键 左击"))
+    {
+        return None;
+    }
+    let target = target.strip_suffix("一下").unwrap_or(target);
+    let target = strip(target, "前面的 眼前的 附近的 画面里的 屏幕上的");
+    let target = strip(target, "这个 那个 这位 那位 前面那个 眼前这个");
+    for &(word, role) in MASTER_NAMES {
+        let Some(name) = target
+            .trim_end_matches(['>', '》', '〉'])
+            .strip_suffix(word)
+            .or_else(|| {
+                target
+                    .trim_start_matches(['<', '《', '〈'])
+                    .strip_prefix(word)
+            })
+        else {
+            continue;
+        };
+        let name = name.trim_matches([
+            '，', ',', '·', '「', '」', '“', '”', '<', '>', '《', '》', '〈', '〉',
+        ]);
+        if name.is_empty() || npc_name(name) {
+            // Clicking a flight master opens the dialogue unless the player
+            // expressly requested left-button selection only.
+            if left {
+                return Some((
+                    Order::ClickTarget { right: false },
+                    Some(if name.is_empty() { role } else { name }),
+                ));
+            }
+            return Some((Order::ClickMaster(role), (!name.is_empty()).then_some(name)));
+        }
+        return None;
+    }
+    // A short “点…” is also common in conversation. Require an NPC marker,
+    // a known role, or a name after an explicit mouse instruction.
+    let name = strip(target, "npc");
+    let name = name.strip_suffix("npc").unwrap_or(name);
+    if matches!(
+        target,
+        "npc" | "旅店老板" | "任务交付人" | "商人" | "铁匠" | "银行职员"
+    ) || (npc_name(name)
+        && (name != target
+            || name.contains('·')
+            || ((left || right || starts(verb, "点击 单击 点一下")) && name.chars().count() >= 3)))
+    {
+        return Some((
+            Order::ClickTarget { right },
+            (!name.is_empty()).then_some(name),
+        ));
+    }
+    None
 }
 
 fn master_request(text: &str) -> Option<(&'static str, &str)> {
