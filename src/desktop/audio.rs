@@ -12,7 +12,7 @@ use std::{
 use windows::Win32::{
     Foundation::RPC_E_CHANGED_MODE,
     Media::Audio::{
-        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
         AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient, IAudioRenderClient, IMMDevice,
         IMMDeviceEnumerator, MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX, eMultimedia,
         eRender,
@@ -146,6 +146,14 @@ pub(super) fn enumerator() -> Result<IMMDeviceEnumerator> {
 }
 
 pub(super) fn pcm_client(device: &IMMDevice, rate: u32) -> windows::core::Result<IAudioClient> {
+    shared_client(device, rate, 0)
+}
+
+pub(super) fn loopback_client(device: &IMMDevice) -> windows::core::Result<IAudioClient> {
+    shared_client(device, 16_000, AUDCLNT_STREAMFLAGS_LOOPBACK)
+}
+
+fn shared_client(device: &IMMDevice, rate: u32, flags: u32) -> windows::core::Result<IAudioClient> {
     let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }?;
     let format = WAVEFORMATEX {
         wFormatTag: WAVE_FORMAT_PCM as u16,
@@ -159,7 +167,7 @@ pub(super) fn pcm_client(device: &IMMDevice, rate: u32) -> windows::core::Result
     unsafe {
         client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+            flags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
             1_000_000, // 100 ms in 100 ns units
             0,
             &format,

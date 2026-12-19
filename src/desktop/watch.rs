@@ -206,7 +206,7 @@ impl App {
             Ok(live) => {
                 self.reset_initiative();
                 self.companion.discard_reflection();
-                self.reset_voice_consent();
+                self.stop_voice_input();
                 self.stop_speech();
                 self.frozen = None;
                 self.texture = None;

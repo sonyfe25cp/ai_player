@@ -794,7 +794,7 @@ impl App {
             self.companion.search.clear();
             self.companion.use_saved = false;
             self.disable_control("已切换游戏，操作已关闭。");
-            self.reset_voice_consent();
+            self.stop_voice_input();
             self.notice = "已切换游戏知识包，请核对窗口和 OCR 区域。".into();
         }
     }

@@ -126,7 +126,7 @@ fn protected_input_never_falls_back_to_an_unfiltered_job() {
     for mode in [Mode::Continuous, Mode::Question] {
         assert!(matches!(
             app.input.job(mode),
-            Ok(Job::Transcribe(_, Some(_)))
+            Ok(Job::Transcribe(_, Some(_), _))
         ));
     }
     app.input.speaker.damaged = Some("损坏".into());
@@ -146,7 +146,6 @@ fn rejected_audio_never_reaches_asr_preview_game_or_model() -> Result<()> {
     };
     let ctx = egui::Context::default();
     let mut app = simulated_listener();
-    app.input.send_questions = true;
     let (tx, events) = mpsc::channel();
     let outcome = transcribe(
         &|_| panic!("unverified audio reached SenseVoice"),
@@ -171,7 +170,7 @@ fn rejected_audio_never_reaches_asr_preview_game_or_model() -> Result<()> {
         assert!(!app.input.has_speech());
     }
     app.input_event(&ctx, InputEvent::Done(Ok(outcome)));
-    assert!(app.input.ready() && app.input.send_questions);
+    assert!(app.input.ready());
     assert!(app.captions.is_empty() && app.history.is_empty() && app.request_id == 0);
     Ok(())
 }
@@ -220,7 +219,6 @@ fn a_matching_preview_cannot_authorize_someone_elses_follow_up() -> Result<()> {
 fn busy_during_verification_and_cancelled_enrollment_preserve_consent() {
     let ctx = egui::Context::default();
     let mut app = simulated_listener();
-    app.input.send_questions = true;
     app.input_event(&ctx, InputEvent::Candidate);
     assert!(!app.input.has_speech());
     app.begin_request();

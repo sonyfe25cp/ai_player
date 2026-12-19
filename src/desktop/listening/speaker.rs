@@ -279,11 +279,11 @@ impl App {
         if install {
             self.load_speaker(ui.ctx(), true);
         } else if enroll {
-            self.reset_voice_consent();
+            self.stop_voice_input();
             self.input.speaker.recorded = 0;
             self.start_manual(ui.ctx(), Mode::Enroll);
         } else if delete || update.is_some() {
-            self.reset_voice_consent();
+            self.stop_voice_input();
             self.input.feedback = None;
             let speaker = &mut self.input.speaker;
             let result = if let Some(profile) = update {

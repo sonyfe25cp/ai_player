@@ -449,7 +449,7 @@ impl App {
                 preliminary: hybrid.preliminary,
                 ..Hybrid::default()
             };
-            self.reset_voice_consent();
+            self.stop_voice_input();
             return;
         }
         if !hybrid.enabled {

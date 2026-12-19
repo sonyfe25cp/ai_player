@@ -1,5 +1,9 @@
 //! WASAPI input. COM interfaces and stream buffers never leave the caller's worker thread.
 use super::audio::{Apartment, Running, enumerator, pcm_client};
+use super::{
+    echo::Echo,
+    playback_reference::{PlaybackReference, Route},
+};
 use anyhow::{Context, Result, anyhow, ensure};
 use std::{
     sync::atomic::{AtomicBool, Ordering},
@@ -11,10 +15,11 @@ use windows::{
         Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
         Foundation::E_ACCESSDENIED,
         Media::Audio::{
-            AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_E_DEVICE_INVALIDATED,
-            AUDCLNT_E_RESOURCES_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING,
-            AUDCLNT_E_UNSUPPORTED_FORMAT, DEVICE_STATE_ACTIVE, Endpoints::IAudioEndpointVolume,
-            IAudioCaptureClient, IMMDevice, IMMDeviceEnumerator, eCapture, eConsole,
+            AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR,
+            AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_RESOURCES_INVALIDATED,
+            AUDCLNT_E_SERVICE_NOT_RUNNING, AUDCLNT_E_UNSUPPORTED_FORMAT, DEVICE_STATE_ACTIVE,
+            EDataFlow, Endpoints::IAudioEndpointVolume, IAudioCaptureClient, IMMDevice,
+            IMMDeviceEnumerator, eCapture, eConsole,
         },
         System::Com::{CLSCTX_ALL, CoTaskMemFree, STGM_READ},
     },
@@ -31,19 +36,22 @@ pub struct Device {
     pub volume: Option<f32>,
 }
 
-fn endpoint_id(device: &IMMDevice) -> Result<String> {
-    let id = unsafe { device.GetId() }.context("无法读取麦克风标识")?;
-    ensure!(!id.is_null(), "麦克风标识为空");
+pub(super) fn endpoint_id(device: &IMMDevice) -> Result<String> {
+    let id = unsafe { device.GetId() }.context("无法读取音频设备标识")?;
+    ensure!(!id.is_null(), "音频设备标识为空");
     // IMMDevice::GetId returns a null-terminated string owned by the caller.
     let text = unsafe { id.to_string() };
     unsafe { CoTaskMemFree(Some(id.as_ptr().cast())) };
-    text.context("麦克风标识格式无效")
+    text.context("音频设备标识格式无效")
 }
 
-fn active_inputs(api: &IMMDeviceEnumerator) -> Result<Vec<(String, IMMDevice)>> {
-    let endpoints = unsafe { api.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) }
-        .context("无法枚举可用的录音设备")?;
-    let count = unsafe { endpoints.GetCount() }.context("无法读取录音设备数量")?;
+pub(super) fn active_endpoints(
+    api: &IMMDeviceEnumerator,
+    flow: EDataFlow,
+) -> Result<Vec<(String, IMMDevice)>> {
+    let endpoints = unsafe { api.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) }
+        .context("无法枚举可用的音频设备")?;
+    let count = unsafe { endpoints.GetCount() }.context("无法读取音频设备数量")?;
     let mut active = Vec::new();
     for index in 0..count {
         // USB devices can disappear after the enumeration snapshot.
@@ -56,7 +64,7 @@ fn active_inputs(api: &IMMDeviceEnumerator) -> Result<Vec<(String, IMMDevice)>> 
     Ok(active)
 }
 
-fn friendly_name(device: &IMMDevice) -> windows::core::Result<String> {
+pub(super) fn friendly_name(device: &IMMDevice) -> windows::core::Result<String> {
     let store = unsafe { device.OpenPropertyStore(STGM_READ)? };
     let name = unsafe { store.GetValue(&PKEY_Device_FriendlyName)? };
     Ok(BSTR::try_from(&name)?.to_string())
@@ -78,7 +86,7 @@ pub fn devices() -> Result<Vec<Device>> {
         .ok()
         .and_then(|d| endpoint_id(&d).ok());
     let mut devices = Vec::new();
-    for (id, device) in active_inputs(&api)? {
+    for (id, device) in active_endpoints(&api, eCapture)? {
         let endpoint = unsafe { device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }.ok();
         let (muted, volume) = levels(endpoint.as_ref());
         let name = friendly_name(&device)
@@ -99,7 +107,7 @@ pub fn devices() -> Result<Vec<Device>> {
 fn select_input(id: Option<&str>) -> Result<IMMDevice> {
     let api = enumerator()?;
     match id {
-        Some(id) => active_inputs(&api)?
+        Some(id) => active_endpoints(&api, eCapture)?
             .into_iter()
             .find_map(|(key, device)| (id == key).then_some(device))
             .context("所选麦克风已断开或被禁用，请刷新并重新选择"),
@@ -135,14 +143,15 @@ fn audio_error(error: Error) -> anyhow::Error {
     anyhow!("{message}（0x{:08X}）", error.code().0 as u32)
 }
 
-fn packet(input: &IAudioCaptureClient, samples: &mut [i16]) -> Result<usize> {
+pub(super) fn packet(input: &IAudioCaptureClient, samples: &mut [i16]) -> Result<(usize, u64)> {
     let mut data = std::ptr::null_mut();
     let mut frames = 0;
     let mut flags = 0;
-    unsafe { input.GetBuffer(&mut data, &mut frames, &mut flags, None, None) }
+    let mut qpc = 0;
+    unsafe { input.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc)) }
         .map_err(audio_error)?;
     if frames == 0 {
-        return Ok(0);
+        return Ok((0, 0));
     }
     // GetBuffer guarantees a complete packet until ReleaseBuffer. Copy bytes
     // without assuming alignment and release before running external callbacks.
@@ -157,15 +166,20 @@ fn packet(input: &IAudioCaptureClient, samples: &mut [i16]) -> Result<usize> {
         }
     }
     unsafe { input.ReleaseBuffer(frames) }.map_err(audio_error)?;
-    ensure!(valid, "麦克风返回了无效的音频包");
-    Ok(count)
+    ensure!(valid, "音频设备返回了无效的音频包");
+    if flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 != 0 {
+        qpc = 0;
+    }
+    Ok((count, qpc))
 }
 
 /// Deliver mono 16 kHz PCM. The sole empty slice signals that Start succeeded.
-pub fn capture(
+pub(super) fn capture(
     id: Option<&str>,
     cancel: &AtomicBool,
     limit: Duration,
+    route: &Route,
+    mut on_reference: impl FnMut(&str, bool),
     mut on_samples: impl FnMut(&[i16]) -> bool,
 ) -> Result<()> {
     if cancel.load(Ordering::Relaxed) {
@@ -183,6 +197,21 @@ pub fn capture(
     if cancel.load(Ordering::Relaxed) {
         return Ok(());
     }
+    // Never open the render endpoint for metering or voiceprint enrollment.
+    // The two streams live and die together, including on cancellation.
+    let reference = match route {
+        Route::Off => None,
+        Route::Default => Some(PlaybackReference::open(None)),
+        Route::Device(id) => Some(PlaybackReference::open(Some(id))),
+    };
+    const HELP: &str =
+        "请在「设置 → 语音输入」选择可用的播放设备，或关闭「过滤电脑播放声」后重试。";
+    let mut reference = reference.transpose().map_err(|e| anyhow!("{e}。{HELP}"))?;
+    let mut echo = reference.as_ref().map(|r| {
+        on_reference(r.name(), false);
+        Echo::new()
+    });
+    let mut audible = false;
     let started = Instant::now();
     unsafe { client.Start() }.map_err(audio_error)?;
     let _running = Running(&client);
@@ -196,7 +225,7 @@ pub fn capture(
             check_levels(endpoint.as_ref())?;
             last_check = Instant::now();
         }
-        let count = packet(&input, &mut samples)?;
+        let (count, qpc) = packet(&input, &mut samples)?;
         if count == 0 {
             ensure!(
                 last_packet.elapsed() < Duration::from_secs(3),
@@ -206,7 +235,28 @@ pub fn capture(
             continue;
         }
         last_packet = Instant::now();
-        if cancel.load(Ordering::Relaxed) || !on_samples(&samples[..count]) {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let pcm = &samples[..count];
+        if let (Some(reference), Some(echo)) = (&mut reference, &mut echo) {
+            reference
+                .drain(|time, playback| echo.render(time, playback))
+                .map_err(|e| {
+                    if e.is::<super::playback_reference::OutputChanged>() {
+                        e
+                    } else {
+                        anyhow!("{e}。{HELP}")
+                    }
+                })?;
+            if !echo.capture(qpc, pcm, &mut on_samples)? {
+                break;
+            }
+            if echo.has_signal() != audible {
+                audible = echo.has_signal();
+                on_reference(reference.name(), audible);
+            }
+        } else if !on_samples(pcm) {
             break;
         }
     }

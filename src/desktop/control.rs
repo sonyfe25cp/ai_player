@@ -17,7 +17,7 @@ use azeroth_companion::{
         self,
         pilot::{Action as Proposal, Decision, DialogButton},
     },
-    orders::{self, Order},
+    orders::{self, Direction, Order},
     realtime::VideoFrame,
 };
 use serde::{Deserialize, Serialize};
@@ -143,6 +143,39 @@ struct Running {
     ai: Option<Pilot>,
     click: Option<Click>,
     last_dialog: Option<(String, DialogButton)>,
+}
+
+impl Running {
+    fn new(order: Order, text: &str, previous: &str, use_ai: bool, focused: bool) -> Self {
+        let now = Instant::now();
+        // An unqualified direction is one bounded key hold even with vision enabled.
+        let ai = (use_ai && !matches!(order, Order::Move(_)))
+            .then(|| Pilot::new(text.trim().to_owned(), previous.to_owned()));
+        Self {
+            order,
+            issued: now,
+            after: focused.then_some(now),
+            ai,
+            click: None,
+            last_dialog: None,
+        }
+    }
+}
+
+fn move_once(
+    direction: Direction,
+    hold: impl FnOnce(&str, Duration) -> Result<()>,
+) -> Result<String> {
+    let (label, key, ms) = match direction {
+        Direction::Forward => ("前进", "W", 500),
+        Direction::Backward => ("后退", "S", 500),
+        Direction::TurnLeft => ("左转", "A", 200),
+        Direction::TurnRight => ("右转", "D", 200),
+        Direction::StrafeLeft => ("左移", "Q", 500),
+        Direction::StrafeRight => ("右移", "E", 500),
+    };
+    hold(key, Duration::from_millis(ms))?;
+    Ok(format!("已发送{label}按键 {key}（{ms} 毫秒）。"))
 }
 
 enum Aim {
@@ -318,7 +351,7 @@ impl App {
             running: None,
         });
         self.cancel_input();
-        self.control.status = "等待新指令 · 请关闭游戏聊天框，保持游戏在前台".into();
+        self.control.status = "等待指令 · 切回游戏并关闭聊天框后，可说「往前走」".into();
         Ok(())
     }
 
@@ -376,24 +409,22 @@ impl App {
                 Some(armed) => {
                     armed.window.cancel_hold();
                     let focused = armed.window.is_foreground();
-                    let now = Instant::now();
-                    let ai = armed
-                        .model
-                        .as_ref()
-                        .map(|_| Pilot::new(text.trim().to_owned(), armed.previous.clone()));
-                    armed.running = Some(Running {
+                    armed.running = Some(Running::new(
                         order,
-                        issued: now,
-                        after: focused.then_some(now),
-                        ai,
-                        click: None,
-                        last_dialog: None,
-                    });
+                        text,
+                        &armed.previous,
+                        armed.model.is_some(),
+                        focused,
+                    ));
                     if let Some(session) = &self.session {
                         session.set_dialog_ocr(false);
                     }
                     let reply = if !focused {
                         "请在十五秒内切回游戏，关闭聊天框。".to_owned()
+                    } else if matches!(order, Order::Move(_)) {
+                        // Report the actual key dispatch once, after the next fresh frame.
+                        self.control.status = "已识别移动指令，正在等待新画面。".into();
+                        return true;
                     } else if armed.model.is_some() {
                         "收到，我会根据游戏画面逐步执行。".into()
                     } else {
@@ -454,13 +485,13 @@ impl App {
                     )
                     .on_hover_text(url);
                 } else {
-                    ui.colored_label(MUTED, "本地仅支持跳跃、切换目标和互动");
+                    ui.colored_label(MUTED, "本地支持单步移动、转向、跳跃、切换目标和互动");
                 }
             });
         } else {
             ui.colored_label(
                 MUTED,
-                "接入支持图片的问答模型后，可开启 AI 看图执行、移动及施法。",
+                "可在本机单步移动和转向。接入看图模型后，还可执行寻路和施法等指令。",
             );
         }
         ui.horizontal_wrapped(|ui| {
@@ -517,7 +548,8 @@ impl App {
                         ui.end_row();
                     }
                 });
-                ui.label("AI 使用 WASD 移动转向、QE 平移。技能槽按数字键，0 对应第十格，清空则禁止施法。");
+                ui.label("说「往前走」「后退」「左转」「向右平移」可在本机短按一次。W/S 前后移动，A/D 转向，Q/E 平移。");
+                ui.label("技能槽按数字键，0 对应第十格，清空则禁止施法。");
                 ui.horizontal(|ui| {
                     ui.label("允许的技能槽");
                     ui.add(egui::TextEdit::singleline(&mut keys.slots).margin(egui::Margin::symmetric(8, 6)).desired_width(102.).char_limit(10));
@@ -533,7 +565,10 @@ impl App {
                     };
                 }
             });
-            ui.colored_label(MUTED, "关闭游戏操作后可编辑。支持单个字母、数字、Tab、Space、方向键或 F1–F11。");
+            ui.colored_label(
+                MUTED,
+                "关闭游戏操作后可编辑。支持单个字母、数字、Tab、Space、方向键或 F1–F11。",
+            );
             ui.label("请核对游戏内键位。互动、地图和任务日志留空时，AI 不会使用对应按键。");
             ui.label("AI 会看图决定路线、目标和技能。自动操作有账号风险，请确认游戏规则允许。");
         });
@@ -590,14 +625,18 @@ impl Control {
         }
 
         let Some(ai) = &mut run.ai else {
-            let key = match run.order {
-                Order::Jump => "Space",
-                Order::NextTarget => &self.keys.find,
-                Order::Interact => &self.keys.interact,
-                _ => anyhow::bail!("该指令需要授权 AI 看图执行"),
+            self.status = if let Order::Move(direction) = run.order {
+                move_once(direction, |key, duration| armed.window.hold(key, duration))?
+            } else {
+                let key = match run.order {
+                    Order::Jump => "Space",
+                    Order::NextTarget => &self.keys.find,
+                    Order::Interact => &self.keys.interact,
+                    _ => anyhow::bail!("该指令需要授权 AI 看图执行"),
+                };
+                armed.window.send(Action::Key(key.trim()))?;
+                "已发送按键。".into()
             };
-            armed.window.send(Action::Key(key.trim()))?;
-            self.status = "已发送按键。".into();
             armed.running = None;
             return Ok(true);
         };
@@ -690,6 +729,39 @@ impl Control {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_movement_uses_one_bounded_hold_even_when_vision_is_enabled() {
+        for (text, key, ms) in [
+            ("哎，控制人物往前走。", "W", 500),
+            ("后退", "S", 500),
+            ("向左转", "A", 200),
+            ("右转", "D", 200),
+            ("往左走", "Q", 500),
+            ("向右平移", "E", 500),
+        ] {
+            for vision in [true, false] {
+                let order = orders::parse(text).unwrap();
+                let run = Running::new(order, text, "", vision, true);
+                assert!(run.ai.is_none() && run.after == Some(run.issued));
+                let Order::Move(direction) = run.order else {
+                    panic!("{text}")
+                };
+                let mut sent = None;
+                let feedback = move_once(direction, |k, duration| {
+                    sent = Some((k.to_owned(), duration));
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(sent, Some((key.to_owned(), Duration::from_millis(ms))));
+                assert!(feedback.contains(key));
+            }
+        }
+        let text = "控制人物往前走到路口再左转";
+        let run = Running::new(orders::parse(text).unwrap(), text, "", true, false);
+        assert!(run.ai.is_some() && run.after.is_none());
+        assert!(move_once(Direction::Forward, |_, _| anyhow::bail!("已急停")).is_err());
+    }
 
     #[test]
     fn check_scene_before_motion_and_again_before_click() {

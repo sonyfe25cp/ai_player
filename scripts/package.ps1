@@ -7,7 +7,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $expectedRemote = 'https://github.com/sonyfe25cp/ai_player.git'
 $sources = @(
-    '.gitignore', 'Cargo.toml', 'Cargo.lock', 'VERSION', '打包.cmd',
+    '.gitignore', 'Cargo.toml', 'Cargo.lock', 'LICENSE-sonora', 'VERSION', '打包.cmd',
     'scripts/package.ps1', 'scripts/install-voices.ps1', 'scripts/install-edge-voices.ps1',
     'scripts/install-sensevoice.ps1', 'scripts/install-speaker.ps1',
     'agent/*.mjs', 'agent/package.json', 'agent/package-lock.json', 'agent/LICENSE-pi',
@@ -102,6 +102,8 @@ function Build-PiRuntime([string]$stage) {
         if ((Get-Item -LiteralPath $source).Length -eq 0) { throw "Pi 构建产物为空：$name" }
         [IO.File]::Copy($source, (Join-Path $bundle $name))
     }
+    $sonora = [IO.File]::ReadAllText((Join-Path $root 'LICENSE-sonora'))
+    [IO.File]::AppendAllText((Join-Path $bundle 'NOTICE.txt'), "`nSonora / WebRTC`n$sonora")
     $stagedNode = Join-Path $bundle 'node.exe'
     [IO.File]::Copy($node, $stagedNode)
     Copy-NodeLicense (Split-Path -Parent $node) $tag (Join-Path $bundle 'LICENSE-node.txt')

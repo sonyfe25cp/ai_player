@@ -217,7 +217,7 @@ impl App {
     fn discard_model_context(&mut self) {
         self.companion.revoke_model();
         self.disable_control("模型接入已变化，请重新授权游戏操作。");
-        self.reset_voice_consent();
+        self.stop_voice_input();
         self.history.clear();
         self.frozen = None;
         self.texture = None;
@@ -447,7 +447,7 @@ impl App {
                         p.name, p.model
                     );
                     self.models.queue_checks();
-                    self.reset_voice_consent();
+                    self.stop_voice_input();
                     self.disable_control("模型接入已变化，请重新授权游戏操作。");
                 }
                 Err(error) => self.notice = error.to_string(),
@@ -489,7 +489,7 @@ impl App {
         );
         let (changed, focused) = connection_fields(ui, &mut self.settings, false);
         if changed {
-            self.reset_voice_consent();
+            self.stop_voice_input();
             self.companion.revoke_model();
             self.disable_control("模型设置已变化，请重新授权游戏操作。");
             self.history.clear();
