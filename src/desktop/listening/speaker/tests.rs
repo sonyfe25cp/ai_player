@@ -150,6 +150,7 @@ fn rejected_audio_never_reaches_asr_preview_game_or_model() -> Result<()> {
     let outcome = transcribe(
         &|_| panic!("unverified audio reached SenseVoice"),
         Some(&gate),
+        true,
         &AtomicBool::new(false),
         &AtomicBool::new(false),
         &|e| tx.send(e).unwrap(),
@@ -176,6 +177,47 @@ fn rejected_audio_never_reaches_asr_preview_game_or_model() -> Result<()> {
 }
 
 #[test]
+fn an_early_command_endpoint_still_requires_a_final_speaker_match() -> Result<()> {
+    let first = AtomicBool::new(true);
+    let gate = Gate {
+        extractor: Arc::new(move |_| {
+            Ok(if first.swap(false, Ordering::Relaxed) {
+                vec![1., 0.]
+            } else {
+                vec![0., 1.]
+            })
+        }),
+        profile: profile(),
+    };
+    let (tx, events) = mpsc::channel();
+    let outcome = transcribe(
+        &|_| Ok("往前走".into()),
+        Some(&gate),
+        true,
+        &AtomicBool::new(false),
+        &AtomicBool::new(false),
+        &|e| tx.send(e).unwrap(),
+        |push| {
+            assert!(push(&syllables(20 * WINDOW)));
+            assert!(push(&vec![0; 14 * WINDOW]));
+            loop {
+                match events.recv_timeout(Duration::from_secs(2))? {
+                    InputEvent::Preview(_) => break,
+                    InputEvent::Paused(..) => {
+                        panic!("speaker-filtered pause started speculative vision")
+                    }
+                    _ => (),
+                }
+            }
+            assert!(!push(&vec![0; 16 * WINDOW]));
+            Ok(())
+        },
+    )?;
+    assert!(matches!(outcome, Outcome::Filtered));
+    Ok(())
+}
+
+#[test]
 fn a_matching_preview_cannot_authorize_someone_elses_follow_up() -> Result<()> {
     // The fake extractor reports a match on the whole clip. Only checking
     // the trailing window reveals the change of speaker.
@@ -190,6 +232,7 @@ fn a_matching_preview_cannot_authorize_someone_elses_follow_up() -> Result<()> {
             Ok("我是什么职业".into())
         },
         Some(&gate),
+        true,
         &AtomicBool::new(false),
         &AtomicBool::new(false),
         &|e| tx.send(e).unwrap(),
@@ -294,6 +337,7 @@ fn installed_voices_with_background_dialogue() -> Result<()> {
             let result = transcribe(
                 &*decoder,
                 Some(&gate),
+                false,
                 &cancel,
                 &AtomicBool::new(false),
                 &|_| {},

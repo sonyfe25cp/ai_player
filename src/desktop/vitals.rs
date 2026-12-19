@@ -28,7 +28,7 @@ fn classify([r, g, b, _]: [u8; 4]) -> Pixel {
     }
 }
 
-fn read(image: &RgbaImage) -> Option<[u8; 2]> {
+pub(super) fn read(image: &RgbaImage) -> Option<[u8; 2]> {
     let (w, h) = image.dimensions();
     if w < 800 || (w as f32 / h as f32 - 1922.0 / 1112.0).abs() > 0.035 {
         return None;

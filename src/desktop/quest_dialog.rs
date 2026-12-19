@@ -15,6 +15,7 @@ pub struct QuestDialog {
     rows: Vec<Label>,
     button: Label,
     choose_reward: bool,
+    pub flight_service: Option<(u32, u32)>,
 }
 
 struct Label {
@@ -100,7 +101,49 @@ fn list_row(rows: &[Label], index: usize) -> bool {
     false
 }
 
+// Only a known request to open the flight service is actionable. A mention
+// of flying, a destination, a quest title or a training offer is insufficient.
+fn flight_row(rows: &[Label]) -> Option<(u32, u32)> {
+    let mut options = rows.iter().enumerate().filter(|(_, row)| {
+        matches!(
+            row.text.trim_end_matches(['。', '.', '！', '!']),
+            "我要搭乘航班"
+                | "我想搭乘航班"
+                | "我想要飞行"
+                | "我要飞行"
+                | "我想飞行"
+                | "我需要飞行服务"
+                | "ineedaride"
+        )
+    });
+    let (index, service) = options.next()?;
+    if options.next().is_some()
+        || list_row(rows, index)
+        || rows.iter().enumerate().any(|(i, row)| {
+            detail_section(&row.text)
+                || (i != index
+                    && row.y.abs_diff(service.y) < row.height.max(service.height).div_ceil(2))
+        })
+    {
+        return None;
+    }
+    Some((service.x, service.y))
+}
+
 impl QuestDialog {
+    /// A list of quests has no selected title. Reuse the click validator's
+    /// heading and ambiguity checks without exposing control coordinates.
+    pub(in crate::desktop) fn summary(&self) -> (Option<&str>, bool) {
+        let title = self.rows.first().and_then(|row| {
+            let title = bare_title(&row.text);
+            match self.action(title)? {
+                DialogAction::Quest(..) => None,
+                _ => Some(title),
+            }
+        });
+        (title, self.choose_reward)
+    }
+
     pub fn action(&self, title: &str) -> Option<DialogAction> {
         let title = compact(title);
         if !title.chars().any(char::is_alphanumeric)
@@ -179,8 +222,16 @@ impl QuestDialog {
         let objectives = rows.iter().skip(1).any(|r| detail_section(&r.text));
         let cancel = other.is_some_and(|b| matches!(b.text.as_str(), "取消" | "cancel"));
         let decline = other.is_some_and(|b| matches!(b.text.as_str(), "拒绝" | "decline"));
+        let flight_service = if button.red && matches!(button.text.as_str(), "再见" | "goodbye") {
+            flight_row(&rows)
+        } else {
+            None
+        };
         let panel = match button.text.as_str() {
-            "再见" | "goodbye" => other.is_none() && (0..rows.len()).any(|i| list_row(&rows, i)),
+            "再见" | "goodbye" => {
+                other.is_none()
+                    && (flight_service.is_some() || (0..rows.len()).any(|i| list_row(&rows, i)))
+            }
             "接受" | "accept" => (decline && rows.len() > 1) || (other.is_none() && objectives),
             "接受任务" | "acceptquest" => decline || other.is_none(),
             "继续" | "continue" => cancel || (other.is_none() && objectives),
@@ -210,6 +261,7 @@ impl QuestDialog {
             rows,
             button,
             choose_reward,
+            flight_service,
         })
     }
 
@@ -309,6 +361,118 @@ mod tests {
     }
 
     #[test]
+    fn only_one_explicit_flight_request_on_a_goodbye_panel_is_actionable() {
+        for (text, exit) in [
+            ("我要搭乘航班。", "再见"),
+            ("我 想 要 飞 行！", "再见"),
+            ("I need a ride.", "Goodbye"),
+        ] {
+            let dialog = QuestDialog::from_labels(vec![
+                paper("欢迎来到营地", 40),
+                paper("让我看看你的商品", 80),
+                paper(text, 120),
+                button(exit),
+            ])
+            .unwrap();
+            assert_eq!(dialog.flight_service, Some((80, 120)));
+            assert_eq!(dialog.action(text), None);
+        }
+        for text in [
+            "我想学习飞行",
+            "我要搭乘航班去暴风城",
+            "我想要飞行，你能给我介绍一下吗？",
+            "让我看看你的商品",
+            "把这里设为我的家",
+            "飞行服务",
+            "I need a ride to town",
+            "!我要搭乘航班",
+        ] {
+            let dialog = QuestDialog::from_labels(vec![paper(text, 80), button("再见")]);
+            assert!(dialog.and_then(|d| d.flight_service).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn ambiguous_flight_rows_and_non_gossip_panels_cannot_authorize_a_click() {
+        let ride = || paper("我要搭乘航班", 80);
+        for labels in [
+            vec![ride(), paper("我想要飞行", 120), button("再见")],
+            vec![ride(), paper("我要搭乘航班", 120), button("再见")],
+            vec![ride(), paper("学习", 82), button("再见")],
+            vec![paper("可接任务", 45), ride(), button("再见")],
+            vec![ride(), paper("奖励", 120), button("再见")],
+            vec![ride(), button("再见"), button("取消")],
+            vec![ride(), button("接受任务")],
+            vec![ride(), paper("请选择奖励", 120), button("完成任务")],
+            vec![ride(), label("再见", 70, 250, [100, 100, 100, 255])],
+            vec![
+                label("我要搭乘航班", 80, 40, [50, 50, 50, 255]),
+                button("再见"),
+            ],
+        ] {
+            assert!(
+                QuestDialog::from_labels(labels)
+                    .and_then(|d| d.flight_service)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn flight_service_rechecks_stable_ocr_before_clicking() -> Result<()> {
+        use crate::desktop::{capture::Snapshot, quest::DialogCheck};
+        use azeroth_companion::model;
+        use std::{
+            sync::Arc,
+            time::{Duration, Instant},
+        };
+
+        let started = Instant::now() - Duration::from_millis(1200);
+        let at = |ms| started + Duration::from_millis(ms);
+        let size = (300, 300);
+        let frame = |ms, text, y| {
+            let observation = model::Observation {
+                game: model::GAME.into(),
+                minimap: String::new(),
+                tracker: String::new(),
+                target: String::new(),
+            };
+            Snapshot {
+                time: at(ms),
+                player: None,
+                result: model::recognize(&observation),
+                observation,
+                server: false,
+                preview: image::DynamicImage::new_rgba8(size.0, size.1),
+                original: Arc::new(RgbaImage::new(size.0, size.1)),
+                frame_size: size,
+                dialog: QuestDialog::from_labels(vec![paper(text, y), button("再见")]),
+            }
+        };
+        let mut check = DialogCheck::flight_service(started);
+        let first = frame(100, "我想要飞行", 80);
+        assert_eq!(check.observe(Some(&first), size, at(100))?, None);
+        assert_eq!(check.observe(Some(&first), size, at(500))?, None);
+        let second = frame(600, "我想要飞行", 82);
+        let dest = check.observe(Some(&second), size, at(600))?.unwrap();
+        assert_eq!(dest, (80, 82));
+        check.verify(&frame(800, "我想要飞行", 81), size, dest)?;
+        assert!(
+            check
+                .verify(&frame(900, "我想学习飞行", 82), size, dest)
+                .is_err()
+        );
+        assert!(
+            check
+                .verify(&frame(950, "我想要飞行", 92), size, dest)
+                .is_err()
+        );
+        assert!(check.verify(&second, (800, 600), dest).is_err());
+        assert!(check.observe(None, size, at(9000)).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn list_matches_only_the_requested_quest_and_skips_gossip() {
         let dialog = QuestDialog::from_labels(vec![
             paper("让我看看你的商品", 35),
@@ -319,6 +483,7 @@ mod tests {
             button("再见"),
         ])
         .unwrap();
+        assert_eq!(dialog.summary(), (None, false));
         assert_eq!(
             dialog.action("深林的钟声"),
             Some(DialogAction::Quest(80, 103))
@@ -341,6 +506,24 @@ mod tests {
         ] {
             assert_eq!(dialog.action(text), None);
         }
+    }
+
+    #[test]
+    fn observations_distinguish_a_reward_panel_from_a_completed_quest() {
+        let panel = QuestDialog::from_labels(vec![
+            paper("渡鸦的足迹", 40),
+            paper("请选择一件奖励", 90),
+            button("完成任务"),
+        ])
+        .unwrap();
+        assert_eq!(panel.summary(), (Some("渡鸦的足迹"), true));
+        let duplicate = QuestDialog::from_labels(vec![
+            paper("渡鸦的足迹", 40),
+            paper("渡鸦的足迹", 90),
+            button("完成任务"),
+        ])
+        .unwrap();
+        assert_eq!(duplicate.summary(), (None, false));
     }
 
     #[test]

@@ -1,5 +1,7 @@
 //! Route player speech and text. The vision model receives the original words,
 //! including names, numbers and constraints. Never route OCR or model replies here.
+pub mod goal;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Order {
     Stop,
@@ -8,6 +10,13 @@ pub enum Order {
     NextTarget,
     Interact,
     Goal,
+}
+
+/// A capability question is answered locally but can never reach the executor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameRequest {
+    Command(Order),
+    Status,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,29 +29,117 @@ pub enum Direction {
     StrafeRight,
 }
 
-fn strip<'a>(s: &'a str, prefixes: &[&str]) -> &'a str {
+fn strip<'a>(s: &'a str, prefixes: &str) -> &'a str {
     prefixes
-        .iter()
+        .split_whitespace()
         .find_map(|prefix| s.strip_prefix(prefix))
-        .map(|tail| tail.trim_start_matches(['，', ',', '：', ':']))
+        .map(|tail| tail.trim_start_matches(['，', ',', '：', ':', '。', '.', '！', '!']))
         .unwrap_or(s)
+}
+
+fn normalized(utterance: &str) -> String {
+    utterance
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+struct Request<'a> {
+    body: &'a str,
+    explicit: bool,
+    conversational: bool,
+}
+
+const MODIFIERS: &str = "现在 马上 立刻 立即 尽快 赶快 赶紧 快点儿 快点 快 直接 稍微";
+const ON_BEHALF: &str = "帮我 给我 代替我 替我 代我 帮忙";
+const CHARACTER: &str = "控制人物 控制角色 操作人物 操作角色 让人物 让角色 控制我的人物 控制我的角色 操作我的人物 操作我的角色";
+
+// Only consume known lead-ins, never search a transcript for a command.
+// This keeps e.g. “他说，快去找尸体” out of the input path.
+fn request(line: &str) -> Request<'_> {
+    let mut body = line
+        .trim_end_matches(['。', '.', '！', '!'])
+        .trim_start_matches(['，', ',', '：', ':']);
+    let mut explicit = false;
+    let mut conversational = false;
+    loop {
+        let before = body;
+        // SenseVoice sometimes drops the K in “OK，已经可以了”.
+        body = strip(
+            body,
+            "哎呀 哎 诶 欸 唉 喂 嗯 嘿 哦 ok o已经可以了 o， o, 好的 好了 好吧 已经可以了 可以了 行了",
+        );
+        body = strip(body, "你来 你 可以");
+        body = strip(body, MODIFIERS);
+        conversational |= body != before;
+        body = strip(body, "溪灯 小溪");
+        if body.starts_with("请问") {
+            break;
+        }
+        let action = strip(strip(body, "麻烦你 请你 请 麻烦"), ON_BEHALF);
+        explicit |= action != body;
+        body = action;
+        if body == before {
+            break;
+        }
+    }
+    Request {
+        body,
+        explicit,
+        conversational,
+    }
+}
+
+// The desktop can answer permission statements and ability questions
+// from the actual switches without sending a key.
+fn control_only(request: &Request<'_>) -> bool {
+    let body = request
+        .body
+        .trim_end_matches(['？', '?', '吗', '嘛', '呢', '么', '了', '吧', '啊', '呀']);
+    let body = strip(body, "请问 我允许你 允许你 我授权你 授权你");
+    let question = strip(body, "你现在 你");
+    let body = strip(question, "可不可以 能不能 能否 可以 能 会不会 会");
+    let asks_ability = body != question
+        || ((request.explicit || request.conversational)
+            && request.body.ends_with(['？', '?', '吗', '嘛', '呢', '么']));
+    let subject = strip(body, ON_BEHALF);
+    let body = strip(subject, CHARACTER);
+    if body.is_empty() && body != subject {
+        return true;
+    }
+    if asks_ability && movement(body).is_some() {
+        return true;
+    }
+    let target = strip(body, "移动一下 动一下 移动 操控 控制 操作 接管");
+    target != body
+        && matches!(
+            target,
+            "" | "游戏" | "角色" | "人物" | "我的角色" | "我的人物" | "游戏角色" | "游戏人物"
+        )
 }
 
 // Match the entire action. A destination, duration or second step must
 // stay attached to the original goal for the vision model.
 fn movement(body: &str) -> Option<Direction> {
-    let body = body.strip_suffix('吧').unwrap_or(body);
-    let action = ["一下", "一小步", "一步", "一点点", "一点"]
-        .iter()
-        .find_map(|suffix| body.strip_suffix(suffix))
-        .unwrap_or(body);
+    let action = [
+        "一下",
+        "一小步",
+        "一步",
+        "一点点",
+        "一点儿",
+        "一点",
+        "点儿",
+        "点",
+    ]
+    .iter()
+    .find_map(|suffix| body.strip_suffix(suffix))
+    .unwrap_or(body);
     Some(match action {
-        "前进" | "向前走" | "往前走" | "朝前走" | "向前跑" | "往前跑" | "向前移动" | "往前移动" => {
-            Direction::Forward
-        }
-        "后退" | "向后走" | "往后走" | "朝后走" | "向后退" | "往后退" | "向后移动" | "往后移动" => {
-            Direction::Backward
-        }
+        "前进" | "往前" | "向前" | "向前走" | "往前走" | "朝前走" | "向前跑" | "往前跑"
+        | "向前移动" | "往前移动" => Direction::Forward,
+        "后退" | "往后" | "向后" | "向后走" | "往后走" | "朝后走" | "向后退" | "往后退"
+        | "向后移动" | "往后移动" => Direction::Backward,
         "左转" | "向左转" | "往左转" => Direction::TurnLeft,
         "右转" | "向右转" | "往右转" => Direction::TurnRight,
         "左移" | "向左走" | "往左走" | "向左移" | "往左移" | "向左移动" | "往左移动"
@@ -57,85 +154,113 @@ fn movement(body: &str) -> Option<Direction> {
 /// "帮我" and "执行" are open-ended. A name or an overheard fragment by
 /// itself does not authorize uploading a conversation to the vision model.
 pub fn parse(utterance: &str) -> Option<Order> {
-    let line: String = utterance.chars().filter(|c| !c.is_whitespace()).collect();
-    let line = line
-        .trim_end_matches(['。', '.', '！', '!'])
-        .trim_start_matches(['，', ',', '：', ':']);
-    let spoken = strip(line, &["哎呀", "哎", "诶", "欸", "唉", "喂", "嗯", "嘿"]);
-    let body = strip(spoken, &["溪灯", "小溪"]);
-    let filler_only = spoken != line && body == spoken;
-    if body.starts_with("请问") {
-        return None;
+    match classify(utterance)? {
+        GameRequest::Command(order) => Some(order),
+        GameRequest::Status => None,
     }
-    let request = strip(body, &["麻烦你", "请你", "请", "麻烦"]);
-    let request = strip(request, &["帮我", "给我", "替我", "帮忙"]);
-    let explicit =
-        request != body || request.starts_with("控制角色") || request.starts_with("操作角色");
+}
+
+pub fn classify(utterance: &str) -> Option<GameRequest> {
+    let line = normalized(utterance);
+    let request = request(&line);
+    if control_only(&request) {
+        return Some(GameRequest::Status);
+    }
+    command(utterance, request).map(GameRequest::Command)
+}
+
+fn command(utterance: &str, request: Request<'_>) -> Option<Order> {
     // SenseVoice can render “哎，控制人物…” as “I控制人物…”.
     // Accept that spelling only immediately before a character prefix.
-    let subject = strip(request, &["I", "i"]);
-    let body = strip(
-        subject,
-        &[
-            "控制人物",
-            "控制角色",
-            "操作人物",
-            "操作角色",
-            "让人物",
-            "让角色",
-            "控制我的人物",
-            "控制我的角色",
-        ],
-    );
-    if body.is_empty() || (subject != request && body == subject) {
+    let subject = strip(request.body, "i");
+    let body = strip(subject, CHARACTER);
+    let explicit = request.explicit || body != subject;
+    if body.is_empty() || (subject != request.body && body == subject) {
         return None;
     }
+    let body = strip(body, MODIFIERS);
+    let body = body.trim_end_matches(['吧', '呀', '啊', '啦']);
     // A stop must be handled locally, even while another step is pending.
     if "停 停下 停一下 停止 停止操作 停止任务 停止执行 停止移动 停止攻击 停止施法 停止游戏操作 \
         别打了 别再打了 不要再打了 别走了 不用走了 不用了 取消任务 取消操作 取消指令 取消执行 \
-        关闭游戏操作 急停 暂停 暂停操作 别动 先别动 停手 停下来 住手 停一停"
+        关闭游戏操作 急停 暂停 暂停操作 别动 别动了 先别动 先停 先停下 先停一下 停手 停下来 住手 停一停 \
+        别再走了 别跑了 不要动了 停停 停停停"
         .split_whitespace()
         .any(|s| s == body)
     {
         return Some(Order::Stop);
     }
-    if body.contains(['?', '？']) || body.ends_with(['吗','呢','么'])
-        || (explicit && (crate::assistant::focus::eligible(utterance)
-            || ((body.starts_with("根据") || body.starts_with("结合"))
-                && ["判断", "分析", "解释", "推断", "建议"].iter().any(|s| body.contains(s)))
-            || ["判断", "分析", "解读", "读一下", "读出"].iter().any(|s| body.starts_with(s))))
-        || "怎么 如何 为什么 能否 还是 好不好 多久 对不对 可不可以 行不行 是否 多少 有没有 能不能 什么 在哪里 是不是 该不该 要不要"
-            .split_whitespace().any(|q|body.contains(q))
-        || "别 不 先别 先不 请问 告诉我 说说 解释 分析一下 介绍 建议 攻击力 攻击速度 施法时间 施法速度 打开游戏操作 开启游戏操作 打个比方 打算 打电话 打字 先说"
-            .split_whitespace().any(|q|body.starts_with(q))
-    {return None}
-    if let Some(direction) = movement(body) {
-        return Some(Order::Move(direction));
-    }
-    // A hesitation alone must not turn ambient phrases like “嗯，去吃饭”
-    // into permission to send an open-ended goal and a screenshot.
-    if filler_only && !explicit && body == request {
+    let single = strip(body, "再 先");
+    if non_command(single) || (explicit && crate::assistant::focus::eligible(utterance)) {
         return None;
     }
-    let goal = if body != subject {
-        strip(body, &["一直", "持续"])
-    } else {
-        body
-    };
-    match body {
-        "跳一下" | "跳跃" | "跳一跳" => Some(Order::Jump),
-        "切换目标" | "下一个目标" | "切换到下一个目标" => Some(Order::NextTarget),
-        "和目标互动" | "与目标互动" | "与目标交互" | "跟目标对话" => Some(Order::Interact),
-        _ if explicit || "执行 去 把 先去 先把 继续 接着 跟着 跟随 护送 带我 沿着 沿路 顺着 \
-                向前 向后 往前 往后 朝前 朝后 向左 向右 往左 往右 左转 右转 左移 右移 前进 后退 走 跑 移动 前往 靠近 回去 返回 回到 绕过 绕开 绕到 \
-                寻找 找到 选中 攻击 击杀 击败 消灭 消除 清理 清掉 杀 打掉 打死 打败 打倒 再打 施放 释放 施法 使用 加血 治疗 \
-                采集 采摘 收集 拾取 捡起 完成 做完 交任务 交付 接取 接任务 打开地图 打开任务日志 查看地图 查看任务日志"
-                .split_whitespace().any(|prefix|goal.starts_with(prefix))
-            || body.strip_prefix('打').and_then(|s|s.chars().next())
-                .is_some_and(|c|c.is_ascii_digit()||"一二两三四五六七八九十百几".contains(c))
-            || (body.starts_with('与') && ["互动","交互","对话","交谈"].iter().any(|verb|body.contains(verb))) => Some(Order::Goal),
-        _=>None,
+    if let Some(direction) = movement(single) {
+        return Some(Order::Move(direction));
     }
+    match single {
+        "跳" | "跳一下" | "跳跃" | "跳一跳" => Some(Order::Jump),
+        "切换目标"
+        | "下一个目标"
+        | "切换到下一个目标"
+        | "选下一个目标"
+        | "换个目标"
+        | "切个目标" => Some(Order::NextTarget),
+        "和目标互动"
+        | "与目标互动"
+        | "与目标交互"
+        | "跟目标对话"
+        | "跟目标互动"
+        | "与目标互动一下"
+        | "和目标对话" => Some(Order::Interact),
+        _ if explicit || body.starts_with("再打") || is_goal(single, request.conversational) => {
+            Some(Order::Goal)
+        }
+        _ => None,
+    }
+}
+
+fn non_command(body: &str) -> bool {
+    const QUESTIONS: &str = "怎么 如何 为什么 能否 还是 好不好 多久 对不对 可不可以 行不行 是否 多少 有没有 能不能 什么 哪儿 哪里 在哪 是不是 该不该 要不要 去不去 去哪 飞哪 坐不坐";
+    const EXCLUDED: &str = "别 不 请问 告诉我 说 解释 分析 判断 解读 介绍 建议 看看 看一下 看下 读一下 读出 讲讲 复述 他说 她说 你说 \
+        查一下 查查 查一查 查询 搜一下 搜索 推荐 讲解 翻译 算一下 总结 列出 带我了解 \
+        攻击力 攻击速度 移动速度 移动键 施法时间 施法速度 打开游戏操作 开启游戏操作 打个比方 打算 打电话 打字 \
+        去吃饭 去睡觉 去上班 去上学 去洗澡 去上厕所 去休息 去机场 去赶飞机";
+    body.is_empty()
+        || body.contains(['?', '？'])
+        || body.ends_with(['吗', '呢', '么', '嘛'])
+        || QUESTIONS.split_whitespace().any(|q| body.contains(q))
+        || EXCLUDED.split_whitespace().any(|q| body.starts_with(q))
+        || goal::non_directive(body)
+        || ((body.starts_with("根据") || body.starts_with("结合"))
+            && ["判断", "分析", "解释", "推断", "建议"]
+                .iter()
+                .any(|s| body.contains(s)))
+}
+
+fn is_goal(body: &str, conversational: bool) -> bool {
+    // After a spoken lead-in, don't treat ambiguous fragments such as
+    // “哎，走了” as goals. A destination after “去” remains open-ended.
+    let goal = strip(body, "一直 持续");
+    const VERBS: &str = "执行 继续 接着 跟着 跟随 护送 带我 沿着 沿路 顺着 朝着 \
+        向前 向后 往前 往后 朝前 朝后 向左 向右 往左 往右 左转 右转 左移 右移 前进 后退 走到 跑到 走向 跑向 走过去 跑过去 移动 前往 靠近 回去 返回 回到 绕过 绕开 绕到 \
+        找尸体 找我的尸体 找回尸体 找一下尸体 找npc 找任务 跑尸 复活 跳一下 跳跃 跳一跳 切换目标 下一个目标 换个目标 切个目标 和目标 跟目标 \
+        寻找 找到 选中 攻击 击杀 击败 消灭 消除 清理 清掉 杀 打掉 打死 打败 打倒 打怪 施放 释放 施法 使用 加血 治疗 \
+        采集 采摘 收集 拾取 捡起 完成 做完 交任务 交付 接取 接任务 打开地图 打开任务日志 查看地图 查看任务日志";
+    (!conversational && body.starts_with(['走', '跑']))
+        || goal.starts_with('把')
+        || goal.strip_prefix('去').is_some_and(|dest| !dest.is_empty())
+        || VERBS
+            .split_whitespace()
+            .any(|prefix| goal.starts_with(prefix))
+        || goal::starts_goal(goal)
+        || goal
+            .strip_prefix('打')
+            .and_then(|s| s.chars().next())
+            .is_some_and(|c| c.is_ascii_digit() || "一二两三四五六七八九十百几".contains(c))
+        || (goal.starts_with('与')
+            && ["互动", "交互", "对话", "交谈"]
+                .iter()
+                .any(|verb| goal.contains(verb)))
 }
 
 #[cfg(test)]
@@ -145,6 +270,14 @@ mod tests {
     #[test]
     fn spoken_directions_are_single_steps_only_for_complete_requests() {
         for (text, direction) in [
+            ("你可以替我往前走。", Direction::Forward),
+            ("你来操作角色，往前走。", Direction::Forward),
+            ("OK，已经可以了，快点再往前走一点吧！", Direction::Forward),
+            (
+                "溪灯，现在请你帮我控制角色，赶紧右转。",
+                Direction::TurnRight,
+            ),
+            ("立刻向后退点儿", Direction::Backward),
             ("哎，控制人物往前走。", Direction::Forward),
             ("哎控制人物往前走", Direction::Forward),
             ("I控制人物往前走。", Direction::Forward),
@@ -165,6 +298,23 @@ mod tests {
     #[test]
     fn goals_are_not_limited_to_a_quest_list_or_a_fixed_count() {
         for line in [
+            "OK已经可以了，快去找尸体。",
+            "O已经可以了，快去找尸体。",
+            "o k，已经可以了。赶紧跑尸吧！",
+            "已经可以了快去找我的尸体",
+            "快去找旅店老板",
+            "赶紧去桥头",
+            "快去拿任务物品",
+            "再打两只怪",
+            "快把前面那只怪清掉",
+            "找尸体",
+            "快点去复活",
+            "你可以帮我去找尸体，先别点复活",
+            "现在往前走三秒",
+            "快点往前走到路口，再向左转",
+            "先跳一下再往前走",
+            "马上切换目标然后攻击",
+            "直接跟目标对话，然后回到路口",
             "去杀10个岩甲怪，然后回去交任务",
             "帮我守住风语岗，等巡逻队到达再撤回桥头",
             "把北边标记的三个装置都修好，再向营地里的哨兵复命",
@@ -196,10 +346,75 @@ mod tests {
     }
 
     #[test]
+    fn permission_and_capability_are_not_executable_actions() {
+        for line in [
+            "你可以替我移动。",
+            "你可以帮我移动一下吗？",
+            "我允许你操作我的角色",
+            "你可以帮我操作角色吗？",
+            "你能帮我往前走吗",
+            "你可以帮我往前走吗？",
+            "你现在能不能替我移动人物？",
+            "请帮我控制角色移动。",
+            "你能控制角色往前走吗？",
+            "请问你能控制角色吗",
+            "溪灯，你能代替我操作游戏吗？",
+            "已经可以了，你可以替我移动了。",
+            "帮我控制人物",
+        ] {
+            assert_eq!(classify(line), Some(GameRequest::Status), "{line}");
+            assert_eq!(parse(line), None, "{line}");
+        }
+        for line in [
+            "开启游戏操作",
+            "你不要替我移动。",
+            "他说你可以替我移动。",
+            "你可以替我移动到桥头。",
+            "赶紧去找尸体。",
+            "你可以帮我看看角色等级吗？",
+        ] {
+            assert_ne!(classify(line), Some(GameRequest::Status), "{line}");
+        }
+    }
+
+    #[test]
+    fn urgent_single_actions_do_not_need_a_vision_decision() {
+        for (line, order) in [
+            ("OK，快点跳一下吧！", Order::Jump),
+            ("请你马上换个目标", Order::NextTarget),
+            ("现在帮我跟目标互动", Order::Interact),
+            ("快停下来！", Order::Stop),
+            ("溪灯，赶紧停止操作。", Order::Stop),
+        ] {
+            assert_eq!(parse(line), Some(order), "{line}");
+        }
+    }
+
+    #[test]
     fn questions_negations_and_ambient_speech_do_not_arm_a_goal() {
         for line in [
             "",
             "今天还挺热",
+            "OK，已经可以了。",
+            "快去吃饭",
+            "你可以走了。",
+            "现在移动速度太慢了",
+            "OK，已经可以了，别去找尸体。",
+            "你先别帮我往前走。",
+            "他说，快去找尸体。",
+            "你说，往前走",
+            "帮我复述一下“往前走”。",
+            "你可以告诉我怎么跑尸吗",
+            "攻击力不够",
+            "帮我看看这个任务",
+            "你说快去找尸体。",
+            "能不能帮我往前走",
+            "快去找尸体吗？",
+            "你可以帮我看看尸体在哪",
+            "请你帮我查一下任务攻略",
+            "你给我推荐个练级地点",
+            "跑尸要多久",
+            "帮我看看任务追踪",
             "这段话只在本机",
             "哎，控制人物。",
             "哎，控制人物不要往前走。",

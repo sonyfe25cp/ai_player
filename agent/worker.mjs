@@ -4,6 +4,7 @@ import { Agent } from "@earendil-works/pi-agent-core";
 import { AssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { obj, str } from "@earendil-works/pi-schema";
 import { createInterface } from "node:readline";
+import { runPilot } from "./pilot.mjs";
 
 const usage = { input:0, output:0, cacheRead:0, cacheWrite:0, totalTokens:0,
   cost:{ input:0, output:0, cacheRead:0, cacheWrite:0 } };
@@ -120,6 +121,8 @@ function actions(names, invoke) {
 }
 
 export async function runTurn(request, invoke, signal) {
+  // The pilot has its own one-shot protocol and no ordinary turn capabilities.
+  if (request.mode === "pilot") return runPilot(request, invoke, signal, usage);
   const { mode, question, voice, frames, toolsEnabled } = request;
   const focused = mode === "focus";
   const background = mode === "reflect" || mode === "smalltalk";

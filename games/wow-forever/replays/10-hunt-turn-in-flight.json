@@ -1,0 +1,28 @@
+{
+  "goal": "帮我杀两只黑石勇士，然后交任务「悬赏：黑石氏族」，再飞到湖畔镇",
+  "expected": "verified",
+  "events": [
+    {"observe": {"seq": 1, "target": "黑石勇士", "class": "法师", "tracker": [{"name": "黑石勇士", "current": 4, "total": 6}]}},
+    {"step": {"action": "cast", "slot": 1}},
+    {"observe": {"seq": 2, "kill": "黑石勇士", "tracker": [{"name": "黑石勇士", "current": 5, "total": 6}]}},
+    {"step": {"action": "target"}},
+    {"observe": {"seq": 3, "target": "黑石勇士", "tracker": [{"name": "黑石勇士", "current": 5, "total": 6}]}},
+    {"step": {"action": "attack"}},
+    {"observe": {"seq": 4, "kill": "黑石勇士", "tracker": [{"name": "黑石勇士", "current": 6, "total": 6}]}},
+    {"step": {"action": "done", "reason": "同一任务计数已增加两只"}},
+    {"observe": {"seq": 5, "dialog": "悬赏：黑石氏族"}},
+    {"step": {"action": "dialog", "title": "悬赏：黑石氏族", "button": "continue"}},
+    {"observe": {"seq": 6, "dialog": "悬赏：黑石氏族"}},
+    {"step": {"action": "dialog", "title": "悬赏：黑石氏族", "button": "complete"}},
+    {"observe": {"seq": 7, "quest_completed": "悬赏：黑石氏族"}},
+    {"step": {"action": "done", "reason": "出现与任务标题一致的交付提示"}},
+    {"observe": {"seq": 8, "zone": "暴风城", "airborne": false}},
+    {"step": {"action": "flight", "destination": "湖畔镇", "x": 325, "y": 470}},
+    {"observe": {"seq": 9, "zone": "赤脊山", "airborne": true}},
+    {"step": {"action": "airborne"}},
+    {"observe": {"seq": 10, "zone": "湖畔镇", "airborne": true}},
+    {"step": {"action": "airborne"}},
+    {"observe": {"seq": 11, "zone": "湖畔镇", "airborne": false}},
+    {"step": {"action": "done", "reason": "已确认起飞并在湖畔镇落地"}}
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "goal": "交任务「悬赏：黑石氏族」",
+  "expected": "verified",
+  "events": [
+    {"observe": {"seq": 1, "dialog": "悬赏：黑石氏族"}},
+    {"step": {"action": "dialog", "title": "悬赏：黑石氏族", "button": "quest"}},
+    {"observe": {"seq": 2, "dialog": "悬赏：黑石氏族"}},
+    {"step": {"action": "dialog", "title": "悬赏：黑石氏族", "button": "continue"}},
+    {"observe": {"seq": 3, "dialog": "悬赏：黑石氏族"}},
+    {"step": {"action": "dialog", "title": "悬赏：黑石氏族", "button": "complete"}},
+    {"observe": {"seq": 4}},
+    {"step": {"action": "wait"}},
+    {"observe": {"seq": 5, "quest_completed": "悬赏：黑石氏族"}},
+    {"step": {"action": "done", "reason": "出现与任务标题一致的交付提示"}}
+  ]
+}

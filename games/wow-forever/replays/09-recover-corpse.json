@@ -1,0 +1,10 @@
+{
+  "goal": "帮我跑尸",
+  "expected": "verified",
+  "events": [
+    {"observe": {"seq": 1, "zone": "赤脊山", "resurrect": false}},
+    {"step": {"action": "move", "key": "W", "ms": 300}},
+    {"observe": {"seq": 2, "zone": "赤脊山", "resurrect": true}},
+    {"step": {"action": "done", "reason": "已出现可复活提示，交还玩家"}}
+  ]
+}

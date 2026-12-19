@@ -162,6 +162,7 @@ fn video_echo_is_rejected_but_the_players_question_survives() -> Result<()> {
         let result = transcribe(
             &*decoder,
             None,
+            false,
             &cancel,
             &AtomicBool::new(false),
             &|event| {

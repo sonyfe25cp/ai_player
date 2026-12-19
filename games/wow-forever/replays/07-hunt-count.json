@@ -1,0 +1,14 @@
+{
+  "goal": "杀两只黑石勇士",
+  "expected": "verified",
+  "events": [
+    {"observe": {"seq": 1, "target": "黑石勇士", "class": "法师", "tracker": [{"name": "黑石勇士", "current": 3, "total": 6}]}},
+    {"step": {"action": "cast", "slot": 1}},
+    {"observe": {"seq": 2, "kill": "黑石勇士", "tracker": [{"name": "黑石勇士", "current": 4, "total": 6}]}},
+    {"step": {"action": "target"}},
+    {"observe": {"seq": 3, "target": "黑石勇士", "tracker": [{"name": "黑石勇士", "current": 4, "total": 6}]}},
+    {"step": {"action": "attack"}},
+    {"observe": {"seq": 4, "kill": "黑石勇士", "tracker": [{"name": "黑石勇士", "current": 5, "total": 6}]}},
+    {"step": {"action": "done", "reason": "同一任务计数已增加两只"}}
+  ]
+}

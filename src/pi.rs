@@ -355,6 +355,41 @@ impl Drop for Worker {
     }
 }
 
+/// The pilot has exactly one request and one terminal proposal. Do not route
+/// it through Turn::next, which also handles memories, transcripts and OCR.
+pub(crate) struct PilotTurn(Worker);
+
+impl PilotTurn {
+    pub(crate) fn begin(model: &str, policy: &str, question: &str) -> Result<Self> {
+        let mut worker = Worker::start()?;
+        worker.send(json!({
+            "protocol":1, "mode":"pilot", "frames":1, "model":model,
+            "policy":policy, "question":question
+        }))?;
+        ensure!(
+            worker.read(None)?
+                == json!({
+                    "action":"pilot_completion",
+                    "args":{"tool":"propose_game_action", "policy":policy, "question":question}
+                }),
+            "Pi 游戏动作请求与当前委托不符"
+        );
+        Ok(Self(worker))
+    }
+
+    pub(crate) fn finish(mut self, text: String) -> Result<String> {
+        ensure!(text.chars().count() < 1500, "模型动作回复过长");
+        self.0.reply(json!({"text":text}))?;
+        // A Pi result grants no input authority. Accept only the model's
+        // original bytes so the final Rust parser can detect duplicate keys.
+        ensure!(
+            self.0.read(None)? == json!({"type":"done", "text":text}),
+            "Pi 未收到单个符合当前授权范围的游戏动作"
+        );
+        Ok(text)
+    }
+}
+
 pub struct Turn {
     worker: Worker,
     context: TurnContext,
@@ -374,6 +409,7 @@ impl Turn {
         question: &str,
         frames: usize,
     ) -> Result<Self> {
+        ensure!(mode != "pilot", "游戏动作只能通过独立的提议通道提交");
         let background_deadline =
             matches!(mode, "reflect" | "smalltalk").then(|| Instant::now() + REFLECTION_TIMEOUT);
         if background_deadline.is_some() {

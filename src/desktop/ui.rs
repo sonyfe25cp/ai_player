@@ -3,6 +3,8 @@
 mod chat;
 mod scene;
 mod settings;
+mod skills;
+pub(super) use skills::SkillPage;
 
 use super::{ACCENT, App, MUTED, Mood, TEXT, avatar, egui};
 use egui::{Align, Button, Color32, FontId, Frame, Layout, Margin, RichText, Stroke, Ui, vec2};

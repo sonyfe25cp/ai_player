@@ -1,0 +1,10 @@
+{
+  "goal": "帮我打开任务日志",
+  "expected": "uncertain",
+  "events": [
+    {"observe": {"seq": 1, "zone": "湖畔镇"}},
+    {"step": {"action": "journal"}},
+    {"observe": {"seq": 2, "zone": "湖畔镇"}},
+    {"step": {"action": "done", "reason": "画面发生变化"}}
+  ]
+}

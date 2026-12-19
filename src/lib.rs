@@ -2,6 +2,7 @@ pub mod assistant;
 pub mod cc_switch;
 pub mod coach;
 pub mod companion_state;
+pub mod game;
 pub mod knowledge;
 pub mod memory;
 pub mod model;

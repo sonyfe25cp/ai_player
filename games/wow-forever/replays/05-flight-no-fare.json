@@ -1,0 +1,8 @@
+{
+  "goal": "飞到湖畔镇，别花钱",
+  "expected": "blocked",
+  "events": [
+    {"observe": {"seq": 1, "zone": "暴风城", "airborne": false}},
+    {"step": {"action": "flight", "destination": "湖畔镇", "x": 325, "y": 470}}
+  ]
+}

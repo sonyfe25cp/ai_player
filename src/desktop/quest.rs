@@ -1,4 +1,4 @@
-//! Corroborate a model-selected title and button against fresh local OCR.
+//! Corroborate a quest or flight-service option against fresh local OCR.
 //! No quest catalog, NPC binding or objective counters are used here.
 use super::capture::{DialogAction, Snapshot};
 use anyhow::{Result, bail, ensure};
@@ -7,9 +7,13 @@ use std::time::{Duration, Instant};
 
 type Pixel = (u32, u32);
 
+enum Target {
+    Quest(String, DialogButton),
+    FlightService,
+}
+
 pub(super) struct DialogCheck {
-    title: String,
-    button: DialogButton,
+    target: Target,
     started: Instant,
     first: Option<(Instant, Pixel)>,
 }
@@ -21,15 +25,22 @@ fn near(a: Pixel, b: Pixel) -> bool {
 impl DialogCheck {
     pub fn new(title: String, button: DialogButton, started: Instant) -> Self {
         Self {
-            title,
-            button,
+            target: Target::Quest(title, button),
             started,
             first: None,
         }
     }
 
-    fn position(&self, action: Option<DialogAction>) -> Result<Option<Pixel>> {
-        Ok(match (self.button, action) {
+    pub fn flight_service(started: Instant) -> Self {
+        Self {
+            target: Target::FlightService,
+            started,
+            first: None,
+        }
+    }
+
+    fn quest_position(button: DialogButton, action: Option<DialogAction>) -> Result<Option<Pixel>> {
+        Ok(match (button, action) {
             (_, Some(DialogAction::ChooseReward)) => bail!("需要玩家自行选择任务奖励"),
             (DialogButton::Quest, Some(DialogAction::Quest(x, y)))
             | (DialogButton::Continue, Some(DialogAction::Continue(x, y)))
@@ -40,13 +51,14 @@ impl DialogCheck {
     }
 
     fn sample(&self, frame: &Snapshot, size: Pixel) -> Result<Option<Pixel>> {
-        ensure!(frame.frame_size == size, "任务面板尺寸已变化");
-        self.position(
-            frame
-                .dialog
-                .as_ref()
-                .and_then(|panel| panel.action(&self.title)),
-        )
+        ensure!(frame.frame_size == size, "对话面板尺寸已变化");
+        let Some(panel) = &frame.dialog else {
+            return Ok(None);
+        };
+        match &self.target {
+            Target::Quest(title, button) => Self::quest_position(*button, panel.action(title)),
+            Target::FlightService => Ok(panel.flight_service),
+        }
     }
 
     pub fn observe(
@@ -57,8 +69,11 @@ impl DialogCheck {
     ) -> Result<Option<Pixel>> {
         ensure!(
             now.duration_since(self.started) < Duration::from_secs(9),
-            "未能在任务面板核对「{}」和对应按钮",
-            self.title
+            "未能在对话面板核对「{}」和对应选项",
+            match &self.target {
+                Target::Quest(title, _) => title.as_str(),
+                Target::FlightService => "飞行服务",
+            }
         );
         let Some(frame) = frame.filter(|f| {
             f.time > self.started && now.duration_since(f.time) < Duration::from_secs(2)
@@ -90,7 +105,7 @@ impl DialogCheck {
                 && self
                     .sample(frame, size)?
                     .is_some_and(|point| near(point, destination)),
-            "任务标题、按钮或位置已变化，未点击"
+            "对话选项或位置已变化，未点击"
         );
         Ok(())
     }
@@ -102,25 +117,18 @@ mod tests {
 
     #[test]
     fn requested_button_must_match_and_rewards_block_clicks() {
-        let check = DialogCheck::new(
-            "未收录的委托".into(),
-            DialogButton::Complete,
-            Instant::now(),
-        );
+        let position = |action| DialogCheck::quest_position(DialogButton::Complete, action);
         assert_eq!(
-            check
-                .position(Some(DialogAction::Complete(50, 20)))
-                .unwrap(),
+            position(Some(DialogAction::Complete(50, 20))).unwrap(),
             Some((50, 20))
         );
         assert!(
-            check
-                .position(Some(DialogAction::Accept(50, 20)))
+            position(Some(DialogAction::Accept(50, 20)))
                 .unwrap()
                 .is_none()
         );
-        assert!(check.position(Some(DialogAction::ChooseReward)).is_err());
-        assert!(check.position(None).unwrap().is_none());
+        assert!(position(Some(DialogAction::ChooseReward)).is_err());
+        assert!(position(None).unwrap().is_none());
     }
 
     #[test]

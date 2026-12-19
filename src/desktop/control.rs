@@ -1,8 +1,9 @@
 //! The switch owns the input capability. Disarming drops both the window
 //! binding and its plan, so reopening can never replay an old instruction.
+mod boarding;
 use super::{
     ACCENT, App, MUTED, Mood,
-    capture::{Session, Snapshot},
+    capture::{DialogAction, QuestionFrame, Session, Snapshot},
     egui,
     game_input::{Action, GameWindow, valid_key},
     motion::Profile,
@@ -17,9 +18,11 @@ use azeroth_companion::{
         self,
         pilot::{Action as Proposal, Decision, DialogButton},
     },
-    orders::{self, Direction, Order},
+    game::{Experience, Status, skills},
+    orders::{self, Direction, GameRequest, Order},
     realtime::VideoFrame,
 };
+use boarding::Boarding;
 use serde::{Deserialize, Serialize};
 use std::{
     path::Path,
@@ -37,6 +40,7 @@ struct Keys {
     journal: String,
     slots: String,
     spells: String,
+    class: String,
     profile: String,
 }
 
@@ -50,6 +54,7 @@ impl Default for Keys {
             journal: "L".into(),
             slots: "1234".into(),
             spells: String::new(),
+            class: String::new(),
             profile: String::new(),
         }
     }
@@ -60,6 +65,10 @@ impl Keys {
         ensure!(
             self.slots.len() <= 10 && self.slots.chars().all(|c| c.is_ascii_digit()),
             "技能槽只填写数字，例如 1234"
+        );
+        ensure!(
+            self.class.is_empty() || skills::combat_id(&self.class).is_some(),
+            "请选择有效的战斗职业"
         );
         let mut mapped = std::collections::HashSet::new();
         for row in self
@@ -143,22 +152,44 @@ struct Running {
     ai: Option<Pilot>,
     click: Option<Click>,
     last_dialog: Option<(String, DialogButton)>,
+    // Only a verified hand-in can start a short local continuation.
+    follow_until: Option<Instant>,
 }
 
 impl Running {
-    fn new(order: Order, text: &str, previous: &str, use_ai: bool, focused: bool) -> Self {
+    fn new(
+        order: Order,
+        text: &str,
+        previous: &str,
+        use_ai: bool,
+        focused: bool,
+        keys: &Keys,
+    ) -> Result<Self, &'static str> {
+        match order {
+            Order::Goal if !use_ai => {
+                return Err(
+                    "当前只支持单步按键。请先关闭「允许操作游戏」，接入看图模型并勾选「AI 看图执行」，再开启游戏操作并重说指令。",
+                );
+            }
+            Order::Interact if keys.interact.trim().is_empty() => {
+                return Err("请先在游戏按键里设置与目标互动键。");
+            }
+            Order::Stop => return Err("停止指令不能排队执行。"),
+            _ => {}
+        }
         let now = Instant::now();
-        // An unqualified direction is one bounded key hold even with vision enabled.
-        let ai = (use_ai && !matches!(order, Order::Move(_)))
-            .then(|| Pilot::new(text.trim().to_owned(), previous.to_owned()));
-        Self {
+        // Exact one-step commands have a known binding, even in vision mode.
+        let ai =
+            (order == Order::Goal).then(|| Pilot::new(text.trim().to_owned(), previous.to_owned()));
+        Ok(Self {
             order,
             issued: now,
             after: focused.then_some(now),
             ai,
             click: None,
             last_dialog: None,
-        }
+            follow_until: None,
+        })
     }
 }
 
@@ -185,6 +216,7 @@ enum Aim {
         point: (u16, u16),
     },
     Dialog(DialogCheck),
+    Flight(Boarding),
 }
 
 impl Aim {
@@ -220,16 +252,29 @@ struct Click {
 }
 
 impl Click {
+    fn new(decision: Decision, aim: Aim) -> Self {
+        Self {
+            decision,
+            aim,
+            path: None,
+            arrived: None,
+        }
+    }
+
     fn tick(
         &mut self,
         window: &GameWindow,
         profile: &Profile,
-        video: &VideoFrame,
-        size: (u32, u32),
+        captured: &QuestionFrame,
         frame: Option<&Snapshot>,
     ) -> Result<bool> {
         let now = Instant::now();
+        let video = &captured.video;
+        let size = captured.original.dimensions();
         self.aim.check_scene(video, size, self.path.is_none())?;
+        if let Aim::Flight(boarding) = &self.aim {
+            boarding.check_map(captured, self.path.is_none())?;
+        }
         if self.path.is_none() {
             let dest = match &mut self.aim {
                 Aim::Scene { point: (x, y), .. } => (
@@ -242,6 +287,7 @@ impl Click {
                     };
                     dest
                 }
+                Aim::Flight(boarding) => boarding.pixel(),
             };
             self.path = Some(Pointer::start(profile, window, size, dest)?);
         }
@@ -250,8 +296,13 @@ impl Click {
             return Ok(false);
         }
         let arrived = *self.arrived.get_or_insert_with(Instant::now);
+        let timeout = if matches!(self.aim, Aim::Flight(_)) {
+            6
+        } else {
+            3
+        };
         ensure!(
-            arrived.elapsed() < Duration::from_secs(3),
+            arrived.elapsed() < Duration::from_secs(timeout),
             "等待点击复核超时"
         );
         if video.time <= arrived {
@@ -270,14 +321,29 @@ impl Click {
                     &video.preview,
                     Some(point)
                 ) <= 22,
-                "任务面板已变化，未点击"
+                "对话面板已变化，未点击"
             );
         }
-        window.send(Action::Click {
-            x,
-            y,
-            width: size.0,
-            height: size.1,
+        if let Aim::Flight(boarding) = &mut self.aim
+            && !boarding.ready(captured, arrived)?
+        {
+            return Ok(false);
+        }
+        let (width, height) = size;
+        window.send(if matches!(self.decision.action, Proposal::Npc { .. }) {
+            Action::RightClick {
+                x,
+                y,
+                width,
+                height,
+            }
+        } else {
+            Action::Click {
+                x,
+                y,
+                width,
+                height,
+            }
         })?;
         Ok(true)
     }
@@ -287,6 +353,7 @@ pub(super) struct Control {
     keys: Keys,
     use_ai: bool,
     armed: Option<Armed>,
+    experience: std::collections::BTreeMap<&'static str, Experience>,
     status: String,
 }
 
@@ -300,18 +367,17 @@ impl Default for Control {
             keys,
             use_ai: false,
             armed: None,
+            experience: Default::default(),
             status: String::new(),
         }
     }
 }
 
-type GameFrame = (Arc<VideoFrame>, (u32, u32));
-
-fn current(session: &Session) -> Result<GameFrame> {
+fn current(session: &Session) -> Result<QuestionFrame> {
     ensure!(!session.ended(), "捕捉已停止");
     session
-        .game_frame()
-        .filter(|(v, _)| v.time.elapsed() < Duration::from_secs(1))
+        .question_frame()
+        .filter(|f| f.video.time.elapsed() < Duration::from_secs(1))
         .context("请等待新的游戏画面")
 }
 
@@ -329,6 +395,8 @@ impl App {
                 http,
                 slots: keys.slots.clone(),
                 spells: keys.spells.clone(),
+                class: keys.class.clone(),
+                skills: self.skill_library.selection(),
                 interact: !keys.interact.trim().is_empty(),
                 attack: keys.attack.clone(),
                 map: !keys.map.trim().is_empty(),
@@ -351,7 +419,12 @@ impl App {
             running: None,
         });
         self.cancel_input();
-        self.control.status = "等待指令 · 切回游戏并关闭聊天框后，可说「往前走」".into();
+        self.control.status = if self.control.uses_model() {
+            "切回游戏并关闭聊天框，可说「附近杀怪」「回去交任务」「坐飞机去暴风城」"
+        } else {
+            "切回游戏并关闭聊天框，可说「往前走」或「跳一下」。寻路需开启 AI 看图执行。"
+        }
+        .into();
         Ok(())
     }
 
@@ -360,6 +433,7 @@ impl App {
         if self.control.armed.take().is_some() {
             if let Some(session) = &self.session {
                 session.set_dialog_ocr(false);
+                session.set_game_ocr(false);
             }
             self.cancel_input();
             self.control.status = reason.into();
@@ -368,25 +442,76 @@ impl App {
 
     fn game_feedback(&mut self, context: &egui::Context, message: String) {
         self.caption("溪灯  /  游戏操作", message.clone());
-        if self.mood == Mood::Idle {
+        // Starting TTS cancels the microphone. Keep it open for the next
+        // command (especially Stop) while continuous control is active.
+        if self.mood == Mood::Idle && !(self.control.enabled() && self.input.continuous()) {
             self.say(context, message);
         }
     }
 
-    pub(super) fn game_command(&mut self, context: &egui::Context, text: &str) -> bool {
+    pub(super) fn game_request(&self, text: &str) -> Option<GameRequest> {
         if self.options.game != azeroth_companion::model::GAME {
-            return false;
+            return None;
         }
-        let Some(parsed) = orders::parse(text) else {
-            return false;
+        orders::classify(text).or_else(|| {
+            self.control
+                .armed
+                .as_ref()?
+                .running
+                .as_ref()?
+                .ai
+                .as_ref()?
+                .destination_reply(text)
+                .map(|_| GameRequest::Command(Order::Goal))
+        })
+    }
+
+    pub(super) fn game_command(
+        &mut self,
+        context: &egui::Context,
+        text: &str,
+        request: GameRequest,
+    ) {
+        let GameRequest::Command(parsed) = request else {
+            // A status query must neither grant permission nor replace a goal.
+            let message = match &self.control.armed {
+                None => "游戏操作已关闭。请在「设置 → 游戏操作」勾选「允许操作游戏」。",
+                Some(armed)
+                    if armed
+                        .running
+                        .as_ref()
+                        .and_then(|r| r.ai.as_ref())
+                        .is_some_and(Pilot::paused) =>
+                {
+                    "正在等你说目的站名。核对站名后搭乘会花费游戏币。"
+                }
+                Some(armed) if armed.running.as_ref().is_some_and(|r| r.after.is_none()) => {
+                    "可以，正在等你切回游戏。请先关闭游戏聊天框。"
+                }
+                Some(armed) if armed.running.is_some() => {
+                    "可以，正在执行上一条指令。说出新目标就能换指令。"
+                }
+                Some(armed) if armed.model.is_some() => {
+                    "可以。直接说方向或目标，比如「往前走」或「去找尸体」。"
+                }
+                Some(_) => {
+                    "可以按方向移动。请说「往前走」或「左转」。自动寻路还需要开启「AI 看图执行」。"
+                }
+            };
+            self.game_feedback(context, message.into());
+            return;
         };
+        let enabled = self.control.enabled();
+        if parsed == Order::Stop {
+            self.disable_control("已按指令关闭游戏操作。");
+        }
+        if enabled {
+            self.cancel_agent_answer();
+        }
         self.stop_speech();
         self.interrupt_agent();
         let response = match parsed {
-            Order::Stop => {
-                self.disable_control("已按指令关闭游戏操作。");
-                "已停止，游戏操作已关闭。".to_owned()
-            }
+            Order::Stop => "已停止，游戏操作已关闭。".to_owned(),
             order => match &mut self.control.armed {
                 None => "游戏操作已关闭。请先开始捕捉，在「设置 → 游戏操作」勾选「允许操作游戏」，再发指令。".into(),
                 Some(armed) if armed.window.stop_requested() => {
@@ -396,39 +521,65 @@ impl App {
                 Some(armed) if !armed.window.is_foreground() && !context.input(|i| i.focused) => {
                     "请先切回游戏，再说一次指令。".into()
                 }
-                Some(armed) if order == Order::Goal && armed.model.is_none() => {
-                    "这条指令需要看图模型。请接入模型，勾选「AI 看图执行」后再开启游戏操作。".into()
-                }
-                Some(armed)
-                    if armed.model.is_none()
-                        && order == Order::Interact
-                        && self.control.keys.interact.trim().is_empty() =>
-                {
-                    "请先在游戏按键里设置与目标互动键。".into()
-                }
                 Some(armed) => {
-                    armed.window.cancel_hold();
                     let focused = armed.window.is_foreground();
-                    armed.running = Some(Running::new(
+                    if order == Order::Goal
+                        && let Some(run) = &mut armed.running
+                        && let Some(ai) = &mut run.ai
+                        && let Some(name) = ai.destination_reply(text)
+                    {
+                        ai.set_destination(name);
+                        run.issued = Instant::now();
+                        if !focused {
+                            armed.window.cancel_hold();
+                            run.click = None;
+                            if let Some(session) = &self.session {
+                                session.set_dialog_ocr(false);
+                            }
+                            run.after = None;
+                        } else {
+                            run.after = Some(run.after.unwrap_or(run.issued).max(run.issued));
+                        }
+                        self.control.status = ai.briefing();
+                        if !focused {
+                            self.control.status.push_str("。请在十五秒内切回游戏，关闭聊天框。");
+                        }
+                        self.game_feedback(context, self.control.status.clone());
+                        return;
+                    }
+                    // A new instruction supersedes the old one even when it
+                    // turns out to need an unavailable key or vision consent.
+                    armed.window.cancel_hold();
+                    armed.running = None;
+                    if let Some(session) = &self.session {
+                        session.set_dialog_ocr(false);
+                        session.set_game_ocr(false);
+                    }
+                    let run = Running::new(
                         order,
                         text,
                         &armed.previous,
                         armed.model.is_some(),
                         focused,
-                    ));
-                    if let Some(session) = &self.session {
-                        session.set_dialog_ocr(false);
-                    }
-                    let reply = if !focused {
-                        "请在十五秒内切回游戏，关闭聊天框。".to_owned()
-                    } else if matches!(order, Order::Move(_)) {
-                        // Report the actual key dispatch once, after the next fresh frame.
-                        self.control.status = "已识别移动指令，正在等待新画面。".into();
-                        return true;
-                    } else if armed.model.is_some() {
-                        "收到，我会根据游戏画面逐步执行。".into()
-                    } else {
-                        "收到。".into()
+                        &self.control.keys,
+                    );
+                    let reply = match run {
+                        Err(message) => message.to_owned(),
+                        Ok(mut run) => {
+                            if let Some(ai)=&mut run.ai {
+                                ai.learn(self.control.experience.get(ai.skill()));
+                            }
+                            let mut message = run.ai.as_ref().map(Pilot::briefing).unwrap_or_default();
+                            armed.running = Some(run);
+                            if !focused {
+                                message.push_str(" 请在十五秒内切回游戏，关闭聊天框。");
+                            } else if order != Order::Goal {
+                                // Report only the actual dispatch, after the next fresh frame.
+                                self.control.status = "已识别指令，正在等待新画面。".into();
+                                return;
+                            }
+                            message
+                        }
                     };
                     self.control.status = reply.clone();
                     reply
@@ -436,7 +587,6 @@ impl App {
             },
         };
         self.game_feedback(context, response);
-        true
     }
 
     pub(super) fn poll_control(&mut self, context: &egui::Context) {
@@ -445,28 +595,65 @@ impl App {
         }
         match self
             .control
-            .tick(self.session.as_ref(), self.snapshot.as_deref())
+            .tick(self.session.as_ref(), self.snapshot.as_deref(), context)
         {
             Ok(false) => (),
             Ok(true) => self.game_feedback(context, self.control.status.clone()),
             Err(error) => {
+                if let Some(ai) = self
+                    .control
+                    .armed
+                    .as_ref()
+                    .and_then(|a| a.running.as_ref())
+                    .and_then(|r| r.ai.as_ref())
+                {
+                    ai.count(
+                        self.control.experience.entry(ai.skill()).or_default(),
+                        Status::Failed,
+                    );
+                }
                 let message = format!("{error}，游戏操作已关闭。");
                 self.disable_control(&message);
                 self.game_feedback(context, message);
             }
         }
-        if self
-            .control
-            .armed
-            .as_ref()
-            .and_then(|a| a.running.as_ref())
-            .is_some_and(|r| r.click.as_ref().is_some_and(|click| click.path.is_some()))
-        {
-            context.request_repaint_after(Duration::from_millis(8));
+        if let Some(run) = self.control.armed.as_ref().and_then(|a| a.running.as_ref()) {
+            if run.ai.is_some() {
+                context.request_repaint_after(Duration::from_millis(250));
+            }
+            // The model worker wakes us on completion. Poll faster only
+            // when waiting for a fresh frame or updating a pointer path.
+            if run.click.as_ref().is_some_and(|c| c.path.is_some()) {
+                context.request_repaint_after(Duration::from_millis(8));
+            } else if run.ai.as_ref().is_some_and(Pilot::paused) {
+                context.request_repaint_after(Duration::from_millis(250));
+            } else if !run.ai.as_ref().is_some_and(Pilot::waiting_for_model) {
+                let delay = run
+                    .after
+                    .map(|t| t.saturating_duration_since(Instant::now()))
+                    .unwrap_or(Duration::from_millis(50));
+                context.request_repaint_after(delay.max(Duration::from_millis(20)));
+            }
         }
     }
 
     pub(super) fn game_controls(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            if ui.link("管理 Skill").clicked() {
+                self.settings_tab = super::ui::SettingsTab::Skills;
+            }
+            let n = self.skill_library.active_count();
+            if n > 0 {
+                ui.colored_label(
+                    ACCENT,
+                    format!("已启用 {n} 份自定义策略，命中时正文随画面发给模型"),
+                );
+            } else if self.skill_library.load_error().is_some() {
+                ui.colored_label(ACCENT, "自定义库读取失败，当前只使用内置策略");
+            } else {
+                ui.colored_label(MUTED, "使用内置场景与职业策略");
+            }
+        });
         if self.has_model() {
             let enabled = self.control.armed.is_some();
             ui.horizontal_wrapped(|ui| {
@@ -475,7 +662,7 @@ impl App {
                     egui::Checkbox::new(&mut self.control.use_ai, "AI 看图执行"),
                 )
                 .on_hover_text(
-                    "每步发送游戏窗口截图、玩家指令、配好的技能、进度、上一次完成的目标及最近操作。每条最多 100 次、10 分钟。",
+                    "看图时发送游戏窗口截图、玩家指令、配好的职业与技能、当前场景规则、游戏区域 OCR 读数、验证结果、进度、上一次完成的目标及最近操作。每条最多 100 次、10 分钟。坐飞机会在核对指定站名后花费游戏币。",
                 );
                 if self.control.use_ai {
                     let (name, url) = self.vision_destination();
@@ -491,7 +678,7 @@ impl App {
         } else {
             ui.colored_label(
                 MUTED,
-                "可在本机单步移动和转向。接入看图模型后，还可执行寻路和施法等指令。",
+                "本机支持单步移动、转向、跳跃、切换目标和互动。寻路和施法需要看图模型。",
             );
         }
         ui.horizontal_wrapped(|ui| {
@@ -528,6 +715,36 @@ impl App {
         if !self.control.status.is_empty() {
             ui.colored_label(ACCENT, &self.control.status);
         }
+        if !self.control.experience.is_empty() {
+            ui.collapsing("本次运行的场景验证统计", |ui| {
+                for (name, e) in &self.control.experience {
+                    let total = e.verified + e.failed + e.blocked + e.uncertain;
+                    ui.label(format!(
+                        "{name} · 核实 {}/{} ({:.0}%) · 受阻 {} · 失败 {} · 未确认 {}",
+                        e.verified,
+                        total,
+                        e.verified as f64 * 100.0 / total.max(1) as f64,
+                        e.blocked,
+                        e.failed,
+                        e.uncertain
+                    ));
+                    ui.colored_label(
+                        MUTED,
+                        format!(
+                            "平均 {:.1} 次看图 · {:.1} 秒",
+                            e.decisions as f64 / total.max(1) as f64,
+                            e.elapsed_ms as f64 / 1000.0 / total.max(1) as f64
+                        ),
+                    );
+                }
+                ui.label(
+                    "仅统计已结束的阶段，未核实不计作成功。下次遇到同一场景时会补充核对提示。",
+                );
+                if ui.button("清空场景统计和提示").clicked() {
+                    self.control.experience.clear();
+                }
+            });
+        }
     }
 
     pub(super) fn key_controls(&mut self, ui: &mut egui::Ui) {
@@ -554,6 +771,12 @@ impl App {
                     ui.label("允许的技能槽");
                     ui.add(egui::TextEdit::singleline(&mut keys.slots).margin(egui::Margin::symmetric(8, 6)).desired_width(102.).char_limit(10));
                 });
+                egui::ComboBox::from_label("战斗职业")
+                    .selected_text(if keys.class.is_empty() {"自动识别"} else {&keys.class})
+                    .show_ui(ui,|ui|{
+                        ui.selectable_value(&mut keys.class,String::new(),"自动识别");
+                        for &name in skills::CLASSES {ui.selectable_value(&mut keys.class,name.to_string(),name);}
+                    });
                 ui.label("技能名称（选填，随指令发给看图模型）");
                 ui.add(egui::TextEdit::singleline(&mut keys.spells).margin(egui::Margin::symmetric(8, 6)).desired_width(f32::INFINITY).char_limit(260).hint_text("1=技能名，2=技能名"));
                 ui.label("鼠标轨迹 · Input Motion Profile v1");
@@ -572,6 +795,18 @@ impl App {
             ui.label("请核对游戏内键位。互动、地图和任务日志留空时，AI 不会使用对应按键。");
             ui.label("AI 会看图决定路线、目标和技能。自动操作有账号风险，请确认游戏规则允许。");
         });
+    }
+}
+
+// A fresh, exact-title match can only advance a hand-in. Every resulting
+// click still goes through DialogCheck's two readings and arrival check.
+fn next_hand_in(previous: DialogButton, visible: DialogAction) -> Option<DialogButton> {
+    match (previous, visible) {
+        (DialogButton::Quest, DialogAction::Continue(..)) => Some(DialogButton::Continue),
+        (DialogButton::Quest | DialogButton::Continue, DialogAction::Complete(..)) => {
+            Some(DialogButton::Complete)
+        }
+        _ => None,
     }
 }
 
@@ -597,18 +832,37 @@ impl Control {
     }
 
     // One synchronous, guarded dispatch per UI update at most.
-    fn tick(&mut self, session: Option<&Session>, frame: Option<&Snapshot>) -> Result<bool> {
+    fn tick(
+        &mut self,
+        session: Option<&Session>,
+        frame: Option<&Snapshot>,
+        context: &egui::Context,
+    ) -> Result<bool> {
         let Some(armed) = &mut self.armed else {
             return Ok(false);
         };
         ensure!(!armed.window.stop_requested(), "已急停");
         let session = session.context("捕捉已停止")?;
         ensure!(armed.id == session.window_id(), "捕捉窗口已变化");
-        let (video, size) = current(session)?;
+        let captured = current(session)?;
+        let video = captured.video.clone();
+        let size = captured.original.dimensions();
         let Some(run) = &mut armed.running else {
             return Ok(false);
         };
         let now = Instant::now();
+        if run.ai.as_ref().is_some_and(Pilot::paused) {
+            ensure!(
+                armed.window.is_foreground() || context.input(|i| i.focused),
+                "已切出游戏"
+            );
+            ensure!(
+                run.after
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(60)),
+                "等待目的站名超时"
+            );
+            return Ok(false);
+        }
         if run.after.is_none() {
             ensure!(
                 now.duration_since(run.issued) < Duration::from_secs(15),
@@ -620,6 +874,12 @@ impl Control {
             run.after = Some(now);
         }
         ensure!(armed.window.is_foreground(), "已切出游戏");
+        if let Some(ai) = &mut run.ai {
+            session.set_game_ocr(true);
+            for (time, sample) in session.game_observations() {
+                ai.observe(time, sample);
+            }
+        }
         if armed.window.holding() || run.after.is_some_and(|after| video.time <= after) {
             return Ok(false);
         }
@@ -628,64 +888,106 @@ impl Control {
             self.status = if let Order::Move(direction) = run.order {
                 move_once(direction, |key, duration| armed.window.hold(key, duration))?
             } else {
-                let key = match run.order {
-                    Order::Jump => "Space",
-                    Order::NextTarget => &self.keys.find,
-                    Order::Interact => &self.keys.interact,
+                let (label, key) = match run.order {
+                    Order::Jump => ("跳跃", "Space"),
+                    Order::NextTarget => ("切换目标", self.keys.find.trim()),
+                    Order::Interact => ("互动", self.keys.interact.trim()),
                     _ => anyhow::bail!("该指令需要授权 AI 看图执行"),
                 };
-                armed.window.send(Action::Key(key.trim()))?;
-                "已发送按键。".into()
+                armed.window.send(Action::Key(key))?;
+                format!("已发送{label}按键 {key}。")
             };
             armed.running = None;
             return Ok(true);
         };
+        let terminal = ai.terminal();
+        if terminal.is_some() {
+            run.click = None;
+            run.follow_until = None;
+            session.set_dialog_ocr(false);
+        }
         if let Some(click) = &mut run.click {
-            if !click.tick(&armed.window, &armed.profile, &video, size, frame)? {
+            ai.validate(&click.decision.action)?;
+            if !click.tick(&armed.window, &armed.profile, &captured, frame)? {
                 return Ok(false);
             }
             let click = run.click.take().expect("completed click");
             if let Proposal::Dialog { title, button } = &click.decision.action {
                 run.last_dialog = Some((title.clone(), *button));
-                session.set_dialog_ocr(false);
+                if ai.turning_in() && matches!(button, DialogButton::Quest | DialogButton::Continue)
+                {
+                    run.follow_until = Some(Instant::now() + Duration::from_secs(2));
+                }
+            }
+            if matches!(click.aim, Aim::Dialog(_)) {
+                session.set_dialog_ocr(run.follow_until.is_some());
             }
             ai.record(click.decision);
             self.status = ai.status();
-            run.after = Some(Instant::now() + Duration::from_millis(350));
+            run.after = Some(Instant::now() + Duration::from_millis(150));
             return Ok(false);
         }
         let model = armed.model.as_ref().context("看图授权已过期")?;
-        let Some(decision) = ai.propose(model, armed.id, &video, size)? else {
+        let mut follow = None;
+        if let Some(until) = run.follow_until {
+            if now < until {
+                let next = run.last_dialog.as_ref().and_then(|(title, button)| {
+                    let f = frame.filter(|f| f.frame_size == size && Some(f.time) > run.after)?;
+                    let visible = f.dialog.as_ref()?.action(title)?;
+                    let button = next_hand_in(*button, visible)?;
+                    Some(Decision {
+                        action: Proposal::Dialog {
+                            title: title.clone(),
+                            button,
+                        },
+                        progress: String::new(),
+                    })
+                });
+                if next.is_none() {
+                    return Ok(false);
+                }
+                follow = next;
+            } else {
+                session.set_dialog_ocr(false);
+            }
+            run.follow_until = None;
+        }
+        let decision = if let Some(d) = terminal.or(follow) {
+            ai.validate(&d.action)?;
+            d
+        } else if let Some(d) = ai.propose(model, armed.id, &video, size, context)? {
+            d
+        } else {
             self.status = ai.status();
             return Ok(false);
         };
-        let mut delay = Duration::from_millis(350);
+        let mut delay = Duration::from_millis(150);
         match &decision.action {
             Proposal::Move { key, ms } => {
                 let duration = Duration::from_millis(*ms);
                 armed.window.hold(key, duration)?;
-                delay += duration;
+                // Observe the first fresh frame after the key has been
+                // released and the camera has had time to settle.
+                delay = duration + Duration::from_millis(60);
             }
             Proposal::Cast { slot } => armed.window.send(Action::Key(&(slot % 10).to_string()))?,
             Proposal::Jump => armed.window.send(Action::Key("Space"))?,
-            Proposal::Target => armed.window.send(Action::Key(self.keys.find.trim()))?,
+            Proposal::Target => {
+                armed.window.send(Action::Key(self.keys.find.trim()))?;
+                delay = Duration::from_millis(80);
+            }
             Proposal::Attack => armed.window.send(Action::Key(self.keys.attack.trim()))?,
             Proposal::Interact => armed.window.send(Action::Key(self.keys.interact.trim()))?,
             Proposal::Map => armed.window.send(Action::Key(self.keys.map.trim()))?,
             Proposal::Journal => armed.window.send(Action::Key(self.keys.journal.trim()))?,
-            Proposal::Point { x, y } => {
+            Proposal::Point { x, y } | Proposal::Npc { x, y } => {
                 self.status = "正在移向场景目标，点击前将复核画面".into();
                 let aim = Aim::Scene {
                     original: video,
                     size,
                     point: (*x, *y),
                 };
-                run.click = Some(Click {
-                    decision,
-                    aim,
-                    path: None,
-                    arrived: None,
-                });
+                run.click = Some(Click::new(decision, aim));
                 return Ok(false);
             }
             Proposal::Dialog { title, button } => {
@@ -698,22 +1000,56 @@ impl Control {
                 self.status = format!("正在核对任务「{title}」与面板按钮");
                 session.set_dialog_ocr(true);
                 let aim = Aim::Dialog(DialogCheck::new(title.clone(), *button, Instant::now()));
-                run.click = Some(Click {
-                    decision,
-                    aim,
-                    path: None,
-                    arrived: None,
-                });
+                run.click = Some(Click::new(decision, aim));
                 return Ok(false);
             }
+            Proposal::FlightService => {
+                self.status = "正在核对飞行管理员的搭乘选项".into();
+                session.set_dialog_ocr(true);
+                let aim = Aim::Dialog(DialogCheck::flight_service(now));
+                run.click = Some(Click::new(decision, aim));
+                return Ok(false);
+            }
+            Proposal::FlightReady => {
+                ai.record(decision);
+                run.after = Some(now);
+                self.status =
+                    "航线图已打开，要飞到哪个站？请在一分钟内说站名，搭乘会花费游戏币。".into();
+                return Ok(true);
+            }
+            Proposal::Flight { destination, x, y } => {
+                self.status = format!("正在悬停核对「{destination}」，站名一致才会点击");
+                let aim = Aim::Flight(Boarding::new(captured, (*x, *y), destination.clone()));
+                run.click = Some(Click::new(decision, aim));
+                return Ok(false);
+            }
+            Proposal::Airborne => delay = Duration::from_secs(5),
             Proposal::Wait => delay = Duration::from_millis(700),
             Proposal::Done { reason } => {
-                armed.previous = ai.completion(&decision.progress, reason);
-                self.status = format!("AI 判断已完成 · {reason}");
+                let status = ai.outcome();
+                ai.count(self.experience.entry(ai.skill()).or_default(), status);
+                if ai.advance(reason) {
+                    ai.learn(self.experience.get(ai.skill()));
+                    run.last_dialog = None;
+                    self.status = ai.briefing();
+                    run.after = Some(Instant::now());
+                    return Ok(true);
+                }
+                if status == Status::Verified {
+                    armed.previous = ai.completion(&decision.progress, reason);
+                    self.status = format!("本机已核实 · {reason}");
+                } else {
+                    self.status = format!("AI 报告结果，本机未能核实，已停下 · {reason}");
+                }
+                session.set_game_ocr(false);
+                session.set_dialog_ocr(false);
                 armed.running = None;
                 return Ok(true);
             }
             Proposal::Stop { reason } => {
+                ai.count(self.experience.entry(ai.skill()).or_default(), ai.outcome());
+                session.set_game_ocr(false);
+                session.set_dialog_ocr(false);
                 self.status = format!("AI 已停下 · {reason}");
                 armed.running = None;
                 return Ok(true);
@@ -742,7 +1078,7 @@ mod tests {
         ] {
             for vision in [true, false] {
                 let order = orders::parse(text).unwrap();
-                let run = Running::new(order, text, "", vision, true);
+                let run = Running::new(order, text, "", vision, true, &Keys::default()).unwrap();
                 assert!(run.ai.is_none() && run.after == Some(run.issued));
                 let Order::Move(direction) = run.order else {
                     panic!("{text}")
@@ -758,9 +1094,40 @@ mod tests {
             }
         }
         let text = "控制人物往前走到路口再左转";
-        let run = Running::new(orders::parse(text).unwrap(), text, "", true, false);
+        let run = Running::new(
+            orders::parse(text).unwrap(),
+            text,
+            "",
+            true,
+            false,
+            &Keys::default(),
+        )
+        .unwrap();
         assert!(run.ai.is_some() && run.after.is_none());
         assert!(move_once(Direction::Forward, |_, _| anyhow::bail!("已急停")).is_err());
+    }
+
+    #[test]
+    fn only_goals_use_vision_and_missing_permissions_never_create_a_run() {
+        let keys = Keys {
+            interact: "F".into(),
+            ..Keys::default()
+        };
+        let plan = |text, vision, keys: &Keys| {
+            Running::new(orders::parse(text).unwrap(), text, "", vision, true, keys)
+        };
+        for vision in [true, false] {
+            for text in ["快点往前走", "跳一下", "切换目标", "与目标互动"] {
+                let run = plan(text, vision, &keys).unwrap();
+                assert!(run.ai.is_none() && run.after == Some(run.issued), "{text}");
+            }
+            assert!(plan("与目标互动", vision, &Keys::default()).is_err());
+            assert!(plan("快停下", vision, &keys).is_err());
+        }
+        let goal = "OK已经可以了，快去找尸体。";
+        assert!(plan(goal, false, &keys).is_err());
+        let ai = plan(goal, true, &keys).unwrap().ai.unwrap();
+        assert!(ai.completion("", "").starts_with(goal));
     }
 
     #[test]
@@ -801,14 +1168,46 @@ mod tests {
     }
 
     #[test]
+    fn local_dialog_chain_can_only_advance_a_hand_in() {
+        use DialogButton::*;
+        assert_eq!(
+            next_hand_in(Quest, DialogAction::Continue(1, 2)),
+            Some(Continue)
+        );
+        for last in [Quest, Continue] {
+            assert_eq!(
+                next_hand_in(last, DialogAction::Complete(1, 2)),
+                Some(Complete)
+            );
+        }
+        for last in [Quest, Accept, Continue, Complete] {
+            for blocked in [
+                DialogAction::Accept(1, 2),
+                DialogAction::Quest(1, 2),
+                DialogAction::ChooseReward,
+            ] {
+                assert_eq!(next_hand_in(last, blocked), None);
+            }
+        }
+        assert_eq!(next_hand_in(Continue, DialogAction::Continue(1, 2)), None);
+        assert_eq!(next_hand_in(Complete, DialogAction::Complete(1, 2)), None);
+    }
+
+    #[test]
     fn game_orders_while_disarmed_are_not_queued_or_sent_to_chat() {
         let context = egui::Context::default();
         let mut app = App::new();
         app.speech = false;
         assert!(app.control.armed.is_none() && !app.control.use_ai);
         for text in [
+            "OK已经可以了，快去找尸体。",
+            "你可以替我移动。",
             "帮我护送走在前面的商人过桥",
             "回去交任务",
+            "去附近杀怪",
+            "去叫交任务",
+            "去坐飞机",
+            "先杀怪再去交任务，最后坐飞机去湖畔镇",
             "向左转",
             "施放火球术",
             "停止操作",
@@ -818,7 +1217,7 @@ mod tests {
             assert!(app.history.is_empty() && app.request_id == 0);
             assert!(app.captions.last().unwrap().1.contains("已关闭"));
         }
-        assert!(!app.game_command(&context, "开启游戏操作"));
+        assert!(app.game_request("开启游戏操作").is_none());
         assert!(app.enable_control().is_err());
         assert!(app.control.armed.is_none());
         app.control.use_ai = true;

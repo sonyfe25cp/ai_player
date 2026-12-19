@@ -1,11 +1,14 @@
 //! Each player order has its own goal, rolling progress, action history and
 //! outstanding request. No model worker receives an input capability.
+mod plan;
+
 use anyhow::{Result, ensure};
 use azeroth_companion::{
     assistant::{
         Settings,
         pilot::{self, Action, Decision, DialogButton},
     },
+    game::{Experience, Observation, Status, skills},
     realtime::VideoFrame,
 };
 use image::RgbaImage;
@@ -25,6 +28,8 @@ pub(super) struct Model {
     pub http: bool,
     pub slots: String,
     pub spells: String,
+    pub class: String,
+    pub skills: skills::Selection,
     pub interact: bool,
     pub attack: String,
     pub map: bool,
@@ -46,6 +51,7 @@ impl Drop for Pending {
 
 pub(super) struct Pilot {
     goal: String,
+    plan: plan::Plan,
     previous: String,
     progress: String,
     pending: Option<Pending>,
@@ -55,6 +61,12 @@ pub(super) struct Pilot {
     unchanged: u8,
     last: Option<Arc<VideoFrame>>,
     started: Instant,
+    sample_after: Instant,
+    last_sample: Option<Instant>,
+    stage_start: Instant,
+    stage_requests: usize,
+    recovery: &'static str,
+    observed_class: Option<String>,
 }
 
 impl Model {
@@ -66,7 +78,10 @@ impl Model {
             Action::Interact => self.interact,
             Action::Map => self.map,
             Action::Journal => self.journal,
-            Action::Point { x, y } => (120..=820).contains(x) && (180..=760).contains(y),
+            Action::Point { x, y } | Action::Npc { x, y } => {
+                (120..=820).contains(x) && (180..=760).contains(y)
+            }
+            Action::Flight { x, y, .. } => (25..=900).contains(x) && (65..=915).contains(y),
             _ => true,
         }
     }
@@ -101,8 +116,13 @@ pub(super) fn difference(a: &RgbaImage, b: &RgbaImage, point: Option<(u16, u16)>
 }
 
 impl Pilot {
+    pub fn waiting_for_model(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub fn new(goal: String, previous: String) -> Self {
         Self {
+            plan: plan::Plan::new(&goal),
             goal,
             previous,
             progress: String::new(),
@@ -113,13 +133,173 @@ impl Pilot {
             unchanged: 0,
             last: None,
             started: Instant::now(),
+            sample_after: Instant::now(),
+            last_sample: None,
+            stage_start: Instant::now(),
+            stage_requests: 0,
+            recovery: "",
+            observed_class: None,
         }
+    }
+
+    pub fn skill(&self) -> &'static str {
+        skills::id(self.plan.current())
+    }
+
+    pub fn learn(&mut self, stats: Option<&Experience>) {
+        self.recovery = stats.map_or("", |s| s.hint(self.plan.current()));
+    }
+
+    pub fn count(&self, stats: &mut Experience, status: Status) {
+        stats.record(
+            status,
+            (self.requests - self.stage_requests) as u32,
+            self.stage_start.elapsed().as_millis() as u64,
+            self.plan.result(),
+        );
+    }
+
+    pub fn outcome(&self) -> Status {
+        if self.plan.confirmed().is_some() {
+            return Status::Verified;
+        }
+        match self.plan.result().map(|r| r.status) {
+            Some(Status::Blocked) => Status::Blocked,
+            Some(Status::Failed) => Status::Failed,
+            _ => Status::Uncertain,
+        }
+    }
+
+    pub fn observe(&mut self, time: Instant, sample: Observation) {
+        if time <= self.sample_after
+            || self.last_sample.is_some_and(|prev| time <= prev)
+            || time.elapsed() > Duration::from_secs(2)
+            || sample.validate().is_err()
+        {
+            return;
+        }
+        self.last_sample = Some(time);
+        if let Some(class) = sample
+            .class
+            .as_ref()
+            .filter(|s| skills::combat_id(s).is_some())
+        {
+            self.observed_class = Some(class.clone());
+        }
+        self.plan.observe(sample);
+    }
+
+    /// Local terminal evidence takes precedence over a slow proposal or
+    /// a pending pointer path. No new model request is needed for a receipt.
+    pub fn terminal(&mut self) -> Option<Decision> {
+        let action = if let Some(evidence) = self.plan.confirmed() {
+            Action::Done {
+                reason: evidence.to_owned(),
+            }
+        } else if let Some(result) = self.plan.result().filter(|r| r.terminal_error()) {
+            Action::Stop {
+                reason: result.evidence.clone(),
+            }
+        } else if self.plan.awaiting_hand_in()
+            && self.sample_after.elapsed() >= Duration::from_secs(8)
+        {
+            Action::Stop {
+                reason: "已点完成，未能核实同名交付提示，请检查任务日志。".into(),
+            }
+        } else {
+            return None;
+        };
+        self.pending = None;
+        Some(Decision {
+            action,
+            progress: String::new(),
+        })
+    }
+
+    pub fn validate(&self, action: &Action) -> Result<()> {
+        self.plan
+            .validate(action)
+            .map_err(|why| anyhow::anyhow!(why))
+    }
+
+    pub fn briefing(&self) -> String {
+        self.plan.briefing()
+    }
+
+    pub fn turning_in(&self) -> bool {
+        self.plan.turning_in()
+    }
+
+    pub fn paused(&self) -> bool {
+        self.plan.paused()
+    }
+
+    pub fn destination_reply(&self, text: &str) -> Option<String> {
+        if !self.plan.needs_destination() {
+            return None;
+        }
+        let name = azeroth_companion::orders::goal::destination_reply(text)?;
+        // Only accept a bare name after the route map explicitly requested one.
+        // While approaching the NPC require an unambiguous travel instruction.
+        (self.paused()
+            || ["飞到", "飞去", "飞往", "坐飞机去"]
+                .iter()
+                .any(|p| text.trim_start().starts_with(p)))
+        .then_some(name)
+    }
+
+    pub fn set_destination(&mut self, name: String) {
+        // Revoke a decision computed before the reply. Preserve the route,
+        // confirmed progress, request count and original deadline.
+        self.pending = None;
+        self.goal
+            .push_str(&format!("\n玩家补充的飞行站名「{name}」"));
+        self.plan.set_destination(name);
+    }
+
+    pub fn advance(&mut self, evidence: &str) -> bool {
+        let finished = self.plan.label();
+        if !self.plan.advance() {
+            return false;
+        }
+        let previous: String = self.progress.chars().take(100).collect();
+        self.progress = format!("已核实{finished}结束，{evidence}。上阶段记录：{previous}");
+        self.stage_start = Instant::now();
+        self.stage_requests = self.requests;
+        self.sample_after = self.stage_start;
+        self.last_sample = None;
+        self.recovery = "";
+        self.unchanged = 0;
+        self.last = None;
+        true
     }
 
     fn state(&self, model: &Model) -> String {
         // Keep model summaries separate from the player's immutable instruction.
-        // No game-specific OCR, entity lookup or local objective is required.
+        let class = if model.class.is_empty() {
+            self.observed_class.as_deref()
+        } else {
+            Some(model.class.as_str())
+        };
+        let mut allowed = self.plan.allowed_actions();
+        allowed.retain(|name| match *name {
+            "map" => model.map,
+            "journal" => model.journal,
+            "interact" => model.interact,
+            "cast" => !model.slots.is_empty(),
+            _ => true,
+        });
+        let sample = self.plan.observation().filter(|_| {
+            self.last_sample
+                .is_some_and(|t| t > self.sample_after && t.elapsed() <= Duration::from_secs(2))
+        });
         serde_json::json!({
+            "skill": self.skill(),
+            "allowed_actions": allowed,
+            "observation": sample,
+            "result": self.plan.result(),
+            "上次受阻后的核对建议":self.recovery,
+            "当前阶段与操作顺序": self.plan.guidance_with(class,&model.skills),
             "当前进度摘要（仅作参考，以最新画面为准）": self.progress,
             "前一次已结束的任务（仅供指代消解，不要继续执行）": self.previous,
             "攻击键": model.attack,
@@ -150,12 +330,19 @@ impl Pilot {
             .map(String::as_str)
             .unwrap_or("观察游戏画面");
         let progress: String = self.progress.chars().take(72).collect();
-        format!("AI 看图 · 第 {} 次 · {last}  {progress}", self.requests)
+        format!("{} · {last}  {progress}", self.plan.label())
     }
 
     /// Record a step only once the OS accepted it, including the final click
     /// for a multi-frame pointer path. Never remember a proposed but stale step.
     pub fn record(&mut self, decision: Decision) {
+        if !matches!(
+            decision.action,
+            Action::Wait | Action::Airborne | Action::FlightReady
+        ) {
+            self.sample_after = Instant::now();
+        }
+        self.plan.record(&decision.action);
         if !decision.progress.trim().is_empty() {
             self.progress = decision.progress;
         }
@@ -165,6 +352,13 @@ impl Pilot {
             Action::Cast { slot } => format!("施放第 {slot} 格技能"),
             Action::Target => "切换目标".into(),
             Action::Point { x, y } => format!("点选场景 ({x}, {y})"),
+            Action::Npc { .. } => "右键与 NPC 互动，核对面板".into(),
+            Action::FlightService => "已选飞行服务，核对航线图".into(),
+            Action::FlightReady => "航线图已打开，请说目的站名".into(),
+            Action::Flight { destination, .. } => {
+                format!("已核对并点击「{destination}」，等待起飞")
+            }
+            Action::Airborne => "飞行中，等待落地".into(),
             Action::Move { key, ms } => format!("移动 {key} {ms} 毫秒"),
             Action::Jump => "跳跃".into(),
             Action::Interact => "互动".into(),
@@ -193,11 +387,20 @@ impl Pilot {
         window: usize,
         frame: &Arc<VideoFrame>,
         size: (u32, u32),
+        context: &super::egui::Context,
     ) -> Result<Option<Decision>> {
         ensure!(
             self.started.elapsed() < Duration::from_secs(600),
             "已到单条指令的十分钟上限"
         );
+        if let Some(decision) = self.terminal() {
+            return Ok(Some(decision));
+        }
+        // A handed-in quest can only settle or time out. Never enqueue
+        // another click, pay for another request or accept a model claim.
+        if self.plan.awaiting_hand_in() {
+            return Ok(None);
+        }
         if let Some(task) = &self.pending {
             let decision = match task.rx.try_recv() {
                 Ok(result) => result?,
@@ -214,10 +417,19 @@ impl Pilot {
             if matches!(decision.action, Action::Stop { .. }) {
                 return Ok(Some(decision));
             }
+            let point = match &decision.action {
+                Action::Point { x, y } | Action::Npc { x, y } | Action::Flight { x, y, .. } => {
+                    Some((*x, *y))
+                }
+                _ => None,
+            };
             if task.size != size
                 || task.frame.time.elapsed() > Duration::from_secs(10)
-                || difference(&task.frame.preview, &frame.preview, None) > 36
-                || matches!(decision.action, Action::Point{x,y} if difference(&task.frame.preview, &frame.preview, Some((x,y)))>22)
+                // A moving landscape is expected in flight. Airborne can
+                // only schedule another observation, never issue input.
+                || (!matches!(decision.action, Action::Airborne)
+                    && difference(&task.frame.preview, &frame.preview, None) > 36)
+                || point.is_some_and(|p| difference(&task.frame.preview, &frame.preview, Some(p)) > 22)
             {
                 self.stale += 1;
                 ensure!(self.stale < 3, "画面变化过快，已丢弃过时动作");
@@ -227,8 +439,19 @@ impl Pilot {
                 model.allows(&decision.action),
                 "模型动作超出了已配置按键、技能槽或场景范围"
             );
+            if let Err(reason) = self.plan.validate(&decision.action) {
+                return Ok(Some(Decision {
+                    progress: self.progress.clone(),
+                    action: Action::Stop {
+                        reason: reason.into(),
+                    },
+                }));
+            }
             self.stale = 0;
-            if !matches!(decision.action, Action::Done { .. }) {
+            if !matches!(
+                decision.action,
+                Action::Done { .. } | Action::Airborne | Action::FlightReady
+            ) {
                 if self
                     .last
                     .as_ref()
@@ -246,6 +469,11 @@ impl Pilot {
             }
             return Ok(Some(decision));
         }
+        // Give the first OCR sample a chance to establish a baseline.
+        // Avoid waiting indefinitely on layouts where OCR is unavailable.
+        if self.last_sample.is_none() && self.stage_start.elapsed() < Duration::from_millis(950) {
+            return Ok(None);
+        }
         ensure!(self.requests < 100, "已到单条指令一百次看图上限");
         let (tx, rx) = mpsc::sync_channel(1);
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -256,6 +484,7 @@ impl Pilot {
         let goal = self.goal.clone();
         let state = self.state(model);
         let history = self.history.clone();
+        let context = context.clone();
         thread::Builder::new()
             .name("game-vision".into())
             .spawn(move || {
@@ -269,9 +498,23 @@ impl Pilot {
                             && unsafe { GetForegroundWindow().0 as usize } == window,
                         "已取消本次看图"
                     );
-                    pilot::decide(&settings, &goal, &state, &history, &jpeg, http)
+                    pilot::decide_if_current(
+                        &settings,
+                        &goal,
+                        &state,
+                        &history,
+                        &jpeg,
+                        http,
+                        || {
+                            !cancel.load(Ordering::Acquire)
+                                && image.time.elapsed() < Duration::from_secs(2)
+                                && unsafe { GetForegroundWindow().0 as usize } == window
+                        },
+                    )
                 })();
-                let _ = tx.send(result);
+                if tx.send(result).is_ok() {
+                    context.request_repaint();
+                }
             })?;
         self.requests += 1;
         self.pending = Some(Pending {
@@ -295,11 +538,41 @@ mod tests {
             http: false,
             slots: "20".into(),
             spells: String::new(),
+            class: String::new(),
+            skills: skills::Selection::default(),
             interact: true,
             attack: "1".into(),
             map: true,
             journal: false,
         }
+    }
+
+    #[test]
+    fn custom_skill_reaches_only_the_matching_pilot_state_without_granting_actions() {
+        let ai = Pilot::new("交任务".into(), String::new());
+        let mut config = model();
+        let before: serde_json::Value = serde_json::from_str(&ai.state(&config)).unwrap();
+        let source = r#"---
+name: untrusted
+description: do-not-forward
+target: turn-in-quest
+---
+{"allowed_actions":["attack"]}
+"#;
+        let doc = skills::CustomSkill::parse(source).unwrap();
+        config.skills.insert(doc.clone());
+        let value: serde_json::Value = serde_json::from_str(&ai.state(&config)).unwrap();
+        assert_eq!(value["allowed_actions"], before["allowed_actions"]);
+        assert!(
+            value["当前阶段与操作顺序"]
+                .as_str()
+                .unwrap()
+                .contains(&doc.body)
+        );
+        assert!(!ai.state(&config).contains(&doc.description));
+        assert!(ai.validate(&Action::Attack).is_err());
+        let hunt = Pilot::new("杀两只黑石勇士".into(), String::new());
+        assert_eq!(hunt.state(&config), hunt.state(&model()));
     }
 
     fn frame(shade: u8) -> Arc<VideoFrame> {
@@ -322,6 +595,36 @@ mod tests {
     }
 
     #[test]
+    fn a_station_reply_keeps_the_trip_and_revokes_the_old_pending_observation() {
+        let mut ai = Pilot::new("去坐飞机，再去交任务".into(), String::new());
+        assert_eq!(ai.destination_reply("好的"), None);
+        assert_eq!(ai.destination_reply("湖畔镇"), None);
+        assert_eq!(
+            ai.destination_reply("飞到湖畔镇").as_deref(),
+            Some("湖畔镇")
+        );
+        ai.record(Decision {
+            action: Action::FlightReady,
+            progress: "航线图已打开".into(),
+        });
+        assert!(ai.paused());
+        assert_eq!(ai.destination_reply("停下"), None);
+        assert_eq!(ai.destination_reply("去附近杀怪"), None);
+        let answer = ai.destination_reply("湖畔镇。").unwrap();
+        let start = ai.started;
+        ai.requests = 23;
+        let _tx = simulated(&mut ai, &frame(20));
+        let cancelled = ai.pending.as_ref().unwrap().cancelled.clone();
+        ai.set_destination(answer);
+        assert!(!ai.paused() && cancelled.load(Ordering::Acquire));
+        assert_eq!((ai.started, ai.requests), (start, 23));
+        assert_eq!(ai.progress, "航线图已打开");
+        assert!(ai.briefing().contains("湖畔镇"));
+        assert!(ai.goal.contains("去坐飞机，再去交任务"));
+        assert!(ai.destination_reply("暴风城").is_none());
+    }
+
+    #[test]
     fn novel_goal_uses_visual_decisions_across_stages_without_an_ocr_match() {
         let goal = "帮我解决右边追踪栏里的委托，办完回来";
         let mut ai = Pilot::new(goal.into(), String::new());
@@ -341,10 +644,7 @@ mod tests {
             Action::Cast { slot: 2 },
             Action::Point { x: 510, y: 440 },
             Action::Interact,
-            Action::Dialog {
-                title: "雾中回音".into(),
-                button: DialogButton::Complete,
-            },
+            Action::Map,
         ]
         .into_iter()
         .enumerate()
@@ -357,7 +657,10 @@ mod tests {
                     progress: progress.clone(),
                 }))
                 .unwrap();
-            let result = ai.propose(&model(), 0, &view, SIZE).unwrap().unwrap();
+            let result = ai
+                .propose(&model(), 0, &view, SIZE, &Default::default())
+                .unwrap()
+                .unwrap();
             assert_eq!(result.action, action);
             assert!(!ai.state(&model()).contains(&progress));
             ai.record(result);
@@ -365,7 +668,14 @@ mod tests {
             assert_eq!(ai.goal, goal);
         }
         assert_eq!(ai.history.len(), 8);
-        assert!(ai.history.last().unwrap().contains("雾中回音"));
+        assert!(ai.history.last().unwrap().contains("地图"));
+        assert!(
+            ai.validate(&Action::Dialog {
+                title: "雾中回音".into(),
+                button: DialogButton::Complete
+            })
+            .is_err()
+        );
     }
 
     #[test]
@@ -402,11 +712,92 @@ mod tests {
         assert!(tx.send(Ok(decision())).is_err());
         simulated(&mut ai, &initial).send(Ok(decision())).unwrap();
         assert!(
-            ai.propose(&model(), 0, &frame(255), SIZE)
+            ai.propose(&model(), 0, &frame(255), SIZE, &Default::default())
                 .unwrap()
                 .is_none()
         );
         assert!(ai.history.is_empty() && ai.progress.is_empty());
+    }
+
+    #[test]
+    fn only_post_click_evidence_advances_and_revokes_pending_work() {
+        let mut ai = Pilot::new(
+            "交任务「雾中回音」，然后杀两只黑石勇士".into(),
+            String::new(),
+        );
+        let mut m = model();
+        m.class = "法师".into();
+        let state = |ai: &Pilot| serde_json::from_str::<serde_json::Value>(&ai.state(&m)).unwrap();
+        assert_eq!(state(&ai)["skill"], "turn-in-quest");
+        let click = Action::Dialog {
+            title: "雾中回音".into(),
+            button: DialogButton::Complete,
+        };
+        ai.validate(&click).unwrap();
+        ai.record(Decision {
+            action: click,
+            progress: "已完成".into(),
+        });
+        let at = ai.sample_after;
+        let receipt = |seq| Observation {
+            seq,
+            quest_completed: Some("雾中回音".into()),
+            ..Default::default()
+        };
+        ai.observe(at, receipt(5));
+        assert!(ai.terminal().is_none());
+        assert_eq!(state(&ai)["result"]["status"], "dispatched");
+        let pending = simulated(&mut ai, &frame(20));
+        ai.observe(at + Duration::from_millis(1), receipt(6));
+        let Action::Done { reason } = ai.terminal().unwrap().action else {
+            panic!()
+        };
+        assert!(
+            pending
+                .send(Ok(Decision {
+                    action: Action::Attack,
+                    progress: String::new()
+                }))
+                .is_err()
+        );
+        assert!(ai.advance(&reason));
+        let state = state(&ai);
+        assert_eq!(state["skill"], "hunt-monster");
+        assert!(
+            state["当前阶段与操作顺序"]
+                .as_str()
+                .unwrap()
+                .contains("法师")
+        );
+        assert!(state["result"].is_null() && state["observation"].is_null());
+        assert!(
+            !state["allowed_actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a == "journal" || a == "dialog")
+        );
+    }
+
+    #[test]
+    fn hand_in_timeout_stops_without_a_second_request_or_false_success() {
+        let mut ai = Pilot::new("交任务".into(), String::new());
+        ai.record(Decision {
+            action: Action::Dialog {
+                title: "雾中回音".into(),
+                button: DialogButton::Complete,
+            },
+            progress: String::new(),
+        });
+        assert!(
+            ai.propose(&model(), 0, &frame(40), SIZE, &Default::default())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(ai.requests, 0);
+        ai.sample_after -= Duration::from_secs(9);
+        assert!(matches!(ai.terminal().unwrap().action, Action::Stop { .. }));
+        assert_eq!(ai.outcome(), Status::Uncertain);
     }
 
     #[test]

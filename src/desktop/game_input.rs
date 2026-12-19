@@ -54,6 +54,13 @@ pub(super) enum Action<'a> {
         width: u32,
         height: u32,
     },
+    /// Interact with a verified scene NPC at the current cursor position.
+    RightClick {
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    },
 }
 
 pub(super) struct GameWindow {
@@ -274,12 +281,18 @@ impl GameWindow {
                 y,
                 width,
                 height,
+            }
+            | Action::RightClick {
+                x,
+                y,
+                width,
+                height,
             } => {
                 let bounds = frame_bounds(hwnd, width, height)?;
                 check_position(hwnd, frame_point(bounds, x, y)?)?;
                 let current = frame_pixel(bounds, cursor_position(hwnd)?)?;
                 ensure!(on_target(current, (x, y)), "鼠标已偏离目标，未点击");
-                &click_events()
+                &click_events(matches!(action, Action::RightClick { .. }))
             }
         };
         ensure!(
@@ -437,8 +450,13 @@ fn move_events(dx: i32, dy: i32) -> [INPUT; 1] {
     )]
 }
 
-fn click_events() -> [INPUT; 2] {
-    [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP].map(|flags| mouse_input(0, 0, flags))
+fn click_events(right: bool) -> [INPUT; 2] {
+    let flags = if right {
+        [MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP]
+    } else {
+        [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP]
+    };
+    flags.map(|flags| mouse_input(0, 0, flags))
 }
 
 fn send_batch(batch: &[INPUT]) -> u32 {
@@ -722,10 +740,24 @@ mod tests {
         for cursor in [(8, 20), (10, 22), (12, 21)] {
             assert!(!on_target(cursor, (10, 20)));
         }
-        let click = click_events();
-        unsafe {
-            assert_eq!(click[0].Anonymous.mi.dwFlags, MOUSEEVENTF_LEFTDOWN);
-            assert_eq!(click[1].Anonymous.mi.dwFlags, MOUSEEVENTF_LEFTUP);
+        for (right, expected) in [
+            (false, [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP]),
+            (true, [MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP]),
+        ] {
+            let mut calls = 0;
+            send_events(&click_events(right), |batch| {
+                calls += 1;
+                assert_eq!(batch.len(), 2);
+                for (event, flags) in batch.iter().zip(expected) {
+                    assert_eq!(event.r#type, INPUT_MOUSE);
+                    let mouse = unsafe { event.Anonymous.mi };
+                    assert_eq!((mouse.dx, mouse.dy, mouse.mouseData), (0, 0, 0));
+                    assert_eq!(mouse.dwFlags, flags);
+                }
+                2
+            })
+            .unwrap();
+            assert_eq!(calls, 1);
         }
     }
 
@@ -733,7 +765,8 @@ mod tests {
     fn input_is_batched_and_only_missing_release_is_retried() {
         let keys = key_events(VK_UP);
         let movement = move_events(123, 456);
-        let click = click_events();
+        let click = click_events(false);
+        let right_click = click_events(true);
         unsafe {
             assert_eq!(keys[0].Anonymous.ki.dwFlags, KEYEVENTF_EXTENDEDKEY);
             assert!(keys[1].Anonymous.ki.dwFlags.contains(KEYEVENTF_KEYUP));
@@ -744,11 +777,14 @@ mod tests {
                 MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
             );
         }
-        for batch in [&keys[..], &click[..], &movement[..]] {
+        for batch in [&keys[..], &click[..], &right_click[..], &movement[..]] {
             for accepted in 0..=batch.len() {
                 let mut calls = Vec::new();
                 let result = send_events(batch, |events| {
                     calls.push(events.len());
+                    if calls.len() > 1 {
+                        assert!(std::ptr::eq(events, &batch[1..]));
+                    }
                     if calls.len() == 1 { accepted as u32 } else { 1 }
                 });
                 assert_eq!(result.is_ok(), accepted == batch.len());

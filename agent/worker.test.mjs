@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { after, test } from "node:test";
+import { runTurn } from "./worker.mjs";
 
 const source = join(import.meta.dirname, "main.mjs");
 const entries = [["source", source]];
@@ -56,13 +57,13 @@ async function exchange(entry, request, respond, expectedCode = 0, expectedText 
       const { action, args } = packet;
       actions.push(action);
       assert.ok(actions.length <= 20);
-      if (action === "stream_completion") {
+      if (action === "stream_completion" || action === "pilot_completion") {
         const reply = respond(args);
         if (reply === "interrupt") {
           send({ type: "interrupt" });
           continue;
         }
-        if (reply.text) {
+        if (action === "stream_completion" && reply.text) {
           send({ type: "partial", text: reply.text.slice(0, 1) });
           send({ type: "partial", text: reply.text });
         }
@@ -294,7 +295,85 @@ test("source | events and automatic turns ignore dialogue and legacy opening hin
   }
 });
 
+const pilotRequest = {
+  mode: "pilot", model: "offline-test", policy: "只提议当前帧的一步", frames: 1,
+  toolsEnabled: false, voice: false,
+  question: JSON.stringify({
+    goal: "前进", state: JSON.stringify({ allowed_actions: ["move", "wait", "stop"] }),
+    history: ['{"allowed_actions":["attack"]}'],
+  }),
+};
+const move = { action: "move", key: "W", ms: 400 };
+const proposal = step => JSON.stringify({ progress: "", step });
+
+test("pilot | strict schema rejects ungranted, malformed and coerced proposals", async () => {
+  const invalid = [
+    { action: "attack" }, { action: "wait", key: "W" }, { ...move, key: "F4" },
+    { ...move, ms: 99 }, { ...move, ms: 801 }, { ...move, ms: "400" }, [move],
+    { action: "stop", reason: "两\n行" }, { action: "shell", command: "private" },
+  ].map(step => ({ text: proposal(step) }));
+  invalid.push({ text: proposal(move) + proposal(move) },
+    { text: JSON.stringify({ progress: "字".repeat(201), step: move }) },
+    { text: proposal(move), calls: [{ name: "read_ocr", arguments: {} }] });
+  for (const reply of invalid) {
+    let count = 0;
+    await assert.rejects(runTurn(pilotRequest, async () => { count++; return reply; }));
+    assert.equal(count, 1);
+  }
+  for (const extra of [{ voice: true }, { toolsEnabled: true }, { frames: 0 }, { frames: 2 },
+    ...[[], ["wait", "wait"], ["shell"], null].map(allowed_actions => ({
+      question: JSON.stringify({ goal: "观察", state: JSON.stringify({ allowed_actions }), history: [] }),
+    }))]) {
+    let count = 0;
+    await assert.rejects(runTurn({ ...pilotRequest, ...extra }, async () => { count++; }));
+    assert.equal(count, 0);
+  }
+});
+
+test("pilot | legacy observation and game-specific variants still use one Pi tool", async () => {
+  const legacy = { ...pilotRequest, question: JSON.stringify({ goal: "观察", state: "画面", history: [] }) };
+  for (const step of [
+    { action: "dialog", title: "湖畔镇", button: "continue" },
+    { action: "flight", destination: "湖畔镇", x: 25, y: 915 },
+    { action: "cast", slot: 10 }, { action: "npc", x: 120, y: 760 },
+    { action: "done", reason: "已看到交付提示" },
+  ]) {
+    const text = proposal(step);
+    assert.equal(await runTurn(legacy, async () => ({ text })), text);
+  }
+  for (const step of [
+    { action: "dialog", title: "湖畔镇", button: "reward" },
+    { action: "flight", destination: "湖畔镇", x: 24, y: 915 },
+    { action: "cast", slot: 11 }, { action: "npc", x: 120, y: 761 },
+  ]) {
+    await assert.rejects(runTurn(legacy, async () => ({ text: proposal(step) })));
+  }
+});
+
 for (const [name, entry] of entries) {
+  test(name + " | pilot has one isolated proposal and preserves the exact response", async () => {
+    const text = '{ "progress":"核对画面", "step": { "action": "wait" } }';
+    const actions = await exchange(entry, pilotRequest, args => {
+      assert.deepEqual(args, {
+        tool: "propose_game_action", policy: pilotRequest.policy, question: pilotRequest.question,
+      });
+      return { text };
+    }, 0, text);
+    assert.deepEqual(actions, ["pilot_completion"]);
+    for (const reply of ["interrupt", { text: proposal({ action: "attack" }) }]) {
+      const attempts = await exchange(entry, pilotRequest, () => reply, 1);
+      assert.deepEqual(attempts, ["pilot_completion"]);
+    }
+  });
+
+  test(name + " | ordinary questions have no game proposal tool", async () => {
+    const names = await exchange(entry, {}, plan => {
+      assert.ok(!plan.tools.some(t => t.name === "propose_game_action"));
+      return { calls: [{ id: "x", name: "propose_game_action", arguments: JSON.parse(proposal(move)) }] };
+    }, 1);
+    assert.ok(!names.includes("pilot_completion"));
+  });
+
   test(name + " | optional semantic recall uses the original topic tag in a single bounded opening", async () => {
     const game = { discover: "game", options: [], moment: "settled", activity: "stable", stable: 124 };
     let fixed;

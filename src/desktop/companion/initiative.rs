@@ -759,6 +759,7 @@ impl App {
 
     pub(super) fn conversation_busy(&self) -> bool {
         self.busy()
+            || self.control.subtitle().is_some()
             || self.input.has_speech()
             || self.manual_input_active()
             || self.mood != Mood::Idle

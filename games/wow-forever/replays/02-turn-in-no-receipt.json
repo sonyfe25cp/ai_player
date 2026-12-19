@@ -1,0 +1,11 @@
+{
+  "goal": "交任务「悬赏：黑石氏族」",
+  "expected": "uncertain",
+  "events": [
+    {"observe": {"seq": 1, "dialog": "悬赏：黑石氏族"}},
+    {"step": {"action": "dialog", "title": "悬赏：黑石氏族", "button": "complete"}},
+    {"observe": {"seq": 2}},
+    {"step": {"action": "wait"}},
+    {"observe": {"seq": 3, "quest_completed": "另一个任务"}}
+  ]
+}

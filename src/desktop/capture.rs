@@ -6,12 +6,14 @@ use anyhow::{Context as _, Result, ensure};
 use azeroth_companion::{
     assistant,
     companion_state::PlayerReading,
+    game::Observation as GameObservation,
     knowledge,
     model::{GAME, Observation, Recognition, recognize},
     realtime::VideoFrame,
 };
 use image::{DynamicImage, RgbaImage, imageops};
 use std::{
+    collections::VecDeque,
     sync::{Arc, Mutex, MutexGuard, mpsc},
     thread,
     time::{Duration, Instant},
@@ -196,7 +198,15 @@ struct FeedState {
     stopped: bool,
     visible_since: Instant,
     dialog_since: Option<Instant>,
+    game: Option<GameOcr>,
     frame: Option<QuestionFrame>,
+}
+
+// Separate from the general recognition result. No gameplay notices are
+// appended to chat, the recognition protocol or the observation history.
+struct GameOcr {
+    since: Instant,
+    samples: VecDeque<(Instant, (u32, u32), GameObservation)>,
 }
 
 impl Feed {
@@ -210,6 +220,9 @@ impl Feed {
             // Invalidate both the displayed frame and in-flight work so a
             // restore cannot re-publish images from before minimization.
             state.frame = None;
+            if let Some(game) = &mut state.game {
+                game.samples.clear();
+            }
             state.visible_since = Instant::now();
             return None;
         }
@@ -224,6 +237,30 @@ impl Feed {
         self.live().is_some_and(|state| {
             time >= state.visible_since && state.dialog_since.is_some_and(|start| time >= start)
         })
+    }
+
+    fn wants_game(&self, time: Instant) -> bool {
+        self.live().is_some_and(|state| {
+            time >= state.visible_since && state.game.as_ref().is_some_and(|g| time >= g.since)
+        })
+    }
+
+    fn publish_game(&self, time: Instant, size: (u32, u32), observation: GameObservation) {
+        // Revoking or replacing the order also invalidates OCR in progress.
+        if let Some(mut state) = self.live()
+            && time >= state.visible_since
+            && let Some(game) = &mut state.game
+            && time >= game.since
+            && game
+                .samples
+                .back()
+                .is_none_or(|(_, _, last)| last.seq < observation.seq)
+        {
+            if game.samples.len() == 8 {
+                game.samples.pop_front();
+            }
+            game.samples.push_back((time, size, observation));
+        }
     }
 
     fn video(&self) -> Option<Arc<VideoFrame>> {
@@ -254,6 +291,7 @@ impl Session {
                 stopped: false,
                 visible_since: Instant::now(),
                 dialog_since: None,
+                game: None,
                 frame: None,
             }),
         });
@@ -358,18 +396,51 @@ impl Session {
         }
     }
 
+    pub(super) fn set_game_ocr(&self, enabled: bool) {
+        let mut state = self.feed.state.lock().unwrap();
+        if enabled {
+            state.game.get_or_insert_with(|| GameOcr {
+                since: Instant::now(),
+                samples: VecDeque::new(),
+            });
+        } else {
+            state.game = None;
+        }
+    }
+
+    /// Consume each sample just once, including notifications that appeared
+    /// and disappeared while the controller waited for another model turn.
+    pub(super) fn game_observations(&self) -> Vec<(Instant, GameObservation)> {
+        let Some(mut state) = self.feed.live() else {
+            return Vec::new();
+        };
+        let Some(current) = state.frame.as_ref() else {
+            return Vec::new();
+        };
+        let latest = current.video.time;
+        let dimensions = current.original.dimensions();
+        let visible = state.visible_since;
+        let Some(game) = &mut state.game else {
+            return Vec::new();
+        };
+        game.samples
+            .drain(..)
+            .filter_map(|(time, size, reading)| {
+                (time >= visible
+                    && time <= latest
+                    && time.elapsed() < Duration::from_secs(2)
+                    && size == dimensions)
+                    .then_some((time, reading))
+            })
+            .collect()
+    }
+
     pub fn minimized(&self) -> bool {
         self.feed.live().is_none()
     }
 
     pub fn video(&self) -> Option<Arc<VideoFrame>> {
         self.feed.video()
-    }
-
-    pub fn game_frame(&self) -> Option<(Arc<VideoFrame>, (u32, u32))> {
-        let state = self.feed.live()?;
-        let frame = state.frame.as_ref()?;
-        Some((frame.video.clone(), frame.original.dimensions()))
     }
 
     pub fn question_frame(&self) -> Option<QuestionFrame> {
@@ -532,6 +603,43 @@ fn analyze(
         tracker: read(engine, &frame, options.tracker, false)?,
         target: read(engine, &frame, options.target, false)?,
     };
+    let frame_size = frame.dimensions();
+    let game = forever && stream.wants_game(time);
+    let dialog = if forever && (game || stream.wants_dialog(time)) {
+        QuestDialog::read(engine, &frame).ok().flatten()
+    } else {
+        None
+    };
+    let player = if stream.accepts(time) && clocks.sample_player(time, options, &frame) {
+        super::player_ocr::reading(engine, &frame)
+    } else {
+        None
+    };
+    // Read only the original tracker, before the journal and party tooltip
+    // supplement it. A teammate's counter cannot prove our own progress.
+    if game && stream.wants_game(time) {
+        let notices = super::game_observe::notices(engine, &frame).unwrap_or_default();
+        let player_text = if player.is_some() && stream.wants_game(time) {
+            read(engine, &frame, options.player, false).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let mut reading = super::game_observe::observe(
+            video.seq,
+            &observation,
+            player.as_ref().map(|p| p.level),
+            &player_text,
+            dialog.as_ref(),
+            &notices,
+        );
+        if options.player == Options::game_layout().player
+            && let Some([hp, mp]) = super::vitals::read(&frame)
+        {
+            reading.health_percent = Some(hp);
+            reading.mana_percent = Some(mp);
+        }
+        stream.publish_game(time, frame_size, reading);
+    }
     // The journal is normally closed. Back off only on misses, never reuse
     // old quest text, and do not delay video or invalidate the main OCR path.
     if forever
@@ -562,18 +670,6 @@ fn analyze(
             .push_str("\n悬赏：黑石氏族\n15/15 黑石勇士");
     }
     observation.tracker = observation.tracker.chars().take(2000).collect();
-    // Never mix the NPC panel with the observation sent to recognition or chat.
-    let frame_size = frame.dimensions();
-    let dialog = if forever && stream.wants_dialog(time) {
-        QuestDialog::read(engine, &frame).ok().flatten()
-    } else {
-        None
-    };
-    let player = if stream.accepts(time) && clocks.sample_player(time, options, &frame) {
-        super::player_ocr::reading(engine, &frame)
-    } else {
-        None
-    };
     let remote = (options.server
         && observation.valid()
         && time.elapsed() < Duration::from_secs(5)
@@ -605,7 +701,7 @@ fn analyze(
 
 // Only canonical quest names and associated, unambiguous counters can leave
 // this crop. It overlaps the centre of the game when the map is closed.
-fn normalized_lines(text: &str) -> Vec<String> {
+pub(super) fn normalized_lines(text: &str) -> Vec<String> {
     text.lines()
         .map(|line| {
             line.chars()
@@ -683,7 +779,7 @@ fn journal_quests(text: &str) -> String {
     }
 }
 
-fn ratio(line: &str) -> Option<(u16, u16)> {
+pub(super) fn ratio(line: &str) -> Option<(u16, u16)> {
     let (before, after) = line.split_once('/')?;
     if after.contains('/') {
         return None;
@@ -906,6 +1002,7 @@ mod tests {
                     stopped: false,
                     visible_since: now,
                     dialog_since: None,
+                    game: None,
                     frame: Some(frame),
                 }),
             }),
@@ -927,9 +1024,9 @@ mod tests {
             first.video.preview.get_pixel(8, 8),
             first.original.get_pixel(8, 8)
         );
-        let (video, size) = session.game_frame().unwrap();
+        let video = session.video().unwrap();
         assert!(Arc::ptr_eq(&video, &first.video));
-        assert_eq!(size, (1600, 900));
+        assert_eq!(first.original.dimensions(), (1600, 900));
         let original = Arc::downgrade(&first.original);
         drop(first);
         session.feed.state.lock().unwrap().frame =
@@ -973,13 +1070,86 @@ mod tests {
     }
 
     #[test]
+    fn game_ocr_is_scoped_to_the_order_and_visible_frame() {
+        let session = Session::synthetic_video(Duration::from_secs(1));
+        let previous = session.video().unwrap().time;
+        assert!(!session.feed.wants_game(previous));
+        session.set_game_ocr(true);
+        assert!(!session.feed.wants_game(previous));
+        let now = Instant::now();
+        session.feed.state.lock().unwrap().frame =
+            Some(QuestionFrame::new(2, now, RgbaImage::new(8, 4)));
+        let sample = GameObservation {
+            seq: 2,
+            ..Default::default()
+        };
+        assert!(session.feed.wants_game(now));
+        assert!(!session.feed.wants_dialog(now));
+        session.feed.publish_game(now, (8, 4), sample.clone());
+        session.set_game_ocr(true);
+        assert_eq!(session.game_observations(), vec![(now, sample.clone())]);
+        assert!(session.game_observations().is_empty());
+        session.feed.publish_game(now, (4, 4), sample.clone());
+        assert!(session.game_observations().is_empty());
+        session.feed.publish_game(now, (8, 4), sample.clone());
+        session.feed.state.lock().unwrap().visible_since = now + Duration::from_millis(1);
+        assert!(session.game_observations().is_empty());
+        session.feed.state.lock().unwrap().visible_since = previous;
+        session.feed.publish_game(now, (8, 4), sample.clone());
+        session.set_game_ocr(false);
+        assert!(session.game_observations().is_empty());
+        session.set_game_ocr(true);
+        session.feed.publish_game(now, (8, 4), sample);
+        assert!(session.game_observations().is_empty());
+    }
+
+    #[test]
+    fn game_ocr_keeps_a_bounded_ordered_history_without_expired_samples() {
+        let session = Session::synthetic_video(Duration::ZERO);
+        let now = session.video().unwrap().time;
+        let start = now - Duration::from_secs(4);
+        session.set_game_ocr(true);
+        {
+            let mut state = session.feed.state.lock().unwrap();
+            state.visible_since = start;
+            state.game.as_mut().unwrap().since = start;
+        }
+        let publish = |seq, time| {
+            session.feed.publish_game(
+                time,
+                (1, 1),
+                GameObservation {
+                    seq,
+                    ..Default::default()
+                },
+            );
+        };
+        publish(1, start);
+        publish(2, now);
+        publish(2, now);
+        publish(1, now);
+        let ids = || {
+            session
+                .game_observations()
+                .into_iter()
+                .map(|(_, o)| o.seq)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(), [2]);
+        for seq in 3..15 {
+            publish(seq, now);
+        }
+        assert_eq!(ids(), [7, 8, 9, 10, 11, 12, 13, 14]);
+        assert!(ids().is_empty());
+    }
+
+    #[test]
     fn closed_window_invalidates_frames_and_reader_does_not_extend_session() {
         let session = mock_session(0, RgbaImage::new(1, 1), Duration::ZERO);
         let reader = session.video_source();
         let guard = session.question_guard();
         let weak = Arc::downgrade(&session.feed);
         assert!(session.video().is_none());
-        assert!(session.game_frame().is_none());
         assert!(session.question_frame().is_none());
         assert!(!guard(Instant::now()));
         assert!(session.feed.state.lock().unwrap().frame.is_none());

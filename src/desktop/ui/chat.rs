@@ -170,9 +170,9 @@ impl App {
             ui.colored_label(
                 ACCENT,
                 if self.control.uses_model() {
-                    "AI 看图执行中 · Ctrl+Alt+F9 急停"
+                    "看图与按键 · Ctrl+Alt+F9 急停"
                 } else {
-                    "游戏操作已开启 · Ctrl+Alt+F9 急停"
+                    "本机按键 · Ctrl+Alt+F9 急停"
                 },
             );
             ui.label(self.control.status_text());
@@ -352,7 +352,7 @@ impl App {
                     "问问溪灯，关于任务、怪物、副本或配装…"
                 };
                 let input = ui.add_enabled(
-                    !self.busy(),
+                    !self.busy() || (self.control.enabled() && !self.manual_input_active()),
                     TextEdit::singleline(&mut self.draft)
                         .id(egui::Id::new("chat-draft"))
                         .desired_width(f32::INFINITY)
@@ -396,7 +396,13 @@ impl App {
     }
 
     fn send_action(&mut self, ui: &mut Ui, enter: bool) -> bool {
-        if self.pending_answer.is_some() {
+        let request =
+            if self.control.enabled() && !self.manual_input_active() && !self.draft.is_empty() {
+                self.game_request(&self.draft)
+            } else {
+                None
+            };
+        if self.pending_answer.is_some() && request.is_none() {
             if ui.button("打断回答").clicked() {
                 self.cancel_agent_answer();
                 self.notice = "已打断本轮回答，未写入记忆。".into();
@@ -413,13 +419,19 @@ impl App {
             || (self.auto_attach
                 && self.watch.has_picture()
                 && (local || (self.has_model() && !self.image_unsupported())));
-        let send = if attached {
+        let send = if request == Some(azeroth_companion::orders::GameRequest::Status) {
+            "查看权限"
+        } else if request.is_some() {
+            "发送指令"
+        } else if attached {
             "看图提问"
         } else {
             "发送文字"
         };
-        let typed = !self.draft.trim().is_empty() && !self.busy();
-        let hint = if live {
+        let typed = !self.draft.trim().is_empty() && (!self.busy() || request.is_some());
+        let hint = if request.is_some() {
+            "优先处理游戏指令。单步按键在本机执行，复杂目标需要授权 AI 看图执行。"
+        } else if live {
             "在线解说正在持续发送游戏画面。"
         } else if attached {
             "提问将附游戏全景和局部，可能含聊天和角色名。可在「设置 → 模型接入」关闭。"
@@ -447,7 +459,9 @@ impl App {
             }
         } else {
             let busy = self.mood == Mood::Thinking || self.pending_answer.is_some();
-            let label = if busy {
+            let label = if busy && self.control.enabled() {
+                "说指令"
+            } else if busy {
                 "本机转写"
             } else {
                 "按一下说话"
@@ -458,7 +472,9 @@ impl App {
                     Button::new((icon("\u{e720}", TEXT), label)),
                 )
                 .on_disabled_hover_text("请在「设置 → 语音输入」检查本地转写")
-                .on_hover_text(if busy {
+                .on_hover_text(if busy && self.control.enabled() {
+                    "优先处理游戏指令，普通问答仅在本机转写"
+                } else if busy {
                     "模型忙时仅在本机转写"
                 } else {
                     "录制并发送一次语音提问"

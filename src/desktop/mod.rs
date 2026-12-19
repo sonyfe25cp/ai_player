@@ -7,7 +7,9 @@ mod doubao;
 mod echo;
 mod edge;
 mod fixture;
+mod flight;
 mod game_input;
+mod game_observe;
 mod hybrid;
 mod listening;
 mod microphone;
@@ -24,6 +26,7 @@ mod qwen;
 mod review_voice;
 mod selection_ocr;
 mod sensevoice;
+mod skill_library;
 mod speaker_model;
 mod system_voice;
 mod ui;
@@ -195,6 +198,8 @@ struct App {
     auto_attach: bool,
     watch: watch::Watch,
     control: control::Control,
+    skill_library: skill_library::Library,
+    skill_ui: ui::SkillPage,
     request_id: u64,
     request_scope: Arc<()>,
     session: Option<Session>,
@@ -251,6 +256,10 @@ impl App {
             settings,
             watch: watch::Watch::default(),
             control: control::Control::default(),
+            skill_library: skill_library::Library::load(
+                settings_path().map(|p| p.with_file_name("game-skills.json")),
+            ),
+            skill_ui: ui::SkillPage::default(),
             request_id: 0,
             request_scope: Arc::new(()),
             session: None,
@@ -722,13 +731,21 @@ impl App {
         question: String,
         attachment: Option<Arc<Snapshot>>,
     ) {
-        if self.busy() || question.trim().is_empty() {
+        if question.trim().is_empty() {
             return;
         }
-        self.stop_speech();
         let question: String = question.trim().chars().take(500).collect();
+        let request = self.game_request(&question);
+        if self.busy()
+            && !(self.control.enabled() && request.is_some() && !self.manual_input_active())
+        {
+            return;
+        }
         self.caption("你", question.clone());
-        if !self.game_command(context, &question) {
+        if let Some(request) = request {
+            self.game_command(context, &question, request);
+        } else {
+            self.stop_speech();
             self.send_question(context, question, attachment, None, false);
         }
     }
@@ -1384,6 +1401,7 @@ mod tests {
                 ("语音播报", "播报音色"),
                 ("游戏画面", "目标框位置"),
                 ("游戏操作", "允许操作游戏"),
+                ("Skill 管理", "导入 Skill"),
                 ("知识与记忆", "重新加载知识包"),
                 ("外观与浮窗", "显示桌面浮窗（鼠标穿透）"),
             ] {

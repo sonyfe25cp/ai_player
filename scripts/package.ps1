@@ -11,6 +11,8 @@ $sources = @(
     'scripts/package.ps1', 'scripts/install-voices.ps1', 'scripts/install-edge-voices.ps1',
     'scripts/install-sensevoice.ps1', 'scripts/install-speaker.ps1',
     'agent/*.mjs', 'agent/package.json', 'agent/package-lock.json', 'agent/LICENSE-pi',
+    'games/wow-forever/skills/**/SKILL.md', 'games/wow-forever/replays/*.json', 'games/wow-forever/README.md',
+    'games/wow-forever/CLI.md', 'games/wow-forever/examples/careful-turn-in/SKILL.md',
     'data/forever.json', 'data/examples/*.json', 'src/**/*.rs', 'tests/**/*.rs'
 )
 
@@ -111,6 +113,49 @@ function Build-PiRuntime([string]$stage) {
     if ($LASTEXITCODE -ne 0) { throw 'Pi 运行包语法校验失败。' }
 }
 
+function Copy-WowSkillKit([string]$bundle) {
+    $source = Join-Path $root 'games\wow-forever'
+    $cli = Join-Path $bundle 'wow.exe'
+    $example = 'examples\careful-turn-in\SKILL.md'
+    foreach ($name in @('CLI.md', $example)) {
+        $file = Join-Path $source $name
+        if ((Get-Item -LiteralPath $file).Length -eq 0) { throw "Skill 开发资料为空，无法打包 $name。" }
+        $dest = Join-Path $bundle $name
+        $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest))
+        [IO.File]::Copy($file, $dest)
+    }
+    # Check the installed paths and the actual binary that will ship together.
+    $check = & $cli skill check (Join-Path $bundle $example) | Out-String | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or !$check.valid -or $check.name -cne 'careful-turn-in' -or
+        $check.target -cne 'turn-in-quest') {
+        throw '交任务 Skill 示例校验失败。'
+    }
+    $cases = [IO.Directory]::CreateDirectory((Join-Path $bundle 'replays')).FullName
+    $files = Get-ChildItem -LiteralPath (Join-Path $source 'replays') -File -Filter '*.json'
+    foreach ($file in $files) {
+        $dest = Join-Path $cases $file.Name
+        [IO.File]::Copy($file.FullName, $dest)
+        & $cli verify $dest | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "游戏回放校验失败，文件为 $($file.Name)。" }
+    }
+    if (![IO.File]::Exists((Join-Path $cases '01-turn-in-quest.json'))) { throw '缺少交任务回放。' }
+}
+
+function Remove-StagedWowSkillKit([string]$bundle) {
+    # A copy or validation may have stopped partway through the kit.
+    [IO.File]::Delete((Join-Path $bundle 'CLI.md'))
+    $example = Join-Path $bundle 'examples\careful-turn-in\SKILL.md'
+    if ([IO.File]::Exists($example)) { [IO.File]::Delete($example) }
+    $cases = Join-Path $bundle 'replays'
+    if ([IO.Directory]::Exists($cases)) {
+        foreach ($path in [IO.Directory]::GetFiles($cases, '*.json')) { [IO.File]::Delete($path) }
+    }
+    foreach ($dir in @('examples\careful-turn-in', 'examples', 'replays')) {
+        $path = Join-Path $bundle $dir
+        if ([IO.Directory]::Exists($path)) { [IO.Directory]::Delete($path) }
+    }
+}
+
 function Build-Companion([string]$version, [string]$stage) {
     $compiler = Get-ResourceCompiler
     $numbers = $version.Replace('.', ',') + ',0,0'
@@ -157,6 +202,11 @@ END
             }
         }
     if ($LASTEXITCODE -ne 0 -or !$binary) { throw 'Release 编译失败，未生成新版本。' }
+    & cargo build --release --locked --target-dir $packageTarget --bin wow
+    if ($LASTEXITCODE -ne 0) { throw '离线游戏工具编译失败。' }
+    $bundle = Join-Path $stage 'pi'
+    [IO.File]::Copy((Join-Path $packageTarget 'release\wow.exe'), (Join-Path $bundle 'wow.exe'))
+    Copy-WowSkillKit $bundle
     $staged = Join-Path $stage 'companion.exe'
     [IO.File]::Copy($binary, $staged)
     $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($staged)
@@ -241,7 +291,8 @@ try {
     if ($stage) {
         $bundle = Join-Path $stage 'pi'
         if ([IO.Directory]::Exists($bundle)) {
-            foreach ($name in @('node.exe', 'worker.cjs', 'NOTICE.txt', 'LICENSE-node.txt')) {
+            Remove-StagedWowSkillKit $bundle
+            foreach ($name in @('node.exe', 'worker.cjs', 'NOTICE.txt', 'LICENSE-node.txt', 'wow.exe')) {
                 [IO.File]::Delete((Join-Path $bundle $name))
             }
             [IO.Directory]::Delete($bundle)

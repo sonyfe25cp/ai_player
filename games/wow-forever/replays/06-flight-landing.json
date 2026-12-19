@@ -1,0 +1,17 @@
+{
+  "goal": "帮我坐飞机",
+  "expected": "verified",
+  "events": [
+    {"observe": {"seq": 1, "zone": "暴风城", "airborne": false}},
+    {"step": {"action": "flight_ready"}},
+    {"destination": "湖畔镇"},
+    {"observe": {"seq": 2, "zone": "暴风城", "airborne": false}},
+    {"step": {"action": "flight", "destination": "湖畔镇", "x": 325, "y": 470}},
+    {"observe": {"seq": 3, "zone": "赤脊山", "airborne": true}},
+    {"step": {"action": "airborne"}},
+    {"observe": {"seq": 4, "zone": "湖畔镇", "airborne": true}},
+    {"step": {"action": "airborne"}},
+    {"observe": {"seq": 5, "zone": "湖畔镇", "airborne": false}},
+    {"step": {"action": "done", "reason": "已确认起飞并在湖畔镇落地"}}
+  ]
+}

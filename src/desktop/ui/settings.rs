@@ -9,17 +9,19 @@ pub(in crate::desktop) enum SettingsTab {
     Voice,
     Capture,
     Control,
+    Skills,
     Knowledge,
     Appearance,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Models,
         Self::Input,
         Self::Voice,
         Self::Capture,
         Self::Control,
+        Self::Skills,
         Self::Knowledge,
         Self::Appearance,
     ];
@@ -31,6 +33,7 @@ impl SettingsTab {
             Self::Voice => ("\u{e767}", "语音播报"),
             Self::Capture => ("\u{e7f4}", "游戏画面"),
             Self::Control => ("\u{e765}", "游戏操作"),
+            Self::Skills => ("\u{e8a5}", "Skill 管理"),
             Self::Knowledge => ("\u{e8f1}", "知识与记忆"),
             Self::Appearance => ("\u{e790}", "外观与浮窗"),
         }
@@ -100,7 +103,9 @@ impl App {
                         });
                     }
                 });
-                self.notice_line(ui);
+                if tab != SettingsTab::Skills {
+                    self.notice_line(ui);
+                }
                 ui.add_space(6.);
                 ui.spacing_mut().item_spacing.y = 14.;
                 egui::ScrollArea::vertical()
@@ -162,6 +167,7 @@ impl App {
                     ui.colored_label(MUTED, "当前游戏仅支持观察和问答。");
                 }
             }
+            SettingsTab::Skills => self.skill_controls(ui),
             SettingsTab::Knowledge => self.agent_controls(ui, stopped),
             SettingsTab::Appearance => {
                 section(ui, "旅伴形象", |ui| {
