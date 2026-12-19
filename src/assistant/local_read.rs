@@ -126,6 +126,74 @@ fn corroborate<'a>(
     ))
 }
 
+/// For a standalone level question, a distant model can mistake the combat
+/// badge for a digit. Check its answer against a separate reading of this
+/// same frame, without sending any candidate number to the model.
+pub struct LevelCheck(Option<u8>);
+
+impl LevelCheck {
+    pub fn for_question(question: &str, raw: Option<&str>, ocr: Option<&str>) -> Option<Self> {
+        if !super::focus::eligible(question)
+            || !question.contains('级')
+            || [
+                "名",
+                "谁",
+                "叫",
+                "职业",
+                "地",
+                "区域",
+                "位置",
+                "哪",
+                "依据",
+                "什么角色",
+            ]
+            .iter()
+            .any(|s| question.contains(s))
+        {
+            return None;
+        }
+        let verified = ocr.and_then(|s| level_number(s.split('·').nth(1)?));
+        let candidate = || {
+            let text = raw?.trim();
+            if text.len() > 1024 || !text.starts_with('{') {
+                return None;
+            }
+            match serde_json::from_str::<Reading>(text).ok()?.level {
+                Value::Number(n) => level_number(&n.to_string()),
+                Value::String(s) => level_number(&s),
+                _ => None,
+            }
+        };
+        Some(Self(verified.or_else(candidate)))
+    }
+
+    pub fn review(&self, reply: &str) -> String {
+        let mut numbers = reply
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|s| !s.is_empty());
+        if let (Some(expected), Some(first)) = (self.0, numbers.next())
+            && level_number(first) == Some(expected)
+            && numbers.all(|s| level_number(s) == Some(expected))
+            && ![
+                "不确定",
+                "不清",
+                "无法",
+                "没看",
+                "可能",
+                "不是",
+                "不能确认",
+                "猜",
+            ]
+            .iter()
+            .any(|s| reply.contains(s))
+        {
+            // Preserve any qualification in the original conclusion.
+            return reply.to_owned();
+        }
+        "这帧没能核实等级，等头像旁的数字清楚后再问我。".into()
+    }
+}
+
 /// Return only the requested facts. Any uncertain or inconsistent answer
 /// takes the caller's normal model route, without exposing the raw output.
 pub fn checked_answer(question: &str, raw: &str, ocr: Option<&str>) -> Option<String> {
@@ -192,6 +260,37 @@ mod tests {
 
     const READ: &str = r#"{"name":"青松临风","level":27,"class":"法师","zone":"赤脊山"}"#;
     const OCR: &str = "青松 临风 · 27 级 · 法师 · 赤脊山";
+
+    #[test]
+    fn remote_level_must_match_a_local_read_of_the_same_frame() {
+        let verify = |raw, ocr| LevelCheck::for_question("我现在几级？", raw, ocr).unwrap();
+        let check = verify(Some(READ), Some(OCR));
+        assert_eq!(check.review("本人头像显示 **27 级**。"), "本人头像显示 **27 级**。");
+        for reply in [
+            "你是52级。",
+            "显示为7级。",
+            "可能是27级",
+            "27还是72级？",
+            "看不清",
+        ] {
+            assert!(check.review(reply).contains("没能核实"));
+        }
+        assert!(verify(None, None).review("27级").contains("没能核实"));
+        assert_eq!(verify(Some(READ), None).review("27级"), "27级");
+        assert!(
+            verify(Some(READ), Some("冬风 · 28 级"))
+                .review("27级")
+                .contains("没能核实")
+        );
+        for q in [
+            "我几级，职业是什么？",
+            "我叫什么名字，几级？",
+            "我几级？去哪练级？",
+            "目标几级？",
+        ] {
+            assert!(LevelCheck::for_question(q, Some(READ), None).is_none());
+        }
+    }
 
     #[test]
     fn ocr_confirms_identity_and_preserves_the_displayed_name() {

@@ -9,8 +9,9 @@ $expectedRemote = 'https://github.com/sonyfe25cp/ai_player.git'
 $sources = @(
     '.gitignore', 'Cargo.toml', 'Cargo.lock', 'VERSION', '打包.cmd',
     'scripts/package.ps1', 'scripts/install-voices.ps1', 'scripts/install-edge-voices.ps1',
-    'scripts/install-sensevoice.ps1',
-    'data/forever.json', 'src/**/*.rs', 'tests/**/*.rs'
+    'scripts/install-sensevoice.ps1', 'scripts/install-speaker.ps1',
+    'agent/*.mjs', 'agent/package.json', 'agent/package-lock.json', 'agent/LICENSE-pi',
+    'data/forever.json', 'data/examples/*.json', 'src/**/*.rs', 'tests/**/*.rs'
 )
 
 function Invoke-ProjectGit {
@@ -51,6 +52,61 @@ function Get-ResourceCompiler {
         Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
     if (!$tool) { throw '找不到 rc.exe，请用 Visual Studio Installer 安装 Windows 10 或 11 SDK。' }
     return $tool.FullName
+}
+
+function Test-NodeLicense([string]$path) {
+    if (![IO.File]::Exists($path)) { return $false }
+    $text = [IO.File]::ReadAllText($path)
+    # The official LICENSE also contains the bundled dependency notices.
+    return ($text.Length -gt 10000 -and $text.Contains('Node.js is licensed') -and
+        $text.Contains('Copyright Node.js contributors') -and $text.Contains('Permission is hereby granted'))
+}
+
+function Copy-NodeLicense([string]$nodeDir, [string]$tag, [string]$destination) {
+    $cache = Join-Path $root "target\node-$tag-LICENSE.txt"
+    foreach ($path in @((Join-Path $nodeDir 'LICENSE'), (Join-Path $nodeDir 'LICENSE.txt'), $cache)) {
+        if (Test-NodeLicense $path) {
+            [IO.File]::Copy($path, $destination)
+            return
+        }
+    }
+    # The Windows MSI may not install the complete license next to node.exe.
+    $url = "https://raw.githubusercontent.com/nodejs/node/$tag/LICENSE"
+    Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $destination -TimeoutSec 30
+    if (!(Test-NodeLicense $destination)) { throw "Node.js $tag 许可证不完整，未发布。" }
+    [IO.File]::Copy($destination, $cache, $true)
+}
+
+function Build-PiRuntime([string]$stage) {
+    $node = (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
+    $tag = & $node --version
+    if ($LASTEXITCODE -ne 0 -or $tag -notmatch '^v\d+\.\d+\.\d+$' -or
+        [version]$tag.Substring(1) -lt [version]'22.19.0') {
+        throw '打包 Pi 需要 Node.js 22.19.0 或更高的稳定版本。'
+    }
+    $agent = Join-Path $root 'agent'
+    Push-Location -LiteralPath $agent
+    try {
+        & npm.cmd ci --ignore-scripts
+        if ($LASTEXITCODE -ne 0) { throw '安装 Pi 锁定依赖失败。' }
+        & npm.cmd run build
+        if ($LASTEXITCODE -ne 0) { throw '构建 Pi 运行包失败。' }
+        & npm.cmd test
+        if ($LASTEXITCODE -ne 0) { throw 'Pi 测试未通过。' }
+    } finally {
+        Pop-Location
+    }
+    $bundle = [IO.Directory]::CreateDirectory((Join-Path $stage 'pi')).FullName
+    foreach ($name in @('worker.cjs', 'NOTICE.txt')) {
+        $source = Join-Path $agent "build\$name"
+        if ((Get-Item -LiteralPath $source).Length -eq 0) { throw "Pi 构建产物为空：$name" }
+        [IO.File]::Copy($source, (Join-Path $bundle $name))
+    }
+    $stagedNode = Join-Path $bundle 'node.exe'
+    [IO.File]::Copy($node, $stagedNode)
+    Copy-NodeLicense (Split-Path -Parent $node) $tag (Join-Path $bundle 'LICENSE-node.txt')
+    & $stagedNode --check (Join-Path $bundle 'worker.cjs')
+    if ($LASTEXITCODE -ne 0) { throw 'Pi 运行包语法校验失败。' }
 }
 
 function Build-Companion([string]$version, [string]$stage) {
@@ -139,20 +195,35 @@ try {
         $version = "$major.$minor"
         $dist = [IO.Directory]::CreateDirectory((Join-Path $root 'dist')).FullName
         $file = Join-Path $dist "溪灯-$version.exe"
-        if (Test-Path -LiteralPath $file) { throw "已存在 $file，请检查 VERSION，旧包不会被覆盖。" }
+        $runtime = Join-Path $dist "pi-$version"
+        if ((Test-Path -LiteralPath $file) -or (Test-Path -LiteralPath $runtime)) {
+            throw "溪灯 $version 的 EXE 或 Pi 目录已存在，请检查 VERSION，旧包不会被覆盖。"
+        }
         $stage = [IO.Directory]::CreateDirectory((Join-Path $target ("pack-" + [guid]::NewGuid().ToString('N')))).FullName
-        Write-Host "[1/3] 编译并校验溪灯 $version"
+        Write-Host "[1/3] 构建并测试 Pi，编译并校验溪灯 $version"
+        Build-PiRuntime $stage
         Build-Companion $version $stage
         $versionFile = Join-Path $root 'VERSION'
         [IO.File]::WriteAllText((Join-Path $stage 'VERSION'), "$version`n", [Text.Encoding]::ASCII)
-        [IO.File]::Move((Join-Path $stage 'companion.exe'), $file)
+        $stagedRuntime = Join-Path $stage 'pi'
+        if ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($stagedRuntime)) -ne $stage -or
+            [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($runtime)) -ne $dist) {
+            throw 'Pi 运行包路径超出预期目录。'
+        }
+        [IO.Directory]::Move($stagedRuntime, $runtime)
         try {
-            Move-Item -LiteralPath (Join-Path $stage 'VERSION') -Destination $versionFile -Force
+            [IO.File]::Move((Join-Path $stage 'companion.exe'), $file)
+            try {
+                Move-Item -LiteralPath (Join-Path $stage 'VERSION') -Destination $versionFile -Force
+            } catch {
+                [IO.File]::Move($file, (Join-Path $stage 'companion.exe'))
+                throw
+            }
         } catch {
-            [IO.File]::Move($file, (Join-Path $stage 'companion.exe'))
+            [IO.Directory]::Move($runtime, $stagedRuntime)
             throw
         }
-        Write-Host "已生成 $file" -ForegroundColor Green
+        Write-Host "已生成 $file 和 $runtime，分发时请保留两者。" -ForegroundColor Green
         Write-Host "[2/3] 提交源码和版本号"
         $include = $sources | ForEach-Object { ":(top,glob)$_" }
         Invoke-ProjectGit add -A -- @include
@@ -166,6 +237,13 @@ try {
     exit 1
 } finally {
     if ($stage) {
+        $bundle = Join-Path $stage 'pi'
+        if ([IO.Directory]::Exists($bundle)) {
+            foreach ($name in @('node.exe', 'worker.cjs', 'NOTICE.txt', 'LICENSE-node.txt')) {
+                [IO.File]::Delete((Join-Path $bundle $name))
+            }
+            [IO.Directory]::Delete($bundle)
+        }
         foreach ($name in @('version.rc', 'version.res', 'companion.exe', 'VERSION')) {
             [IO.File]::Delete((Join-Path $stage $name))
         }

@@ -1,0 +1,46 @@
+{
+  "game": "cloud-harbor",
+  "name": "云港漫游（虚构示例）",
+  "version": "demo-1.0",
+  "revision": "cloud-harbor-v1",
+  "source": "https://example.org/cloud-harbor",
+  "entries": [
+    {
+      "id": "zone:harbor",
+      "kind": "zone",
+      "name": "云港",
+      "aliases": ["Cloud Harbor"],
+      "hint": "云港分为旧码头和灯塔区。"
+    },
+    {
+      "id": "zone:pier",
+      "kind": "zone",
+      "map_id": "zone:harbor",
+      "name": "旧码头",
+      "aliases": ["Old Pier"],
+      "hint": "旧码头位于云港，是观星船停靠的地方。"
+    },
+    {
+      "id": "quest:lantern",
+      "kind": "quest",
+      "name": "点亮灯塔",
+      "keywords": ["灯油"],
+      "hint": "守塔人收集三瓶灯油。",
+      "advice": "先去旧码头找守塔人核对进度。",
+      "source": "https://example.org/cloud-harbor/lantern"
+    },
+    {
+      "id": "npc:keeper",
+      "kind": "npc",
+      "name": "守塔人",
+      "hint": "守塔人负责维护灯塔的透镜。"
+    },
+    {
+      "id": "topic:tide",
+      "kind": "topic",
+      "name": "潮汐表",
+      "keywords": ["涨潮时间", "退潮时间"],
+      "hint": "码头告示牌上的潮汐表每天更新两次。"
+    }
+  ]
+}

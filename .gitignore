@@ -1,5 +1,7 @@
 /target/
 /dist/
+/agent/node_modules/
+/agent/build/
 /README.md
 /docs/
 .env

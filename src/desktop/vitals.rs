@@ -81,6 +81,12 @@ pub(super) struct Vitals {
 }
 
 impl Vitals {
+    pub(super) fn needs_attention(&self, now: Instant) -> bool {
+        self.last
+            .is_some_and(|(_, at)| now.saturating_duration_since(at) < WINDOW)
+            && (self.low.iter().any(|v| *v) || self.dropped[0])
+    }
+
     pub(super) fn status(&self) -> Option<String> {
         let (_, time) = self.last?;
         let [hp, mp] = self.stable?;

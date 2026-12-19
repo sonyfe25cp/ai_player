@@ -228,7 +228,8 @@ impl Resident {
     }
 
     pub(super) fn matches(&self, speaker: &str, style: usize) -> bool {
-        self.speaker == speaker && self.style == style
+        self.speaker == speaker
+            && self.style == style
             && self.shared.state.load(Ordering::Acquire) != INTERRUPTED
     }
 
@@ -240,7 +241,7 @@ impl Resident {
         }
     }
 
-    pub(super) fn stream(
+    fn stream(
         &self,
         text: &str,
         cancel: &AtomicBool,
@@ -281,7 +282,10 @@ impl Resident {
             // Never give the next request the old process in that situation.
             *slot = None;
             let cancelled = cancel.load(Ordering::Relaxed);
-            self.shared.state.store(if cancelled { INTERRUPTED } else { STOPPED }, Ordering::Release);
+            self.shared.state.store(
+                if cancelled { INTERRUPTED } else { STOPPED },
+                Ordering::Release,
+            );
             if !emitted && !cancelled {
                 return generate(&self.speaker, self.style, &text, cancel, packets);
             }
@@ -330,6 +334,27 @@ pub(super) fn speak(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_an_interrupted_session_is_automatically_rewarmed() {
+        let resident = Resident {
+            speaker: "serena".into(),
+            style: 0,
+            shared: Arc::new(Shared {
+                process: Mutex::new(None),
+                state: AtomicU8::new(WARMING),
+                stop: AtomicBool::new(false),
+            }),
+        };
+        for state in [WARMING, READY, STOPPED] {
+            resident.shared.state.store(state, Ordering::Release);
+            assert!(resident.matches("serena", 0));
+            assert!(!resident.matches("serena", 1));
+            assert!(!resident.matches("vivian", 0));
+        }
+        resident.shared.state.store(INTERRUPTED, Ordering::Release);
+        assert!(!resident.matches("serena", 0));
+        assert_eq!(line("甲\r\n乙\0丙"), "甲  乙 丙");
+    }
     #[test]
     fn live_wav_uses_only_complete_samples_and_ignores_placeholder_lengths() {
         let wav = b"RIFF\xff\xff\xff\x7fWAVEfmt \x10\0\0\0\x01\0\x01\0\xc0\x5d\0\0\x80\xbb\0\0\x02\0\x10\0data\xff\xff\xff\x7f\x01\x02\x03\x04";

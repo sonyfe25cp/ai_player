@@ -3,7 +3,8 @@
 //! observation. A subsequent interruption replaces the one pending question.
 use crate::{
     assistant::{self, Settings},
-    realtime::{Event, VideoFrame},
+    pi::{AutomaticPermit, Scene, SharedContext, Turn, TurnContext},
+    realtime::{Event, VideoFrame, question_context, skip_completion},
 };
 use anyhow::{Context, Result, ensure};
 use image::codecs::jpeg::JpegEncoder;
@@ -26,6 +27,12 @@ struct Frame {
     jpeg: Vec<u8>,
 }
 
+struct Queued {
+    event: Event,
+    permit: AutomaticPermit,
+    dialogue: bool,
+}
+
 struct State {
     stopped: bool,
     generation: u64,
@@ -35,15 +42,58 @@ struct State {
     last_frame: Option<Arc<Frame>>,
     last_text: String,
     uploaded: u64,
-    events: VecDeque<Event>,
+    events: VecDeque<Queued>,
 }
 
 impl State {
     fn emit(&mut self, event: Event) {
+        self.enqueue(event, AutomaticPermit::default(), false);
+    }
+
+    fn enqueue(&mut self, event: Event, permit: AutomaticPermit, dialogue: bool) {
+        if matches!(event, Event::Final(_) | Event::Quiet) {
+            self.next_auto = Instant::now() + PERIOD;
+        }
         if self.events.len() >= 16 {
             self.events.pop_front();
         }
-        self.events.push_back(event);
+        self.events.push_back(Queued {
+            event,
+            permit,
+            dialogue,
+        });
+    }
+
+    fn poll(&mut self) -> Option<Event> {
+        let Queued {
+            event,
+            permit,
+            dialogue,
+        } = loop {
+            let entry = self.events.pop_front()?;
+            if entry.permit.valid() {
+                break entry;
+            }
+        };
+        // A new question can discard queued answers. Never use those as the
+        // previous answer. Let the desktop restore its observation context
+        // before another automatic comparison snapshots it.
+        if !dialogue && let Event::Final(text) = &event {
+            self.last_text.clone_from(text);
+        }
+        if matches!(event, Event::Final(_) | Event::Quiet) {
+            permit.delivered(matches!(event, Event::Quiet));
+            self.next_auto = Instant::now() + PERIOD;
+        }
+        Some(event)
+    }
+
+    fn auto_due(&self) -> bool {
+        Instant::now() >= self.next_auto
+            && !self
+                .events
+                .iter()
+                .any(|q| matches!(q.event, Event::Final(_) | Event::Quiet) && q.permit.valid())
     }
 
     fn steer(&mut self, prompt: Option<String>) {
@@ -52,7 +102,7 @@ impl State {
         self.pending = prompt;
         self.next_auto = Instant::now() + PERIOD;
         self.events
-            .retain(|e| matches!(e, Event::Ready | Event::Uploaded(_)));
+            .retain(|q| matches!(q.event, Event::Ready | Event::Uploaded(_)));
     }
 
     fn stop(&mut self) {
@@ -65,6 +115,7 @@ impl State {
 
 struct Session {
     settings: Settings,
+    agent: Option<SharedContext>,
     allow_remote_http: bool,
     source: Mutex<Source>,
     state: Mutex<State>,
@@ -79,10 +130,29 @@ impl Vision {
         allow_remote_http: bool,
         source: impl Fn() -> Option<Arc<VideoFrame>> + Send + 'static,
     ) -> Result<Self> {
+        Self::open(settings, allow_remote_http, source, None)
+    }
+
+    pub fn start_with_agent(
+        settings: &Settings,
+        allow_remote_http: bool,
+        source: impl Fn() -> Option<Arc<VideoFrame>> + Send + 'static,
+        context: SharedContext,
+    ) -> Result<Self> {
+        Self::open(settings, allow_remote_http, source, Some(context))
+    }
+
+    fn open(
+        settings: &Settings,
+        allow_remote_http: bool,
+        source: impl Fn() -> Option<Arc<VideoFrame>> + Send + 'static,
+        agent: Option<SharedContext>,
+    ) -> Result<Self> {
         assistant::endpoint_for(&settings.endpoint, allow_remote_http)?;
         ensure!(!settings.model.trim().is_empty(), "请填写视觉模型名");
         let handle = Self(Arc::new(Session {
             settings: settings.clone(),
+            agent,
             allow_remote_http,
             source: Mutex::new(Box::new(source)),
             state: Mutex::new(State {
@@ -94,7 +164,11 @@ impl Vision {
                 last_frame: None,
                 last_text: String::new(),
                 uploaded: 0,
-                events: VecDeque::from([Event::Ready]),
+                events: VecDeque::from([Queued {
+                    event: Event::Ready,
+                    permit: AutomaticPermit::default(),
+                    dialogue: false,
+                }]),
             }),
             wake: Condvar::new(),
         }));
@@ -108,7 +182,7 @@ impl Vision {
     }
 
     pub fn poll(&self) -> Option<Event> {
-        self.0.state.lock().unwrap().events.pop_front()
+        self.0.state.lock().unwrap().poll()
     }
 
     pub fn ask(&self, question: String) -> Result<()> {
@@ -143,15 +217,24 @@ impl Session {
             .context(NO_VIDEO)
     }
 
-    fn next(&self) -> Option<(u64, String)> {
+    fn next(&self) -> Option<(u64, String, AutomaticPermit)> {
         let mut state = self.state.lock().unwrap();
         loop {
             if state.stopped {
                 return None;
             }
-            if !state.active && (state.pending.is_some() || Instant::now() >= state.next_auto) {
-                state.active = true;
-                return Some((state.generation, state.pending.take().unwrap_or_default()));
+            if !state.active {
+                if let Some(prompt) = state.pending.take() {
+                    state.active = true;
+                    return Some((state.generation, prompt, AutomaticPermit::default()));
+                }
+                if state.auto_due()
+                    && let Some(permit) = AutomaticPermit::prepare(self.agent.as_ref())
+                {
+                    state.active = true;
+                    state.next_auto = Instant::now() + PERIOD;
+                    return Some((state.generation, String::new(), permit));
+                }
             }
             // Check visibility even while the other worker is in blocking HTTP.
             let (guard, waited) = self
@@ -173,38 +256,89 @@ impl Session {
     }
 
     fn run(&self) {
-        while let Some((generation, prompt)) = self.next() {
-            let result = self.observe(generation, &prompt);
+        while let Some((generation, prompt, permit)) = self.next() {
+            let context = self
+                .agent
+                .as_ref()
+                .map(|agent| question_context(agent, &prompt));
+            let dialogue = context.as_ref().is_some_and(|c| c.dialogue.is_some());
+            let result = match context {
+                Some(context) if dialogue => self.chat(generation, &prompt, &permit, context),
+                context => self.observe(generation, &prompt, &permit, context),
+            };
             let mut state = self.state.lock().unwrap();
             if state.stopped || state.generation != generation {
                 continue;
             }
             state.active = false;
+            if !permit.valid() {
+                self.wake.notify_all();
+                continue;
+            }
             match result {
                 Err(error) => {
                     state.stop();
                     state.emit(Event::Failed(error.to_string()));
                 }
                 Ok(None) => {}
-                Ok(Some(text)) => {
-                    let silent = matches!(
-                        text.trim_matches([' ', '\n', '「', '」', '。', '“', '”']),
-                        "" | "略"
-                    );
-                    if silent || (prompt.is_empty() && state.last_text == text) {
-                        state.emit(Event::Quiet);
-                    } else {
-                        state.last_text = text.clone();
-                        state.emit(Event::Final(text));
-                    }
+                Ok(Some(Event::Final(text)))
+                    if skip_completion(&text, dialogue)
+                        || (prompt.is_empty() && state.last_text == text) =>
+                {
+                    state.enqueue(Event::Quiet, permit, false)
                 }
+                Ok(Some(event)) => state.enqueue(event, permit, dialogue),
             }
             self.wake.notify_all();
         }
     }
 
-    fn observe(&self, generation: u64, prompt: &str) -> Result<Option<String>> {
+    // A player replying to a conversation still requires the authorized
+    // window to be visible. No JPEG, prior frame or last visual cue is needed.
+    fn chat(
+        &self,
+        generation: u64,
+        prompt: &str,
+        permit: &AutomaticPermit,
+        context: TurnContext,
+    ) -> Result<Option<Event>> {
+        self.frame()?;
+        let started = Instant::now();
+        let turn = Turn::begin(context, "timed", prompt, 0)?;
+        ensure!(turn.plan().dialogue.is_some(), "定时接话模式已变更");
+        self.frame()?;
+        if started.elapsed() >= MAX_REPLY_AGE {
+            return Ok(Some(Event::Quiet));
+        }
+        {
+            let state = self.state.lock().unwrap();
+            if state.stopped || state.generation != generation || !permit.valid() {
+                return Ok(None);
+            }
+        }
+        let text = assistant::ask_frames_with_pi(
+            &self.settings,
+            prompt,
+            &[],
+            "",
+            self.allow_remote_http,
+            turn.plan(),
+        )?;
+        self.finish(generation, permit, started, Some(turn), text)
+    }
+
+    fn observe(
+        &self,
+        generation: u64,
+        prompt: &str,
+        permit: &AutomaticPermit,
+        context: Option<TurnContext>,
+    ) -> Result<Option<Event>> {
         let frame = self.frame()?;
+        let scene = prompt.is_empty().then(|| Scene::sample(&frame.preview));
+        if !permit.changed(scene.as_ref()) {
+            return Ok(None);
+        }
         let mut jpeg = Vec::new();
         JpegEncoder::new_with_quality(&mut jpeg, 78)
             .encode_image(&frame.preview)
@@ -220,7 +354,7 @@ impl Session {
         ensure!(current.time.elapsed() <= MAX_FRAME_AGE, NO_VIDEO);
         let (prior, previous) = {
             let mut state = self.state.lock().unwrap();
-            if state.stopped || state.generation != generation {
+            if state.stopped || state.generation != generation || !permit.valid() {
                 return Ok(None);
             }
             state.next_auto = Instant::now() + PERIOD;
@@ -231,14 +365,11 @@ impl Session {
             if prompt.is_empty() && same {
                 return Ok(None);
             }
-            let prior = state.last_frame.replace(current.clone()).filter(|old| {
+            let prior = state.last_frame.clone().filter(|old| {
                 !same
                     && old.time < current.time
                     && current.time.duration_since(old.time) <= PERIOD * 2
             });
-            state.uploaded += 1 + u64::from(prior.is_some());
-            let count = state.uploaded;
-            state.emit(Event::Uploaded(count));
             (prior, state.last_text.clone())
         };
         let mut frames = Vec::with_capacity(2);
@@ -248,24 +379,79 @@ impl Session {
             offset = current.time.duration_since(old.time).as_millis() as u64;
         }
         frames.push((current.jpeg.as_slice(), offset));
-        let text = assistant::ask_frames(
-            &self.settings,
-            prompt,
-            &frames,
-            &previous,
-            self.allow_remote_http,
-        )?;
+        // Agent planning may outlive an interruption. It runs on this worker
+        // without any session lock. Do not count or reuse an unsent sample.
+        let turn = context
+            .map(|context| Turn::begin(context, "timed", prompt, frames.len()))
+            .transpose()?;
         self.frame()?;
-        if current.time.elapsed() >= MAX_REPLY_AGE {
-            return Ok(Some(String::new()));
+        if current.time.elapsed() > MAX_FRAME_AGE {
+            return Ok(Some(Event::Quiet));
         }
-        Ok(Some(text))
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.stopped || state.generation != generation || !permit.start(scene.as_ref()) {
+                return Ok(None);
+            }
+            state.last_frame = Some(current.clone());
+            state.uploaded += frames.len() as u64;
+            let count = state.uploaded;
+            state.emit(Event::Uploaded(count));
+        }
+        let text = match &turn {
+            Some(turn) => assistant::ask_frames_with_pi(
+                &self.settings,
+                prompt,
+                &frames,
+                &previous,
+                self.allow_remote_http,
+                turn.plan(),
+            )?,
+            None => assistant::ask_frames(
+                &self.settings,
+                prompt,
+                &frames,
+                &previous,
+                self.allow_remote_http,
+            )?,
+        };
+        self.finish(generation, permit, current.time, turn, text)
+    }
+
+    fn finish(
+        &self,
+        generation: u64,
+        permit: &AutomaticPermit,
+        started: Instant,
+        turn: Option<Turn>,
+        text: String,
+    ) -> Result<Option<Event>> {
+        self.frame()?;
+        if started.elapsed() >= MAX_REPLY_AGE {
+            return Ok(Some(Event::Quiet));
+        }
+        if let Some(turn) = turn {
+            {
+                let state = self.state.lock().unwrap();
+                if state.stopped || state.generation != generation || !permit.valid() {
+                    return Ok(None);
+                }
+            }
+            let text = turn.finish(&text)?;
+            self.frame()?;
+            if started.elapsed() >= MAX_REPLY_AGE {
+                return Ok(Some(Event::Quiet));
+            }
+            return Ok(Some(Event::Final(text)));
+        }
+        Ok(Some(Event::Final(text)))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pi::{Action, Decision, Dialogue, Interest};
     use axum::{Json, Router, routing::post};
     use image::{Rgba, RgbaImage};
     use serde_json::{Value, json};
@@ -323,6 +509,261 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn slow_answers_wait_for_delivery_and_cancelled_text_is_not_recalled() {
+        let (settings, mut requests) = gateway().await;
+        let vision = Vision::start(&settings, false, || Some(frame(Instant::now(), 1))).unwrap();
+        let (_, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        let mut state = vision.0.state.lock().unwrap();
+        state.events.clear();
+        state.last_text = "已显示".into();
+        state.next_auto = Instant::now();
+        state.emit(Event::Final("未显示".into()));
+        assert!(state.next_auto > Instant::now());
+        state.next_auto = Instant::now();
+        assert!(!state.auto_due());
+        state.steer(Some("插话".into()));
+        assert_eq!(state.last_text, "已显示");
+        state.emit(Event::Final("最新回答".into()));
+        state.next_auto = Instant::now();
+        assert!(matches!(state.poll(), Some(Event::Final(_))));
+        assert_eq!(state.last_text, "最新回答");
+        assert!(!state.auto_due());
+        state.stop();
+        drop(state);
+        let _ = reply.send("略".into());
+    }
+
+    #[tokio::test]
+    async fn managed_checks_pause_and_revocation_even_after_a_result_is_queued() {
+        let (settings, mut requests) = gateway().await;
+        let context = SharedContext::new(crate::pi::TurnContext {
+            model: settings.model.clone(),
+            ..Default::default()
+        });
+        context.manage_automatic();
+        let vision = Vision::start_with_agent(
+            &settings,
+            false,
+            || Some(frame(Instant::now(), 50)),
+            context.clone(),
+        )
+        .unwrap();
+        assert!(matches!(event(&vision).await, Event::Ready));
+        assert!(
+            timeout(Duration::from_millis(400), requests.recv())
+                .await
+                .is_err()
+        );
+        assert_eq!(context.automatic_requests(), 0);
+        context.set_automatic(true);
+        let (_, answer) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        assert!(matches!(event(&vision).await, Event::Uploaded(1)));
+        assert_eq!(context.automatic_requests(), 1);
+        answer.send("不可显示的自动解说".into()).unwrap();
+        timeout(WAIT, async {
+            while vision.0.state.lock().unwrap().events.is_empty() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        context.set_automatic(false);
+        context.set_automatic(true);
+        assert!(vision.poll().is_none());
+        assert!(vision.0.state.lock().unwrap().last_text.is_empty());
+        context.set_automatic(false);
+        for prompt in ["背包还剩几格？", "【溪灯事件】升级"] {
+            vision.ask(prompt.into()).unwrap();
+            let (body, answer) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+            assert!(!body.to_string().contains("不可显示的自动解说"));
+            answer.send("本次已确认。".into()).unwrap();
+            assert!(matches!(event(&vision).await, Event::Uploaded(_)));
+            assert!(matches!(event(&vision).await, Event::Final(text) if text == "本次已确认。"));
+        }
+        assert_eq!(context.automatic_requests(), 1);
+    }
+
+    #[tokio::test]
+    async fn dialogue_skips_frame_upload_and_leaves_only_visual_history_for_the_next_event() {
+        let (settings, mut requests) = gateway().await;
+        let normal = TurnContext {
+            model: settings.model.clone(),
+            ..Default::default()
+        };
+        let context = SharedContext::new(normal.clone());
+        context.manage_automatic();
+        let vision = Vision::start_with_agent(
+            &settings,
+            false,
+            || Some(frame(Instant::now(), 42)),
+            context.clone(),
+        )
+        .unwrap();
+        assert!(matches!(event(&vision).await, Event::Ready));
+        vision.ask("看看这条路".into()).unwrap();
+        let (_, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        assert!(matches!(event(&vision).await, Event::Uploaded(1)));
+        reply.send("旧画面提示".into()).unwrap();
+        assert!(matches!(event(&vision).await, Event::Final(_)));
+        let dialogue = Dialogue {
+            ask: false,
+            close: false,
+        };
+        let choice = Decision::default();
+        context.replace(TurnContext {
+            dialogue: Some(dialogue),
+            decision: Some(choice.clone()),
+            memory: json!({"对话":{"自主":true,"主题":"低音","轮次":2}}).to_string(),
+            observed: json!({"marker":"无关的识别结果"}),
+            voice: true,
+            ..normal.clone()
+        });
+        vision.ask("我喜欢这一段".into()).unwrap();
+        let (body, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        assert_eq!(body["max_tokens"], dialogue.max_tokens());
+        assert!(body.get("tools").is_none());
+        let text = body["messages"][1]["content"].as_str().unwrap();
+        assert!(text.contains("我喜欢这一段") && text.contains("低音"));
+        for marker in [
+            "旧画面提示",
+            "无关的识别结果",
+            "image_url",
+            "上次解说",
+            "各图相对时间",
+        ] {
+            assert!(!body.to_string().contains(marker));
+        }
+        reply.send("[=说]低音托住了旋律。你呢？".into()).unwrap();
+        assert!(matches!(event(&vision).await, Event::Final(t) if t == "低音托住了旋律。"));
+        let choice = choice.get().unwrap();
+        assert_eq!(choice.action, Action::Share);
+        assert_eq!(choice.interest, Interest::Neutral);
+        assert_eq!(vision.0.state.lock().unwrap().last_text, "旧画面提示");
+
+        let quiet = Decision::default();
+        context.replace(TurnContext {
+            dialogue: Some(dialogue),
+            decision: Some(quiet.clone()),
+            memory: json!({"对话":{"自主":true,"主题":"低音","轮次":3}}).to_string(),
+            ..normal
+        });
+        vision.ask("嗯，先歇一下".into()).unwrap();
+        let (body, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        assert!(body["messages"][1]["content"].is_string());
+        assert!(!body.to_string().contains("旧画面提示"));
+        reply.send("[-静]".into()).unwrap();
+        assert!(matches!(event(&vision).await, Event::Final(t) if t.is_empty()));
+        let choice = quiet.get().unwrap();
+        assert_eq!(choice.action, Action::Quiet);
+        assert_eq!(choice.interest, Interest::Low);
+        assert!(vision.poll().is_none());
+        assert_eq!(vision.0.state.lock().unwrap().last_text, "旧画面提示");
+        // Even a stale snapshot must not turn a milestone into personal chat.
+        vision.ask("【溪灯事件】升级了".into()).unwrap();
+        let (body, reply) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        assert!(matches!(event(&vision).await, Event::Uploaded(2)));
+        assert!(body.to_string().contains("旧画面提示") && !body.to_string().contains("低音"));
+        assert!(body["messages"][1]["content"].is_array());
+        reply.send("恭喜升级！".into()).unwrap();
+        assert!(matches!(event(&vision).await, Event::Final(t) if t == "恭喜升级！"));
+        assert_eq!(context.automatic_requests(), 0);
+    }
+
+    #[tokio::test]
+    async fn interrupted_dialogue_cannot_leak_a_late_reply_or_survive_loss_of_visibility() {
+        let (settings, mut requests) = gateway().await;
+        let dialogue = Dialogue {
+            ask: false,
+            close: false,
+        };
+        let cancelled = Decision::default();
+        let context = SharedContext::new(TurnContext {
+            model: settings.model.clone(),
+            dialogue: Some(dialogue),
+            decision: Some(cancelled.clone()),
+            memory: json!({"对话":{"自主":true,"主题":"音乐","轮次":2}}).to_string(),
+            ..Default::default()
+        });
+        context.manage_automatic();
+        let visible = Arc::new(Mutex::new(true));
+        let source = visible.clone();
+        let vision = Vision::start_with_agent(
+            &settings,
+            false,
+            move || (*source.lock().unwrap()).then(|| frame(Instant::now(), 12)),
+            context.clone(),
+        )
+        .unwrap();
+        assert!(matches!(event(&vision).await, Event::Ready));
+        vision.ask("今天先这样吧".into()).unwrap();
+        let (body, late) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        assert_eq!(body["max_tokens"], dialogue.max_tokens());
+        vision.interrupt();
+        let hidden = Decision::default();
+        context.replace(TurnContext {
+            decision: Some(hidden.clone()),
+            ..context.snapshot()
+        });
+        vision.ask("先不聊了".into()).unwrap();
+        let (body, answer) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        assert!(!body.to_string().contains("今天先这样吧"));
+        late.send("[-静]".into()).unwrap();
+        *visible.lock().unwrap() = false;
+        answer.send("[=说]现在不应展示".into()).unwrap();
+        assert!(matches!(event(&vision).await, Event::Failed(_)));
+        assert!(vision.poll().is_none());
+        assert!(cancelled.get().is_none() && hidden.get().is_none());
+        assert_eq!(vision.0.state.lock().unwrap().uploaded, 0);
+    }
+
+    #[tokio::test]
+    async fn timed_agent_refreshes_its_scope_and_never_offers_tools() {
+        use crate::pi::TurnContext;
+        let (settings, mut requests) = gateway().await;
+        let context = SharedContext::new(TurnContext {
+            model: settings.model.clone(),
+            memory: "今天只想钓鱼".into(),
+            observed: json!({"目标":"任务甲"}),
+            ..TurnContext::default()
+        });
+        let vision = Vision::start_with_agent(
+            &settings,
+            false,
+            || Some(frame(Instant::now(), 15)),
+            context.clone(),
+        )
+        .unwrap();
+        let (first, answer) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        assert!(first.get("tools").is_none());
+        assert!(
+            first["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("只答玩家所问")
+        );
+        let prompt = first["messages"][1]["content"][0]["text"].as_str().unwrap();
+        assert!(prompt.contains("今天只想钓鱼") && prompt.contains("任务甲"));
+        answer.send("河边到了。".into()).unwrap();
+        assert!(matches!(event(&vision).await, Event::Ready));
+        assert!(matches!(event(&vision).await, Event::Uploaded(1)));
+        assert!(matches!(event(&vision).await, Event::Final(text) if text == "河边到了。"));
+
+        context.replace(TurnContext {
+            model: settings.model.clone(),
+            memory: "新计划是采矿".into(),
+            ..TurnContext::default()
+        });
+        vision.ask("还记得我要做什么吗？".into()).unwrap();
+        let (next, answer) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        let prompt = next["messages"][1]["content"][0]["text"].as_str().unwrap();
+        assert!(prompt.contains("新计划是采矿") && !prompt.contains("任务甲"));
+        assert!(next.get("tools").is_none());
+        answer.send("你说要采矿。".into()).unwrap();
+        assert!(matches!(event(&vision).await, Event::Uploaded(2)));
+        assert!(matches!(event(&vision).await, Event::Final(text) if text == "你说要采矿。"));
+    }
+
+    #[tokio::test]
     async fn questions_preempt_slow_observations_and_compare_only_two_frames() {
         let (settings, mut requests) = gateway().await;
         let now = Instant::now();
@@ -347,7 +788,13 @@ mod tests {
         answer.send("新问题的回答".into()).unwrap();
         assert!(matches!(event(&vision).await, Event::Final(text) if text == "新问题的回答"));
         // Force an automatic comparison without waiting for the normal cooldown.
-        assert!(vision.0.observe(1, "").unwrap().is_none());
+        assert!(
+            vision
+                .0
+                .observe(1, "", &AutomaticPermit::default(), None)
+                .unwrap()
+                .is_none()
+        );
         assert!(requests.try_recv().is_err());
         vision.ask("再说一次".into()).unwrap();
         let (body, answer) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();

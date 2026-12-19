@@ -21,6 +21,10 @@ pub struct Profile {
 }
 
 impl Profile {
+    pub fn memory_partition(&self) -> (&str, &str) {
+        (&self.app, &self.id)
+    }
+
     pub fn source(&self) -> &'static str {
         if self.app == "codex" {
             "Codex"

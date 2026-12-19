@@ -87,7 +87,7 @@ pub(super) fn speak(speaker: &str, text: &str, cancel: &AtomicBool) -> Result<()
     })
 }
 
-pub(super) fn synthesize(
+fn synthesize(
     python: &Path,
     speaker: &str,
     text: &str,

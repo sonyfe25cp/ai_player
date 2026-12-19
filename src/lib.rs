@@ -1,7 +1,11 @@
 pub mod assistant;
 pub mod cc_switch;
 pub mod coach;
+pub mod companion_state;
+pub mod knowledge;
+pub mod memory;
 pub mod model;
 pub mod orders;
+pub mod pi;
 pub mod realtime;
 pub mod vision;

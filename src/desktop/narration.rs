@@ -96,7 +96,6 @@ pub(super) struct Narrator {
     installing: bool,
     pub previewing: bool,
     pub progress: String,
-    pub window: bool,
 }
 
 pub(super) enum Speaker {
@@ -164,15 +163,6 @@ fn display_name(voice: &system_voice::Voice) -> String {
 }
 
 impl Narrator {
-    #[cfg(test)]
-    pub(super) fn bench_select(&mut self,local:bool,ctx:&egui::Context) -> bool{
-        assert!(self.prefs.allow_edge && self.edge_installed && self.installed);
-        self.prefs.engine=if local {Engine::Qwen} else {Engine::Edge};
-        self.prefs.qwen="serena".into();
-        self.prefs.style=0;
-        self.prepare(ctx,true);
-        !local || self.resident.as_ref().is_some_and(|r| r.status().contains("已预热"))
-    }
     pub fn new() -> Self {
         let installed = qwen::installed();
         let edge_installed = edge::installed();
@@ -187,7 +177,6 @@ impl Narrator {
             resident: None,
             installing: false,
             progress: String::new(),
-            window: false,
             previewing: false,
         }
     }
@@ -305,7 +294,7 @@ impl Narrator {
             label
         };
         egui::ComboBox::from_id_salt("windows-voice")
-            .width(202.)
+            .width(252.)
             .truncate()
             .selected_text(label)
             .show_ui(ui, |ui| {
@@ -354,65 +343,18 @@ fn install(engine: Engine, mut progress: impl FnMut(String)) -> Result<()> {
 }
 
 impl App {
-    pub(super) fn voice_shortcut(&mut self, ui: &mut egui::Ui) {
-        let n = &self.narrator;
-        let name = match n.active() {
-            Engine::Edge => edge::VOICES
-                .iter()
-                .find(|v| v.0 == n.prefs.edge)
-                .map(|v| v.1),
-            Engine::Qwen => qwen::VOICES
-                .iter()
-                .find(|v| v.0 == n.prefs.qwen)
-                .map(|v| v.1),
-            Engine::Doubao => doubao::VOICES
-                .iter()
-                .find(|v| v.0 == n.prefs.doubao)
-                .map(|v| v.1),
-            _ => None,
-        };
-        let label = if !self.speech {
-            "已关闭".into()
-        } else if let Some(name) = name {
-            name.to_owned()
-        } else {
-            n.windows_voice(self.input.language)
-                .map(display_name)
-                .unwrap_or_else(|| "Windows".into())
-        };
-        if ui
-            .button(egui::RichText::new(format!("播音音色    {label}")).color(ACCENT))
-            .on_hover_text("选择声音、调整语气或试听")
-            .clicked()
-        {
-            self.narrator.window = !self.narrator.window;
-        }
-    }
-
-    pub(super) fn voice_window(&mut self, ctx: &egui::Context) {
-        let mut open = self.narrator.window;
-        egui::Window::new("播音音色")
-            .open(&mut open)
-            .default_width(305.)
-            .anchor(egui::Align2::RIGHT_TOP, [-12., 98.])
-            .resizable(false)
-            .collapsible(false)
-            .show(ctx, |ui| self.voice_controls(ui));
-        self.narrator.window = open;
-    }
-
     pub(super) fn finish_voice_pack(&mut self, result: Result<()>) {
         self.narrator.installing = false;
         self.narrator.installed = qwen::installed();
         self.narrator.edge_installed = edge::installed();
         self.notice = match result {
-            Ok(()) => "音色组件已就绪，可在「播音音色」中选择。".into(),
+            Ok(()) => "音色组件已就绪，可在「设置 → 语音播报」中选择。".into(),
             Err(err) => err.to_string(),
         };
     }
 
     pub(super) fn voice_controls(&mut self, ui: &mut egui::Ui) {
-        if ui.checkbox(&mut self.speech, "语音播报").changed() && !self.speech {
+        if ui.checkbox(&mut self.speech, "启用语音播报").changed() && !self.speech {
             self.stop_speech();
         }
         let busy = self.busy();
@@ -420,6 +362,7 @@ impl App {
         let before = n.prefs.clone();
         let was_ready = n.ready();
         ui.horizontal_wrapped(|ui| {
+            ui.colored_label(MUTED, "播报引擎");
             for (engine, name) in [
                 (Engine::Edge, "微软"),
                 (Engine::Qwen, "千问"),
@@ -434,6 +377,7 @@ impl App {
         }
         let mut preview = false;
         ui.horizontal_wrapped(|ui| {
+            ui.colored_label(MUTED, "播报音色");
             match n.prefs.engine {
                 Engine::Windows => n.windows_picker(ui, self.input.language),
                 Engine::Edge | Engine::Qwen | Engine::Doubao => {
@@ -448,7 +392,8 @@ impl App {
                         .unwrap_or(&voices[0])
                         .1;
                     egui::ComboBox::from_id_salt("neural-voice")
-                        .width(202.)
+                        .width(252.)
+                        .truncate()
                         .selected_text(name)
                         .show_ui(ui, |ui| {
                             for &(id, label) in voices {
@@ -472,7 +417,7 @@ impl App {
                     .add(
                         egui::TextEdit::singleline(&mut n.key)
                             .password(true)
-                            .desired_width(275.)
+                            .desired_width(400.)
                             .hint_text("火山引擎语音 API Key（仅本次）"),
                     )
                     .changed()
@@ -491,9 +436,9 @@ impl App {
             }
             Engine::Qwen if n.installed => {
                 ui.horizontal(|ui| {
-                    ui.colored_label(MUTED, "语气");
+                    ui.colored_label(MUTED, "说话语气");
                     egui::ComboBox::from_id_salt("voice-style")
-                        .width(166.)
+                        .width(252.)
                         .selected_text(qwen::STYLES[n.prefs.style].0)
                         .show_ui(ui, |ui| {
                             for (i, &(label, _)) in qwen::STYLES.iter().enumerate() {
@@ -631,10 +576,9 @@ mod tests {
         app.narrator.edge_installed = true;
         app.narrator.installed = true;
         app.narrator.prefs = Preferences::restore(None, true, true);
-        app.narrator.window = true;
         let ctx = egui::Context::default();
         super::super::theme(&ctx);
-        for size in [egui::vec2(820., 600.), egui::vec2(1060., 760.)] {
+        for size in [egui::vec2(490., 420.), egui::vec2(720., 520.)] {
             let mut labels = Vec::new();
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
             for _ in 0..3 {
@@ -643,7 +587,9 @@ mod tests {
                         screen_rect: Some(screen),
                         ..Default::default()
                     },
-                    |ctx| app.render(ctx),
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| app.voice_controls(ui));
+                    },
                 );
                 labels = out
                     .shapes
@@ -651,8 +597,13 @@ mod tests {
                     .filter_map(|s| {
                         if let egui::Shape::Text(t) = s.shape {
                             let text = t.galley.text().to_string();
-                            if text.starts_with("播音音色") || text == "试听" {
-                                assert!(screen.contains(t.pos + t.galley.size() * 0.5));
+                            if text.contains("苏瑶") || text == "试听" || text == "播报音色"
+                            {
+                                let bounds = t.galley.rect.translate(t.pos.to_vec2());
+                                assert!(
+                                    screen.contains_rect(bounds)
+                                        && s.clip_rect.contains_rect(bounds)
+                                );
                             }
                             Some(text)
                         } else {
@@ -661,7 +612,7 @@ mod tests {
                     })
                     .collect();
             }
-            assert!(labels.iter().any(|s| s.starts_with("播音音色    ")));
+            assert!(labels.iter().any(|s| s == "播报音色"));
             assert!(labels.iter().any(|s| s.contains("苏瑶")));
             assert!(labels.iter().any(|s| s == "试听"));
         }

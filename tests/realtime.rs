@@ -1,5 +1,6 @@
 use azeroth_companion::{
     assistant::Settings,
+    pi::{Action, Decision, Dialogue, Interest, SharedContext, TurnContext},
     realtime::{Event, Live, VideoFrame},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -95,6 +96,12 @@ async fn complete(ws: &mut Socket, id: &str, text: &str) {
 }
 
 async fn connect() -> (Live, Socket, Arc<Mutex<Arc<VideoFrame>>>) {
+    connect_with(None).await
+}
+
+async fn connect_with(
+    context: Option<SharedContext>,
+) -> (Live, Socket, Arc<Mutex<Arc<VideoFrame>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let settings = Settings {
         endpoint: format!("ws://{}/v1/realtime", listener.local_addr().unwrap()),
@@ -103,7 +110,12 @@ async fn connect() -> (Live, Socket, Arc<Mutex<Arc<VideoFrame>>>) {
     };
     let frames = Arc::new(Mutex::new(frame(1, [255, 0, 0, 255])));
     let source = frames.clone();
-    let live = Live::start(&settings, move || Some(source.lock().unwrap().clone())).unwrap();
+    let feed = move || Some(source.lock().unwrap().clone());
+    let live = match context {
+        Some(agent) => Live::start_with_agent(&settings, feed, agent),
+        None => Live::start(&settings, feed),
+    }
+    .unwrap();
     let mut ws = accept_async(listener.accept().await.unwrap().0)
         .await
         .unwrap();
@@ -120,6 +132,296 @@ async fn start() -> (Live, Socket, Arc<Mutex<Arc<VideoFrame>>>, Vec<u8>) {
     begin(&mut ws, &request, "r1", "目标").await;
     expect_text(&live, false, "目标").await;
     (live, ws, frames, first)
+}
+
+#[tokio::test]
+async fn dialogue_uses_only_text_while_authorized_frames_and_normal_questions_continue() {
+    timeout(Duration::from_secs(10), async {
+        let normal = TurnContext {
+            model: "demo".into(),
+            ..TurnContext::default()
+        };
+        let context = SharedContext::new(normal.clone());
+        context.manage_automatic();
+        let (live, mut ws, frames) = connect_with(Some(context.clone())).await;
+        emit(&mut ws, json!({"type":"session.updated"})).await;
+        image_bytes(&receive(&mut ws).await);
+        for (id, question, answer) in [
+            ("prior", "之前的游戏问题", "之前的游戏回答"),
+            ("event", "【溪灯事件】地图变化", "旧画面解说"),
+        ] {
+            live.ask(question.into()).unwrap();
+            let request = receive(&mut ws).await;
+            begin(&mut ws, &request, id, "").await;
+            complete(&mut ws, id, answer).await;
+            expect_text(&live, true, answer).await;
+        }
+        let dialogue = Dialogue {
+            ask: false,
+            close: false,
+        };
+        let choice = Decision::default();
+        context.replace(TurnContext {
+            dialogue: Some(dialogue),
+            decision: Some(choice.clone()),
+            memory: json!({"对话":{"自主":true,"主题":"旋律","轮次":3}}).to_string(),
+            observed: json!({"marker":"不相关的画面识别"}),
+            voice: true,
+            ..normal.clone()
+        });
+        live.ask("这段低音挺好听的".into()).unwrap();
+        let request = receive(&mut ws).await;
+        let response = &request["response"];
+        assert_eq!(response["conversation"], "none");
+        assert_eq!(response["max_output_tokens"], dialogue.max_tokens());
+        assert_eq!(response["input"].as_array().unwrap().len(), 1);
+        assert_eq!(response["input"][0]["content"][0]["type"], "input_text");
+        assert!(response.to_string().contains("这段低音挺好听的"));
+        assert!(response.to_string().contains("旋律"));
+        for marker in [
+            "item_reference",
+            "input_image",
+            "旧画面解说",
+            "之前的游戏",
+            "不相关的画面识别",
+            "上次解说",
+            "上一轮玩家问答",
+        ] {
+            assert!(!response.to_string().contains(marker));
+        }
+        begin(&mut ws, &request, "chat", "[").await;
+        emit(&mut ws, json!({"type":"response.output_text.delta","response_id":"chat","delta":"+深"})).await;
+        sleep(Duration::from_millis(75)).await;
+        while let Some(event) = live.poll() {
+            assert!(matches!(event, Event::Ready | Event::Uploaded(_)), "{event:?}");
+        }
+        emit(&mut ws, json!({"type":"response.output_text.delta","response_id":"chat","delta":"]低音让节奏更稳。你平时听"})).await;
+        expect_text(&live, false, "低音让节奏更稳。").await;
+        assert!(choice.get().is_none());
+        *frames.lock().unwrap() = frame(2, [0, 255, 0, 255]);
+        image_bytes(&receive(&mut ws).await);
+        complete(&mut ws, "chat", "[+深]低音让节奏更稳。你平时听什么？").await;
+        expect_text(&live, true, "低音让节奏更稳。").await;
+        let choice = choice.get().unwrap();
+        assert_eq!(choice.action, Action::Deepen);
+        assert_eq!(choice.interest, Interest::High);
+
+        // An event cannot inherit the text-only marker or its private context.
+        live.ask("【溪灯事件】现在升级了".into()).unwrap();
+        let event = receive(&mut ws).await;
+        assert_eq!(event["response"]["max_output_tokens"], 512);
+        assert_eq!(event["response"]["input"][0]["type"], "item_reference");
+        assert!(event.to_string().contains("之前的游戏回答"));
+        for marker in ["旋律", "低音", "节奏更稳"] {
+            assert!(!event.to_string().contains(marker));
+        }
+        begin(&mut ws, &event, "event2", "").await;
+        complete(&mut ws, "event2", "恭喜升级。").await;
+        expect_text(&live, true, "恭喜升级。").await;
+
+        let cancelled = Decision::default();
+        context.replace(TurnContext {
+            decision: Some(cancelled.clone()),
+            ..context.snapshot()
+        });
+        live.ask("刚才那段再说说".into()).unwrap();
+        let chat = receive(&mut ws).await;
+        begin(&mut ws, &chat, "interrupted", "[-").await;
+        context.replace(normal);
+        live.ask("看看我的任务".into()).unwrap();
+        assert_eq!(receive(&mut ws).await["type"], "response.cancel");
+        complete(&mut ws, "interrupted", "[-静]").await;
+        let question = receive(&mut ws).await;
+        assert_eq!(question["response"]["input"][0]["type"], "item_reference");
+        assert!(!question.to_string().contains("私人话题"));
+        begin(&mut ws, &question, "last", "现在").await;
+        expect_text(&live, false, "现在").await;
+        complete(&mut ws, "last", "现在看任务。你呢？").await;
+        expect_text(&live, true, "现在看任务。你呢？").await;
+        assert!(cancelled.get().is_none());
+        assert_eq!(context.automatic_requests(), 0);
+    })
+    .await
+    .expect("text chat blocked frames or interruptions");
+}
+
+#[tokio::test]
+async fn streamed_silence_completes_the_question_without_caption_or_visual_history() {
+    timeout(Duration::from_secs(8), async {
+        let decision = Decision::default();
+        let normal = TurnContext {
+            model: "demo".into(),
+            ..TurnContext::default()
+        };
+        let context = SharedContext::new(TurnContext {
+            dialogue: Some(Dialogue {
+                ask: true,
+                close: false,
+            }),
+            decision: Some(decision.clone()),
+            memory: json!({"对话":{"自主":true,"主题":"音乐","轮次":2}}).to_string(),
+            ..normal.clone()
+        });
+        context.manage_automatic();
+        let (live, mut ws, _) = connect_with(Some(context.clone())).await;
+        emit(&mut ws, json!({"type":"session.updated"})).await;
+        image_bytes(&receive(&mut ws).await);
+        live.ask("音乐先不聊了".into()).unwrap();
+        let request = receive(&mut ws).await;
+        assert!(!request.to_string().contains("item_reference"));
+        begin(&mut ws, &request, "silent", "[-").await;
+        emit(
+            &mut ws,
+            json!({"type":"response.output_text.delta","response_id":"silent","delta":"静]"}),
+        )
+        .await;
+        // Gateways may send only deltas and a final status without output.
+        emit(
+            &mut ws,
+            json!({"type":"response.done","response":{"id":"silent","status":"completed"}}),
+        )
+        .await;
+        expect_text(&live, true, "").await;
+        let choice = decision.get().unwrap();
+        assert_eq!(choice.action, Action::Quiet);
+        assert_eq!(choice.interest, Interest::Low);
+
+        context.replace(normal);
+        live.ask("这里有什么？".into()).unwrap();
+        let next = receive(&mut ws).await;
+        assert_eq!(next["response"]["input"][0]["type"], "item_reference");
+        assert!(!next.to_string().contains("音乐先不聊了"));
+        assert!(!next.to_string().contains("[-静]"));
+        begin(&mut ws, &next, "after", "").await;
+        complete(&mut ws, "after", "有一座桥。").await;
+        expect_text(&live, true, "有一座桥。").await;
+    })
+    .await
+    .expect("silence did not complete the dialogue");
+}
+
+#[tokio::test]
+async fn managed_updates_keep_streaming_and_revoke_only_unsolicited_inference() {
+    timeout(Duration::from_secs(10), async {
+        let context = SharedContext::new(TurnContext {
+            model: "demo".into(),
+            ..TurnContext::default()
+        });
+        context.manage_automatic();
+        let (live, mut ws, frames) = connect_with(Some(context.clone())).await;
+        emit(&mut ws, json!({"type":"session.updated"})).await;
+        image_bytes(&receive(&mut ws).await);
+        *frames.lock().unwrap() = frame(2, [0, 255, 0, 255]);
+        image_bytes(&receive(&mut ws).await);
+        assert_eq!(context.automatic_requests(), 0);
+        context.set_automatic(true);
+        let request = receive(&mut ws).await;
+        begin(&mut ws, &request, "automatic", "已撤销的自动解说").await;
+        assert_eq!(context.automatic_requests(), 1);
+        context.set_automatic(false);
+        let cancel = receive(&mut ws).await;
+        assert_eq!(
+            cancel,
+            json!({"type":"response.cancel","response_id":"automatic"})
+        );
+        complete(&mut ws, "automatic", "已撤销的自动解说").await;
+        *frames.lock().unwrap() = frame(3, [0, 0, 255, 255]);
+        image_bytes(&receive(&mut ws).await);
+        while let Some(event) = live.poll() {
+            assert!(
+                matches!(event, Event::Ready | Event::Uploaded(_)),
+                "{event:?}"
+            );
+        }
+        for (id, question) in [("q", "我现在在哪？"), ("event", "【溪灯事件】换地图")]
+        {
+            live.ask(question.into()).unwrap();
+            let request = receive(&mut ws).await;
+            assert!(!request.to_string().contains("已撤销的自动解说"));
+            begin(&mut ws, &request, id, "回答").await;
+            if id == "q" {
+                expect_text(&live, false, "回答").await;
+            }
+            complete(&mut ws, id, "当前回答").await;
+            expect_text(&live, true, "当前回答").await;
+        }
+        assert_eq!(context.automatic_requests(), 1);
+    })
+    .await
+    .expect("a paused automatic turn must not block frames or questions");
+}
+
+#[tokio::test]
+async fn live_agent_respects_interruptions_and_keeps_events_out_of_player_history() {
+    timeout(Duration::from_secs(12), async {
+        let context = SharedContext::new(TurnContext {
+            model: "demo".into(),
+            memory: "只想钓鱼".into(),
+            observed: json!({"目标":"任务甲"}),
+            ..TurnContext::default()
+        });
+        let (live, mut ws, frames) = connect_with(Some(context.clone())).await;
+        emit(&mut ws, json!({"type":"session.updated"})).await;
+        image_bytes(&receive(&mut ws).await);
+        let request = receive(&mut ws).await;
+        let prompt = request["response"]["input"][1]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(prompt.contains("只想钓鱼") && prompt.contains("任务甲"));
+        assert!(request["response"].get("tools").is_none());
+        let instructions = request["response"]["instructions"].as_str().unwrap();
+        assert!(instructions.contains("只答玩家所问"));
+        assert!(!instructions.contains("魔兽世界"));
+        assert!(!instructions.contains("第二行以"));
+        begin(&mut ws, &request, "automatic", "旧解说").await;
+
+        // The bridge is still waiting for its model result. Both directions
+        // of the socket must keep working, including frame uploads.
+        *frames.lock().unwrap() = frame(2, [0, 255, 0, 255]);
+        image_bytes(&receive(&mut ws).await);
+        while let Some(event) = live.poll() {
+            assert!(
+                matches!(event, Event::Ready | Event::Uploaded(_)),
+                "{event:?}"
+            );
+        }
+        context.replace(TurnContext {
+            model: "demo".into(),
+            memory: "新计划是采矿".into(),
+            ..TurnContext::default()
+        });
+        live.ask("还记得计划吗？".into()).unwrap();
+        assert_eq!(receive(&mut ws).await["type"], "response.cancel");
+        complete(&mut ws, "automatic", "旧解说").await;
+        let question = receive(&mut ws).await;
+        assert!(question.to_string().contains("新计划是采矿"));
+        assert!(!question.to_string().contains("任务甲"));
+        begin(&mut ws, &question, "q", "记得").await;
+        expect_text(&live, false, "记得").await;
+        complete(&mut ws, "q", "记得，你想采矿。").await;
+        expect_text(&live, true, "记得，你想采矿。").await;
+
+        *frames.lock().unwrap() = frame(2, [0, 255, 0, 255]);
+        live.ask("【溪灯事件】升到27级".into()).unwrap();
+        let moment = receive(&mut ws).await;
+        begin(&mut ws, &moment, "event", "升").await;
+        complete(&mut ws, "event", "升级啦！").await;
+        expect_text(&live, true, "升级啦！").await;
+        live.ask("我刚才问了什么？".into()).unwrap();
+        let next = receive(&mut ws).await;
+        let prompt: Value = serde_json::from_str(
+            next["response"]["input"][2]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(prompt["上一轮玩家问答（上下文）"][0], "还记得计划吗？");
+        assert_eq!(prompt["上次解说（仅用于去重）"], "升级啦！");
+        begin(&mut ws, &next, "last", "略").await;
+        complete(&mut ws, "last", "略").await;
+    })
+    .await
+    .expect("Pi blocked the realtime connection");
 }
 
 #[tokio::test]

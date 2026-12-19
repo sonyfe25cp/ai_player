@@ -5,6 +5,8 @@ pub use quest_dialog::{DialogAction, QuestDialog};
 use anyhow::{Context as _, Result, ensure};
 use azeroth_companion::{
     assistant,
+    companion_state::PlayerReading,
+    knowledge,
     model::{GAME, Observation, Recognition, recognize},
     realtime::VideoFrame,
 };
@@ -40,6 +42,7 @@ use windows_capture::{
 type CaptureError = Box<dyn std::error::Error + Send + Sync>;
 const VIDEO_INTERVAL: Duration = Duration::from_millis(166);
 const OCR_INTERVAL: Duration = Duration::from_millis(600);
+const PLAYER_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Clone, PartialEq)]
 pub struct Choice {
@@ -69,6 +72,7 @@ pub fn windows() -> Result<Vec<Choice>> {
 
 #[derive(Clone)]
 pub struct Options {
+    pub game: String,
     pub language: &'static str,
     pub server: bool,
     pub target: [f32; 4],
@@ -82,6 +86,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            game: GAME.to_owned(),
             language: "zh-Hans",
             server: false,
             target: [0.12, 0.0, 0.28, 0.14],
@@ -113,6 +118,9 @@ impl Options {
 
 pub struct Snapshot {
     pub time: Instant,
+    // This is a sample from this exact frame. No cached reads are re-counted
+    // as independent observations or included in the recognition protocol.
+    pub player: Option<PlayerReading>,
     pub observation: Observation,
     pub result: Recognition,
     pub server: bool,
@@ -311,13 +319,13 @@ impl Session {
                     return;
                 }
             };
-            let mut empty_journal = None;
+            let mut clocks = OcrClocks::default();
             for sample in samples {
                 let time = sample.video.time;
                 if !stream.accepts(time) {
                     continue;
                 }
-                let result = analyze(sample, &engine, &options, &stream, &mut empty_journal)
+                let result = analyze(sample, &engine, &options, &stream, &mut clocks)
                     .map_err(|error| format!("画面分析失败：{error}"));
                 if stream.accepts(time) {
                     report(result);
@@ -483,33 +491,59 @@ impl Drop for Apartment {
     }
 }
 
+#[derive(Default)]
+struct OcrClocks {
+    empty_journal: Option<Instant>,
+    player: Option<Instant>,
+}
+
+impl OcrClocks {
+    fn sample_player(&mut self, time: Instant, options: &Options, frame: &RgbaImage) -> bool {
+        if options.game != GAME
+            || frame.dimensions() != (1922, 1112)
+            || self
+                .player
+                .is_some_and(|last| time.saturating_duration_since(last) < PLAYER_INTERVAL)
+        {
+            return false;
+        }
+        self.player = Some(time);
+        super::question_images::locate(frame, options)
+            == Some(super::question_images::Focus::Player)
+    }
+}
+
 fn analyze(
     sample: QuestionFrame,
     engine: &OcrEngine,
     options: &Options,
     stream: &Feed,
-    empty_journal: &mut Option<Instant>,
+    clocks: &mut OcrClocks,
 ) -> Result<Snapshot> {
     let QuestionFrame {
         video,
         original: frame,
     } = sample;
     let time = video.time;
+    let forever = options.game == GAME;
     let mut observation = Observation {
-        game: GAME.into(),
+        game: options.game.clone(),
         minimap: read(engine, &frame, options.minimap, true)?,
         tracker: read(engine, &frame, options.tracker, false)?,
         target: read(engine, &frame, options.target, false)?,
     };
     // The journal is normally closed. Back off only on misses, never reuse
     // old quest text, and do not delay video or invalidate the main OCR path.
-    if empty_journal.is_none_or(|last| time.duration_since(last) >= OCR_INTERVAL * 2)
+    if forever
+        && clocks
+            .empty_journal
+            .is_none_or(|last| time.duration_since(last) >= OCR_INTERVAL * 2)
         && stream.accepts(time)
     {
         let journal = read(engine, &frame, options.journal, true)
             .map(|text| journal_quests(&text))
             .unwrap_or_default();
-        *empty_journal = journal.is_empty().then_some(time);
+        clocks.empty_journal = journal.is_empty().then_some(time);
         if !journal.is_empty() {
             observation.tracker.push('\n');
             observation.tracker.push_str(&journal);
@@ -517,7 +551,8 @@ fn analyze(
     }
     // The party tooltip can include other players' names and progress. Only
     // forward a fixed, corroborated objective, never the text of the tooltip.
-    if options.target == Options::game_layout().target
+    if forever
+        && options.target == Options::game_layout().target
         && stream.accepts(time)
         && let Ok(text) = read(engine, &frame, [0.85, 0.79, 0.15, 0.14], true)
         && bounty_complete(&text)
@@ -529,8 +564,13 @@ fn analyze(
     observation.tracker = observation.tracker.chars().take(2000).collect();
     // Never mix the NPC panel with the observation sent to recognition or chat.
     let frame_size = frame.dimensions();
-    let dialog = if stream.wants_dialog(time) {
+    let dialog = if forever && stream.wants_dialog(time) {
         QuestDialog::read(engine, &frame).ok().flatten()
+    } else {
+        None
+    };
+    let player = if stream.accepts(time) && clocks.sample_player(time, options, &frame) {
+        super::player_ocr::reading(engine, &frame)
     } else {
         None
     };
@@ -540,7 +580,9 @@ fn analyze(
         && stream.accepts(time))
     .then(|| assistant::remote_recognize(&observation).ok())
     .flatten()
-    .filter(|answer| answer.revision == azeroth_companion::model::REVISION);
+    .filter(|answer| {
+        knowledge::revision(&observation.game).as_deref() == Some(answer.revision.as_str())
+    });
     let server = remote.is_some();
     let result = remote.unwrap_or_else(|| recognize(&observation));
     // When the feed has advanced during OCR, reuse the old preview allocation.
@@ -550,6 +592,7 @@ fn analyze(
     };
     Ok(Snapshot {
         time,
+        player,
         observation,
         result,
         server,
@@ -747,8 +790,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn background_player_reads_require_a_matching_game_layout_and_fresh_hud() {
+        let now = Instant::now();
+        let mut clocks = OcrClocks::default();
+        let mut image = RgbaImage::new(1922, 1112);
+        let mut options = Options::game_layout();
+        assert!(!clocks.sample_player(now, &options, &image));
+        for row in [810, 817] {
+            for x in 518..638 {
+                image.put_pixel(x, row, image::Rgba([0, 150, 0, 255]));
+            }
+        }
+        assert!(!clocks.sample_player(now + OCR_INTERVAL, &options, &image));
+        assert!(clocks.sample_player(now + PLAYER_INTERVAL, &options, &image));
+        assert!(!clocks.sample_player(now + PLAYER_INTERVAL * 2, &Options::default(), &image));
+        options.game = "another-game".into();
+        assert!(!clocks.sample_player(now + PLAYER_INTERVAL * 3, &options, &image));
+    }
+
+    #[test]
     fn game_layout_includes_window_chrome_and_preserves_the_journal() {
         let options = Options::game_layout();
+        assert_eq!(options.game, GAME);
         assert_eq!(options.journal, Options::default().journal);
         for ([x, y, w, h], [left, top, right, bottom]) in [
             (options.target, [1280, 783, 1407, 807]),
@@ -820,10 +883,6 @@ mod tests {
     }
 
     impl Session {
-        pub(in crate::desktop) fn bench_image(&self, image:RgbaImage) {
-            let frame = QuestionFrame::new(2, Instant::now(),image);
-            self.feed.state.lock().unwrap().frame=Some(frame);
-        }
         pub(in crate::desktop) fn synthetic_video(age: Duration) -> Self {
             Self::synthetic_image(RgbaImage::new(1, 1), age)
         }

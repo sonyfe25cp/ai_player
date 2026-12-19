@@ -194,7 +194,7 @@ pub(super) fn send(
     delivery.emit(QuestionEvent::Ready)?;
     let deadline = Instant::now() + Duration::from_secs(40);
     let mut result = attempt(1, ATTEMPT, &mut delivery);
-    if !matches!(delivery, Delivery::Once) {
+    if !matches!(delivery, Delivery::Once) && delivery.dialogue().is_none() {
         for (i, ms) in [250, 750].into_iter().enumerate() {
             let delay = Duration::from_millis(ms);
             if !result.as_ref().is_err_and(|e| e.is::<Transient>())

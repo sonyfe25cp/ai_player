@@ -1,5 +1,5 @@
 //! Local commentary uses capture timestamps, never the number of UI repaints.
-use crate::model::{Evidence, Kind, Observation, Recognition};
+use crate::model::{Evidence, GAME, Kind, Observation, Recognition};
 use std::time::{Duration, Instant};
 
 const STABLE: Duration = Duration::from_millis(350);
@@ -107,6 +107,17 @@ impl Coach {
         let place_change = self.place.update(now, place.map(name));
         let quest_change = self.quest.update(now, quest.map(name));
         let target_change = self.target.update(now, target.map(name));
+        if observation.game != GAME {
+            // The current pack owns its hints. IDs can coincide across games.
+            return target
+                .zip(target_change)
+                .or_else(|| quest.zip(quest_change))
+                .or_else(|| place.zip(place_change))
+                .map(|(item, change)| Cue {
+                    happened: label("画面", &item.name, change),
+                    advice: item.hint.clone(),
+                });
+        }
         let marked_dead = target.filter(|item| {
             item.kind == Kind::Monster
                 && observation
@@ -241,14 +252,14 @@ impl Redridge {
         }
         let both = bounty && howling && self.pair.visible(&());
         let mut happened = String::new();
-        if both || kills_changed.is_some() {
+        if pair_changed || kills_changed.is_some() {
             happened.push_str("画面显示「悬赏：黑石氏族」");
             if let Some(n) = champions {
                 happened.push_str(&format!("黑石勇士 {n}/15"));
             }
             happened.push('。');
         }
-        if both || claw_changed.is_some() {
+        if pair_changed || claw_changed.is_some() {
             happened.push_str("任务栏显示「群山中的嚎叫」");
             if let Some(n) = claw {
                 happened.push_str(&format!("犹勒的爪子 {n}/1"));
@@ -256,22 +267,33 @@ impl Redridge {
             happened.push('。');
         }
         let mut advice = String::new();
-        if both || claw.is_some() {
+        if pair_changed || claw_changed.is_some() {
             match claw {
                 Some(1) => {}
                 Some(_) => advice.push_str("先清犹勒身边的豺狼人，打完犹勒记得拾取爪子。"),
                 None => advice.push_str("先核对犹勒的爪子，缺的话清掉周围的豺狼人再打犹勒。"),
             }
         }
-        if both || champions.is_some() {
+        if pair_changed || kills_changed.is_some() {
             match champions {
                 Some(15) => {}
+                Some(n) if kills_changed.is_some_and(|change| change.previous.is_some()) => {
+                    advice.push_str(&format!("还差 {} 名黑石勇士。", 15 - n));
+                }
                 Some(n) => advice.push_str(&format!(
                     "还差 {} 名黑石勇士，到北面通往燃烧平原的路西找。",
                     15 - n
                 )),
                 None => advice.push_str("核对悬赏进度，缺的黑石勇士去北面通往燃烧平原的路西找。"),
             }
+        }
+        if advice.is_empty() && both && (champions != Some(15) || claw != Some(1)) {
+            // A completed objective does not make the other quest ready.
+            advice.push_str(if claw == Some(1) {
+                "爪子已收集齐。"
+            } else {
+                "悬赏计数已满。"
+            });
         }
         if advice.is_empty() {
             advice.push_str("确认任务日志显示可交后回湖畔镇。");
@@ -334,10 +356,7 @@ fn kobold_advice(value: u8) -> String {
     if value == 10 {
         "「剿灭狗头人」计数已满。先确认任务日志标为可交，再找治安官玛克布莱德复命。".into()
     } else {
-        format!(
-            "还差 {} 只狗头人歹徒。挑落单的打，打完看计数是否增加。",
-            10 - value
-        )
+        format!("还差 {} 只狗头人歹徒。", 10 - value)
     }
 }
 
@@ -432,6 +451,7 @@ mod tests {
         let next = sample("北郡山谷", "剿灭狗头人 4/10", "");
         let cue = see(2000, &next).unwrap();
         assert!(cue.happened.contains("从 3/10 变为 4/10"));
+        assert_eq!(cue.advice, "还差 6 只狗头人歹徒。");
         assert!(!cue.happened.contains("玛克布莱德"));
         assert!(see(2500, &other).is_none());
         let cue = see(3000, &other).unwrap();
@@ -534,6 +554,24 @@ mod tests {
         ] {
             assert_eq!(kobold_count(tracker), None, "{tracker}");
         }
+    }
+
+    #[test]
+    fn an_increment_does_not_repeat_the_route_or_the_other_quest() {
+        let mut see = replay();
+        let log = |n| {
+            sample(
+                "",
+                &format!("悬赏：黑石氏族 {n}/15 黑石勇士\n群山中的嚎叫 0/1 犹勒的爪子"),
+                "",
+            )
+        };
+        assert!(see(0, &log(1)).is_none());
+        assert!(see(500, &log(1)).unwrap().advice.contains("拾取爪子"));
+        assert!(see(1000, &log(2)).is_none());
+        let next = see(1500, &log(2)).unwrap();
+        assert_eq!(next.advice, "还差 13 名黑石勇士。");
+        assert!(!next.happened.contains("爪子"));
     }
 
     #[test]

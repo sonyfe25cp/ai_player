@@ -1,12 +1,11 @@
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
-    sync::LazyLock,
     time::{Duration, Instant},
 };
 
 pub const GAME: &str = "wow-forever";
-pub const REVISION: &str = "forever-lexicon-v2";
+pub const REVISION: &str = "forever-71542-v3";
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -16,6 +15,8 @@ pub enum Kind {
     Npc,
     Monster,
     Instance,
+    /// Searchable concepts such as professions or mechanics, never OCR targets.
+    Topic,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -27,11 +28,13 @@ pub struct Evidence {
     pub source: String,
 }
 
-#[derive(Deserialize)]
-struct Entry {
-    #[serde(flatten)]
-    evidence: Evidence,
-    aliases: Vec<String>,
+/// Only these fields belong in an observation sent to a conversational model.
+/// The full hint and its source are available separately via knowledge::search.
+#[derive(Debug, Serialize)]
+pub struct Entity<'a> {
+    pub id: &'a str,
+    pub kind: Kind,
+    pub name: &'a str,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -48,48 +51,31 @@ pub struct Recognition {
     pub matches: Vec<Evidence>,
 }
 
-static ENTRIES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("../data/forever.json")).expect("valid embedded game pack")
-});
-
-fn normalize(text: &str) -> String {
-    text.chars()
-        .flat_map(char::to_lowercase)
-        .filter(|value| value.is_alphanumeric())
-        .collect()
+impl Recognition {
+    pub fn entities(&self) -> Vec<Entity<'_>> {
+        self.matches
+            .iter()
+            .map(|item| Entity {
+                id: &item.id,
+                kind: item.kind,
+                name: &item.name,
+            })
+            .collect()
+    }
 }
 
 impl Observation {
     pub fn valid(&self) -> bool {
-        self.game == GAME
+        self.game.len() <= 64
             && [&self.minimap, &self.tracker, &self.target]
                 .iter()
                 .all(|text| text.len() <= 8192)
+            && crate::knowledge::supports(&self.game)
     }
 }
 
 pub fn recognize(observation: &Observation) -> Recognition {
-    let minimap = normalize(&observation.minimap);
-    let tracker = normalize(&observation.tracker);
-    let target = normalize(&observation.target);
-    let matches = ENTRIES
-        .iter()
-        .filter_map(|entry| {
-            let region = match entry.evidence.kind {
-                Kind::Zone | Kind::Instance => &minimap,
-                Kind::Quest => &tracker,
-                Kind::Npc | Kind::Monster => &target,
-            };
-            std::iter::once(&entry.evidence.name)
-                .chain(&entry.aliases)
-                .any(|alias| region.contains(&normalize(alias)))
-                .then(|| entry.evidence.clone())
-        })
-        .collect();
-    Recognition {
-        revision: REVISION.into(),
-        matches,
-    }
+    crate::knowledge::recognize(observation)
 }
 
 #[derive(Default)]

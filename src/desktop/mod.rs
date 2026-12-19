@@ -1,6 +1,7 @@
 mod audio;
 mod avatar;
 mod capture;
+mod companion;
 mod control;
 mod doubao;
 mod edge;
@@ -21,7 +22,9 @@ mod qwen;
 mod review_voice;
 mod selection_ocr;
 mod sensevoice;
+mod speaker_model;
 mod system_voice;
+mod ui;
 mod vitals;
 mod voice;
 mod watch;
@@ -30,12 +33,13 @@ use anyhow::Result;
 use avatar::{Mood, Skin};
 use azeroth_companion::{
     assistant::{self, QuestionEvent, Settings, Turn},
-    model::{Kind, StoryGate},
+    model::StoryGate,
 };
 use capture::{Choice, Options, Session, Snapshot};
-use eframe::egui::{self, Color32, RichText, pos2, vec2};
+use eframe::egui::{self, Color32, pos2};
 use fixture::{fixture, probe};
 use review_voice::{DraftVoice, Review};
+use ui::theme;
 use std::{
     path::PathBuf,
     sync::{
@@ -47,9 +51,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-const ACCENT: Color32 = Color32::from_rgb(224, 186, 110);
+const ACCENT: Color32 = Color32::from_rgb(235, 194, 121);
 const TEXT: Color32 = Color32::from_rgb(233, 235, 232);
-const MUTED: Color32 = Color32::from_rgb(161, 175, 174);
+const MUTED: Color32 = Color32::from_rgb(152, 170, 177);
 const APP_NAME: &str = "溪灯 · 游戏陪玩";
 const FRAME_MAX_AGE: Duration = Duration::from_secs(3);
 
@@ -69,6 +73,16 @@ pub fn run() -> eframe::Result {
             eprintln!("{error:#}");
             std::process::exit(1);
         }
+        return Ok(());
+    }
+    if std::env::args().nth(1).as_deref() == Some("--pi-probe") {
+        if let Err(error) = companion::probe() {
+            eprintln!("Pi 自检失败 · {error:#}");
+            std::process::exit(1);
+        }
+        println!(
+            "Pi 工具调用、SQLite 记忆、后台归纳、长期话题联想、自主探索话题与反馈、接话学习、自主接话与静默、场景续聊和资料检索自检通过。"
+        );
         return Ok(());
     }
     if std::env::args().nth(1).as_deref() == Some("--cc-switch-probe") {
@@ -121,37 +135,6 @@ pub fn run() -> eframe::Result {
     )
 }
 
-fn theme(context: &egui::Context) {
-    let font_dir =
-        PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into()))
-            .join("Fonts");
-    if let Ok(font) = std::fs::read(font_dir.join("msyh.ttc")) {
-        let mut fonts = egui::FontDefinitions::default();
-        fonts
-            .font_data
-            .insert("yahei".into(), Arc::new(egui::FontData::from_owned(font)));
-        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-            fonts
-                .families
-                .entry(family)
-                .or_default()
-                .push("yahei".into());
-        }
-        context.set_fonts(fonts);
-    }
-    context.set_theme(egui::Theme::Dark);
-    let mut style = (*context.style_of(egui::Theme::Dark)).clone();
-    style.visuals = egui::Visuals::dark();
-    style.visuals.panel_fill = Color32::from_rgb(20, 26, 30);
-    style.visuals.window_fill = Color32::from_rgb(25, 33, 37);
-    style.visuals.extreme_bg_color = Color32::from_rgb(17, 22, 26);
-    style.visuals.override_text_color = Some(TEXT);
-    style.visuals.selection.bg_fill = Color32::from_rgb(82, 69, 45);
-    style.spacing.item_spacing = vec2(8.0, 8.0);
-    style.spacing.button_padding = vec2(10.0, 6.0);
-    context.set_style_of(egui::Theme::Dark, style);
-}
-
 enum Event {
     Input(listening::InputEvent),
     Voices(Result<Vec<system_voice::Voice>>),
@@ -171,6 +154,8 @@ enum Event {
 }
 
 struct PendingAnswer {
+    binding: Option<companion::Binding>,
+    dialogue: bool,
     started: Instant,
     local: Option<String>,
     preliminary: Option<(Duration, String)>,
@@ -183,6 +168,8 @@ struct PendingAnswer {
 impl PendingAnswer {
     fn new() -> Self {
         Self {
+            binding: None,
+            dialogue: false,
             started: Instant::now(),
             local: None,
             preliminary: None,
@@ -195,6 +182,8 @@ impl PendingAnswer {
 }
 
 struct App {
+    settings_open: bool,
+    settings_tab: ui::SettingsTab,
     windows: Vec<Choice>,
     selection: Option<Choice>,
     options: Options,
@@ -211,6 +200,7 @@ struct App {
     frozen: Option<Arc<Snapshot>>,
     texture: Option<[egui::TextureHandle; 2]>,
     gate: StoryGate,
+    companion: companion::Companion,
     mood: Mood,
     skin: Skin,
     overlay: bool,
@@ -248,6 +238,8 @@ impl App {
         let (hot_tx, hot_rx) = mpsc::sync_channel(1);
         let settings = load_settings();
         let mut app = Self {
+            settings_open: false,
+            settings_tab: ui::SettingsTab::default(),
             windows: Vec::new(),
             selection: None,
             options: Options::game_layout(),
@@ -264,6 +256,7 @@ impl App {
             frozen: None,
             texture: None,
             gate: StoryGate::default(),
+            companion: companion::Companion::new(),
             mood: Mood::Idle,
             skin: Skin::Lantern,
             overlay: false,
@@ -290,7 +283,7 @@ impl App {
             pending_caption: None,
             pending_answer: None,
             network: Vec::new(),
-            notice: "选好游戏窗口并开始捕捉，溪灯就会解说任务和目标的变化。".into(),
+            notice: String::new(),
             capture_error: None,
             capture_started: None,
         };
@@ -335,6 +328,7 @@ impl App {
         self.capture_error = None;
         self.gate.reset_candidate();
         self.watch.reset_picture();
+        self.companion.reset_capture();
         self.notice = "已停止捕捉和解说。".into();
     }
 
@@ -388,6 +382,7 @@ impl App {
                         pending.started.elapsed().as_secs_f32()
                     );
                     // A local turn stays out of the history attached to later remote requests.
+                    self.companion.remember(&answer);
                     self.caption("溪灯 · 本机 Qwen3-VL", answer.clone());
                     self.say_answer(context, answer, pending.voice_end);
                 }
@@ -453,7 +448,7 @@ impl App {
                         );
                     }
                     match result {
-                        Ok(answer) => {
+                        Ok(mut answer) => {
                             self.notice = if reviewed {
                                 "问答模型复核完成"
                             } else {
@@ -472,11 +467,30 @@ impl App {
                                     pending.started.elapsed().as_secs_f32()
                                 ));
                             }
+                            if let Some(binding) = pending.as_ref().and_then(|p| p.binding.as_ref())
+                            {
+                                self.companion.split_dialogue(
+                                    binding,
+                                    &turn.question,
+                                    &mut answer,
+                                    Instant::now(),
+                                );
+                                self.companion
+                                    .record_online(binding, &turn.question, &answer);
+                            }
+                            if answer.is_empty() && pending.as_ref().is_some_and(|p| p.dialogue) {
+                                self.notice = "溪灯暂时保持安静。".into();
+                                continue;
+                            }
                             turn.answer = answer.clone();
+                            self.companion.remember(&turn.answer);
                             self.speak_review(context, &turn, pending.as_ref());
-                            self.history.push(turn);
-                            if self.history.len() > 3 {
-                                self.history.remove(0);
+                            // Keep casual exchanges out of unrelated game QA requests.
+                            if !pending.as_ref().is_some_and(|p| p.dialogue) {
+                                self.history.push(turn);
+                                if self.history.len() > 3 {
+                                    self.history.remove(0);
+                                }
                             }
                             let label = if reviewed {
                                 "溪灯 · 问答模型复核"
@@ -527,6 +541,7 @@ impl App {
             }
             if self.watch.has_picture() {
                 self.stop_speech();
+                self.companion.reset_capture();
             }
             self.watch.reset_picture();
             self.snapshot = None;
@@ -536,6 +551,7 @@ impl App {
         }
         if self.snapshot.as_ref().is_some_and(|frame| !fresh(frame)) {
             self.snapshot = None;
+            self.refresh_live_context();
             self.gate.reset_candidate();
         }
         self.watch.update_picture(context, video.as_deref());
@@ -547,21 +563,35 @@ impl App {
             match next {
                 Ok(frame) if video.is_some() && fresh(&frame) => {
                     self.capture_error = None;
-                    self.local_commentary(context, &frame);
-                    if self.proactive && self.watch.live.is_none() && self.mood == Mood::Idle {
-                        if let Some(place) = self.gate.observe(&frame.result, frame.time) {
+                    let frame = Arc::new(frame);
+                    self.snapshot = Some(frame.clone());
+                    let moment = self.observe_game(context, &frame);
+                    if !moment {
+                        self.local_commentary(context, &frame);
+                    }
+                    if !moment
+                        && self.proactive
+                        && self.watch.live.is_none()
+                        && self.mood == Mood::Idle
+                    {
+                        if let Some(place) = self.gate.observe(&frame.result, frame.time)
+                            && self.allow_comment(&place.hint)
+                        {
                             let story = place.hint.clone();
+                            self.remember_comment(&story, None);
                             self.caption("旅途见闻", story.clone());
                             self.say(context, story);
                         }
                     } else {
                         self.gate.reset_candidate();
                     }
-                    self.snapshot = Some(Arc::new(frame));
+
+                    self.refresh_live_context();
                 }
                 Err(error) => {
                     self.capture_error = Some(error);
                     self.snapshot = None;
+                    self.refresh_live_context();
                     self.gate.reset_candidate();
                 }
                 Ok(_) => {}
@@ -589,6 +619,9 @@ impl App {
     // Other local captions can arrive during a slow request. Attach the
     // failure to its actual question, without modifying the transcript.
     fn finish_question(&mut self, answered: bool) {
+        if !answered {
+            self.companion.abandon_chat_reply();
+        }
         if let Some(i) = self.pending_caption.take()
             && !answered
             && let Some((label, _)) = self.captions.get_mut(i)
@@ -694,7 +727,7 @@ impl App {
         let question: String = question.trim().chars().take(500).collect();
         self.caption("你", question.clone());
         if !self.game_command(context, &question) {
-            self.send_question(context, question, attachment, None);
+            self.send_question(context, question, attachment, None, false);
         }
     }
 
@@ -706,12 +739,19 @@ impl App {
         question: String,
         attachment: Option<Arc<Snapshot>>,
         early: Option<hybrid::Early>,
+        voice: bool,
     ) {
+        self.companion.prioritize_question();
+        if self.watch.live.is_some() && self.companion.live_question.is_some() {
+            self.finish_question(false);
+        }
+        self.player_talked(&question, attachment.is_some());
         self.pending_caption = self.captions.len().checked_sub(1);
         self.first_audio = None;
         self.network.clear();
         if self.watch.live.is_some() {
-            self.ask_live(question);
+            self.companion.event = None;
+            self.ask_live(question, voice);
             return;
         }
         let state = attachment
@@ -722,10 +762,14 @@ impl App {
         // Only the user's ordinary auto-attachment can be routed locally. A
         // manually approved preview and real-time sessions keep their destination.
         let remote = self.has_model();
+        let chat_reply =
+            remote && attachment.is_none() && self.companion.text_chat_reply(&question);
+        let forever = self.options.game == azeroth_companion::model::GAME;
         let layout = self.options.clone();
         let mut automatic = if attachment.is_none()
+            && !chat_reply
             && self.auto_attach
-            && (self.hybrid.ready() || (remote && !self.image_unsupported()))
+            && ((forever && self.hybrid.ready()) || (remote && !self.image_unsupported()))
         {
             self.session.as_ref().and_then(|session| {
                 session
@@ -738,15 +782,16 @@ impl App {
         let mut focus = automatic
             .as_ref()
             .filter(|_| {
-                assistant::focus::eligible(&question)
-                    || assistant::preview::player_analysis(&question)
+                forever
+                    && (assistant::focus::eligible(&question)
+                        || assistant::preview::player_analysis(&question))
             })
             .and_then(|frame| question_images::locate(&frame.original, &layout));
         // The independent Windows OCR checks are calibrated for this layout.
         // Other sizes go directly to the configured model without a wasted pass.
         let local = automatic
             .as_ref()
-            .filter(|frame| frame.original.dimensions() == (1922, 1112))
+            .filter(|frame| forever && frame.original.dimensions() == (1922, 1112))
             .and_then(|_| self.hybrid.for_question(focus, &question));
         if self.image_unsupported() && local.is_none() {
             automatic = None;
@@ -761,7 +806,20 @@ impl App {
                 .take(3)
                 .map(|item| format!("{}：{}", item.name, item.hint))
                 .collect();
-            let answer = if let Some(recent) = self.watch.subtitle() {
+            let references = azeroth_companion::knowledge::search(&layout.game, &question, 2);
+            let binding = self.comment_binding();
+            let notes = self.companion.notebook(&binding);
+            let local = notes.local_reply(&question);
+            let learn = local.is_some() || !references.is_empty();
+            let answer = if let Some(remembered) = local {
+                remembered
+            } else if !references.is_empty() {
+                references
+                    .iter()
+                    .map(|r| format!("{} · {}", r.name, r.hint))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else if let Some(recent) = self.watch.subtitle() {
                 format!("刚才的本地观察\n{recent}")
             } else if clues.is_empty() {
                 if self.hybrid.ready() {
@@ -772,13 +830,18 @@ impl App {
             } else {
                 format!("未配置模型，先给你本地线索。{}", clues.join("\n"))
             };
+            if learn {
+                self.companion.record(&binding, &question, &answer);
+                self.companion.remember(&answer);
+            }
             self.caption("溪灯 · 本地", answer.clone());
             self.say(context, answer);
             return;
         }
         let destination = remote.then(|| self.model_settings());
         let may_fallback = remote && !self.image_unsupported();
-        let previewer = if local.is_none()
+        let previewer = if forever
+            && local.is_none()
             && automatic.is_some()
             && may_fallback
             && matches!(destination, Some(Ok(_)))
@@ -797,8 +860,6 @@ impl App {
                 previewer.is_some(),
             )
         });
-        #[cfg(test)]
-        if std::env::var_os("XIDENG_LIVE_PAIR").is_some(){println!("prepared={}",prepared.is_some());}
         let (prepared, cached_ocr) = prepared.unzip();
         let energy = previewer.is_some()
             && question.contains("职业")
@@ -820,6 +881,8 @@ impl App {
                 None => "原图局部",
             };
             format!("附图 #{} · 全景＋{detail}", frame.video.seq)
+        } else if chat_reply {
+            "闲聊接话 · 仅文字".into()
         } else if !self.auto_attach {
             "仅文字".into()
         } else if self.image_unsupported() {
@@ -832,7 +895,29 @@ impl App {
             label.push_str(&mode);
         }
         self.begin_request();
-        self.pending_answer = Some(PendingAnswer::new());
+        let (model, url) = self.vision_destination();
+        let binding = self
+            .companion
+            .binding(&layout.game, &self.memory_route(&format!("{model}\n{url}")));
+        let model = model.to_owned();
+        if self.companion.select_history(&binding) {
+            self.history.clear();
+        }
+        let mut agent_context = self.companion.context(
+            &model,
+            &binding,
+            &question,
+            result.as_ref().filter(|_| focus.is_none() && !chat_reply),
+            voice,
+            &self.history,
+        );
+        if chat_reply {
+            agent_context.tools_enabled = false;
+        }
+        let mut pending = PendingAnswer::new();
+        pending.binding = Some(binding);
+        pending.dialogue = agent_context.dialogue.is_some();
+        self.pending_answer = Some(pending);
         self.request_id += 1;
         let request_id = self.request_id;
         let scope = Arc::downgrade(&self.request_scope);
@@ -841,7 +926,7 @@ impl App {
         } else {
             format!("正在提问 · {mode}")
         };
-        let history = if focus.is_some() {
+        let history = if focus.is_some() || chat_reply {
             Vec::new()
         } else {
             self.history.clone()
@@ -876,7 +961,9 @@ impl App {
                         let ctx = context.clone();
                         thread::spawn(move || {
                             let read = match cached_ocr {
-                                Some(rx) => rx.recv_timeout(Duration::from_millis(350)).ok().flatten(),
+                                Some(rx) => {
+                                    rx.recv_timeout(Duration::from_millis(350)).ok().flatten()
+                                }
                                 None => hybrid::read_hud(area, &image),
                             };
                             if let Some(text) = read.clone() {
@@ -920,11 +1007,14 @@ impl App {
                 valid()?;
                 let bytes = Arc::new(bytes);
                 let images = bytes.iter().map(Vec::as_slice).collect::<Vec<_>>();
+                let mut level_check = None;
                 if let Some(reader) = local {
-                    if let Some(answer) = reader.answer(&question, &images, ocr_rx, prepared) {
+                    let (answer, check) = reader.answer(&question, &images, ocr_rx, prepared);
+                    if let Some(answer) = answer {
                         answered_locally = true;
                         return Ok(answer);
                     }
+                    level_check = check;
                     // Check cancellation and visibility again before switching
                     // from a loopback request to the external destination.
                     valid()?;
@@ -966,15 +1056,18 @@ impl App {
                     Ok(None)
                 };
                 let mut sent = None;
-                let ask = if focus.is_some() {
-                    assistant::ask_focused_streaming
-                } else {
-                    assistant::ask_streaming
-                };
-                ask(
-                    &settings,
+                let mode = if focus.is_some() { "focus" } else { "qa" };
+                let agent = azeroth_companion::pi::Turn::begin(
+                    agent_context,
+                    mode,
                     &question,
-                    result.as_ref(),
+                    images.len(),
+                )?;
+                valid()?;
+                let answer = assistant::ask_agent(
+                    &settings,
+                    agent,
+                    &question,
                     &history,
                     &images,
                     allow_http,
@@ -1001,6 +1094,9 @@ impl App {
                             }
                             QuestionEvent::Partial(text) => {
                                 anyhow::ensure!(scope.upgrade().is_some(), "提问已取消。");
+                                if level_check.is_some() {
+                                    return Ok(());
+                                }
                                 Event::Partial(request_id, text)
                             }
                         };
@@ -1008,7 +1104,11 @@ impl App {
                         context.request_repaint();
                         Ok(())
                     },
-                )
+                )?;
+                Ok(match level_check {
+                    Some(check) => check.review(&answer),
+                    None => answer,
+                })
             })();
             let event = match response {
                 Ok(text) if answered_locally => Event::LocalAnswer(request_id, text),
@@ -1087,558 +1187,12 @@ impl eframe::App for App {
         self.poll_capabilities(context);
         // Process a stop click before considering any input for this frame.
         self.poll_control(context);
+        self.poll_reflection(context);
+        self.poll_initiative(context);
     }
 }
 
 impl App {
-    fn render(&mut self, context: &egui::Context) {
-        if self.session.is_some() {
-            context.request_repaint_after(Duration::from_millis(if self.watch.live.is_some() {
-                60
-            } else {
-                150
-            }));
-        }
-        egui::TopBottomPanel::top("hero").show(context, |ui| {
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                avatar::draw(ui, 86.0, self.skin, self.mood);
-                ui.vertical(|ui| {
-                    ui.label(RichText::new("溪灯  /  XIDENG").size(29.0).strong());
-                    ui.label(
-                        RichText::new(versioned(
-                            "魔兽世界：无限     ·     PvE 旅伴     ·     预览版",
-                        ))
-                        .color(ACCENT),
-                    );
-                    ui.label(
-                        RichText::new(match self.mood {
-                            Mood::Idle if self.voice_active() => self.input.status(),
-                            Mood::Idle => "待命",
-                            Mood::Listening => self.input.status(),
-                            Mood::Thinking => "正在思考",
-                            Mood::Speaking if self.narrator.previewing => "正在试听",
-                            Mood::Speaking => "正在说话",
-                        })
-                        .color(MUTED),
-                    );
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    self.voice_shortcut(ui);
-                });
-            });
-            ui.add_space(8.0);
-        });
-        egui::SidePanel::left("operations")
-            .exact_width(332.0)
-            .resizable(false)
-            .show(context, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| self.controls(ui));
-            });
-        egui::CentralPanel::default().show(context, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.heading("实况与对话");
-                if self.watch.live.is_some() {
-                    ui.colored_label(ACCENT, self.watch.status());
-                    if ui.button("停止在线解说").clicked() {
-                        self.stop_live();
-                    }
-                } else {
-                    if self.session.is_some() {
-                        ui.colored_label(
-                            MUTED,
-                            if self.has_model() || self.hybrid.ready() {
-                                "捕捉中"
-                            } else {
-                                "本地观察"
-                            },
-                        );
-                    }
-                    if self.hybrid.ready() {
-                        ui.colored_label(ACCENT, "本机 · Qwen3-VL");
-                    }
-                    self.model_status(ui);
-                }
-            });
-            self.game_controls(ui);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(&self.notice).color(MUTED));
-                if let Some(elapsed) = self.first_audio {
-                    ui.colored_label(ACCENT,format!("说完到首音 {:.2} 秒",elapsed.as_secs_f32()))
-                        .on_hover_text("从最后一个有声片段结束，到 Windows 播放设备开始消耗首段有效语音。包含停顿检测、转写、推理和合成，不含耳机自身延迟。");
-                }
-                if !self.network.is_empty() {
-                    ui.menu_button("连接详情", |ui| {
-                        for line in &self.network {
-                            ui.label(line);
-                        }
-                    });
-                }
-            });
-            egui::TopBottomPanel::bottom("composer")
-                .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 8)))
-                .show_inside(ui, |ui| self.composer(ui));
-            ui.separator();
-            egui::ScrollArea::vertical()
-                .stick_to_bottom(true)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if self.captions.is_empty()
-                        && self.watch.partial.is_empty()
-                        && self.pending_answer.is_none()
-                    {
-                        ui.add_space(9.0);
-                        ui.label(
-                            RichText::new("试试打开任务日志或选中目标，再问「接下来先做什么？」")
-                                .color(MUTED),
-                        );
-                    }
-                    for (who, text) in &self.captions {
-                        egui::Frame::new()
-                            .fill(Color32::from_rgb(30, 39, 43))
-                            .corner_radius(9)
-                            .inner_margin(12)
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(RichText::new(who).strong().color(ACCENT));
-                                ui.label(text);
-                            });
-                    }
-                    if let Some(pending) = &self.pending_answer {
-                        if let Some((elapsed, text)) = &pending.preliminary {
-                            ui.colored_label(
-                                ACCENT,
-                                format!("本机初答 · {:.2} 秒 · 待复核", elapsed.as_secs_f32()),
-                            );
-                            ui.label(text);
-                        }
-                        if let Some(text) = &pending.local {
-                            ui.colored_label(MUTED, format!("本机预读 · {text}"));
-                        }
-                        if !pending.partial.is_empty() {
-                            ui.colored_label(
-                                ACCENT,
-                                if pending.preliminary.is_some() {
-                                    "溪灯  /  正在复核"
-                                } else {
-                                    "溪灯  /  正在回答"
-                                },
-                            );
-                            ui.label(&pending.partial);
-                        }
-                    }
-                    if !self.watch.partial.is_empty() {
-                        ui.colored_label(ACCENT, "溪灯  /  实时生成");
-                        ui.label(&self.watch.partial);
-                    }
-                });
-        });
-        self.voice_window(context);
-        if self.overlay {
-            self.show_overlay(context);
-        }
-    }
-    fn controls(&mut self, ui: &mut egui::Ui) {
-        ui.heading("01  ·  游戏视野");
-        let stopped = self.session.is_none();
-        ui.add_enabled_ui(stopped, |ui| {
-            egui::ComboBox::from_id_salt("target-window")
-                .width(275.0)
-                .selected_text(
-                    self.selection
-                        .as_ref()
-                        .map_or("请选择 WoW: Forever 窗口", |choice| &choice.title),
-                )
-                .show_ui(ui, |ui| {
-                    for choice in &self.windows {
-                        ui.selectable_value(
-                            &mut self.selection,
-                            Some(choice.clone()),
-                            &choice.title,
-                        );
-                    }
-                });
-        });
-        ui.add_enabled_ui(stopped, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("目标框");
-                for (label, preset) in [
-                    ("右下方", Options::game_layout()),
-                    ("左上方", Options::default()),
-                ] {
-                    if ui
-                        .selectable_label(self.options.target == preset.target, label)
-                        .clicked()
-                    {
-                        self.options = Options {
-                            language: self.options.language,
-                            server: self.options.server,
-                            ..preset
-                        };
-                    }
-                }
-            });
-        });
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(stopped, egui::Button::new("刷新窗口"))
-                .clicked()
-            {
-                self.refresh();
-            }
-            if stopped {
-                if ui
-                    .add_enabled(self.selection.is_some(), egui::Button::new("开始捕捉"))
-                    .clicked()
-                {
-                    match Session::start(
-                        self.selection.as_ref().expect("selected window"),
-                        self.options.clone(),
-                    ) {
-                        Ok(session) => {
-                            self.capture_error = None;
-                            self.capture_started = Some(Instant::now());
-                            self.session = Some(session);
-                            self.notice = if self.auto_attach
-                                && (self.hybrid.ready()
-                                    || (self.has_model() && !self.image_unsupported()))
-                            {
-                                "已开始捕捉。发送语音或文字问题时会附上当前窗口画面。"
-                            } else {
-                                "正在本地观察。稳定识别后会显示发生了什么和下一步建议。"
-                            }
-                            .into();
-                        }
-                        Err(error) => self.capture_error = Some(error.to_string()),
-                    }
-                }
-            } else if ui.button("停止捕捉").clicked() {
-                self.stop_capture();
-            }
-        });
-        self.key_controls(ui);
-        self.watch_controls(ui);
-        if let Some(error) = &self.capture_error {
-            ui.colored_label(Color32::from_rgb(255, 180, 127), error);
-        } else if let Some(snapshot) = &self.snapshot {
-            ui.colored_label(
-                ACCENT,
-                if snapshot.server {
-                    "正在观察 · 识别服务"
-                } else {
-                    "正在观察 · 本地识别"
-                },
-            );
-            if snapshot.result.matches.is_empty() {
-                ui.label("暂无可验证候选");
-            }
-            for item in &snapshot.result.matches {
-                let kind = match item.kind {
-                    Kind::Zone => "地点",
-                    Kind::Quest => "任务",
-                    Kind::Npc => "人物",
-                    Kind::Monster => "怪物",
-                    Kind::Instance => "副本",
-                };
-                ui.hyperlink_to(format!("{kind}  /  {}", item.name), &item.source)
-                    .on_hover_text(&item.hint);
-            }
-            if !snapshot.result.matches.is_empty() {
-                ui.colored_label(MUTED, "资料参考 · 无限图鉴 wuxianwow.com");
-            }
-            ui.collapsing("检查本机 OCR 文本", |ui| {
-                for (label, text) in [
-                    ("小地图", &snapshot.observation.minimap),
-                    ("任务追踪", &snapshot.observation.tracker),
-                    ("目标", &snapshot.observation.target),
-                ] {
-                    ui.label(RichText::new(label).color(ACCENT));
-                    ui.label(if text.is_empty() {
-                        "未读到文字"
-                    } else {
-                        text
-                    });
-                }
-            });
-        } else {
-            ui.label(if stopped {
-                "未捕捉"
-            } else {
-                "等待窗口画面…"
-            });
-        }
-        ui.collapsing("采集语言与区域校准", |ui| {
-            ui.add_enabled_ui(stopped, |ui| {
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.options.language, "zh-Hans", "简体中文");
-                    ui.selectable_value(&mut self.options.language, "en-US", "English");
-                });
-                ui.checkbox(
-                    &mut self.options.server,
-                    "使用本机识别服务（发送 OCR 文本）",
-                );
-                ui.label(
-                    RichText::new("X / Y / 宽 / 高，窗口比例。应用改动前请停止采集。").color(MUTED),
-                );
-                for (label, region) in [
-                    ("玩家头像与姓名", &mut self.options.player),
-                    ("底部技能栏", &mut self.options.action_bar),
-                    ("小地图", &mut self.options.minimap),
-                    ("任务追踪", &mut self.options.tracker),
-                    ("地图任务日志", &mut self.options.journal),
-                    ("目标", &mut self.options.target),
-                ] {
-                    ui.label(label);
-                    ui.horizontal(|ui| {
-                        for value in region {
-                            ui.add(
-                                egui::DragValue::new(value)
-                                    .range(0.0..=1.0)
-                                    .speed(0.001)
-                                    .max_decimals(3),
-                            );
-                        }
-                    });
-                }
-                if ui.button("恢复右下方布局").clicked() {
-                    let defaults = Options::game_layout();
-                    self.options.player = defaults.player;
-                    self.options.action_bar = defaults.action_bar;
-                    self.options.minimap = defaults.minimap;
-                    self.options.tracker = defaults.tracker;
-                    self.options.journal = defaults.journal;
-                    self.options.target = defaults.target;
-                }
-            });
-        });
-        ui.separator();
-        ui.heading("03  ·  陪玩设定");
-        ui.horizontal(|ui| {
-            for skin in [Skin::Lantern, Skin::Glacier] {
-                ui.selectable_value(&mut self.skin, skin, skin.name());
-            }
-        });
-        ui.checkbox(&mut self.overlay, "显示桌面浮窗（鼠标穿透）");
-        if self.overlay {
-            ui.horizontal(|ui| {
-                ui.label("浮窗位置");
-                ui.add(
-                    egui::DragValue::new(&mut self.overlay_position[0])
-                        .speed(5)
-                        .prefix("X "),
-                );
-                ui.add(
-                    egui::DragValue::new(&mut self.overlay_position[1])
-                        .speed(5)
-                        .prefix("Y "),
-                );
-            });
-        }
-        self.voice_controls(ui);
-        ui.checkbox(&mut self.proactive, "主动聊地点故事（不播战斗指令）");
-        let mut enabled = self.hotkey.is_some();
-        if ui
-            .checkbox(&mut enabled, "全局语音唤起   Ctrl+Alt+F8")
-            .changed()
-        {
-            if enabled {
-                self.hotkey = match voice::Hotkey::start(self.hot_tx.clone(), ui.ctx().clone()) {
-                    Ok(hotkey) => Some(hotkey),
-                    Err(_) => {
-                        self.notice = "无法注册快捷键，可能被其他程序占用。".into();
-                        None
-                    }
-                };
-            } else {
-                self.hotkey = None;
-                let _ = self.hot_rx.try_recv();
-            }
-        }
-        ui.separator();
-        if ui
-            .add_enabled(
-                !self.busy() && self.watch.live.is_none(),
-                egui::Button::new("清空对话"),
-            )
-            .clicked()
-        {
-            self.history.clear();
-            self.first_audio = None;
-            self.captions.clear();
-            self.network.clear();
-            self.pending_caption = None;
-            self.clear_transcript();
-            self.watch.last = None;
-        }
-    }
-
-    fn composer(&mut self, ui: &mut egui::Ui) {
-        let context = ui.ctx().clone();
-        let live = self.watch.live.is_some();
-        if !live && (self.has_model() || self.hybrid.ready()) {
-            ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut self.auto_attach, "提问时自动附带当前画面")
-                    .on_hover_text("每次提问发送同一帧的全景和原图局部，含玩家框、目标、技能栏和右侧信息。可能包含聊天和角色名，无需开启定时看图或游戏操作。");
-                let hint = if !self.auto_attach {
-                    "仅文字 · 仍可手动附图"
-                } else if self.hybrid.ready() && !self.has_model() {
-                    "角色和地名仅在本机读取"
-                } else if self.hybrid.ready() && self.image_unsupported() {
-                    "本机看图 · 问答模型仅文字"
-                } else if self.image_unsupported() {
-                    "仅文字 · 模型不支持图片"
-                } else if !self.watch.has_picture() {
-                    "暂无画面 · 仅发文字"
-                } else {
-                    "语音和文字 · 全景＋原图局部"
-                };
-                ui.colored_label(MUTED, hint);
-            });
-        }
-        self.input_controls(ui);
-        let input = ui.add_enabled(
-            !self.busy(),
-            egui::TextEdit::singleline(&mut self.draft)
-                .desired_width(f32::INFINITY)
-                .char_limit(500)
-                .hint_text(if self.control.enabled() {
-                    "输入游戏指令或提问，如「帮我完成当前追踪的任务」"
-                } else if live {
-                    "随时插话，问当前游戏画面…"
-                } else {
-                    "问任务、怪物、副本或配装…"
-                }),
-        );
-        let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        ui.horizontal_wrapped(|ui| {
-            let typed = !self.draft.trim().is_empty() && !self.busy();
-            let send = if live
-                || ((self.hybrid.ready() || (self.has_model() && !self.image_unsupported()))
-                    && self.auto_attach
-                    && self.watch.has_picture())
-            {
-                "看图提问"
-            } else {
-                "发送文字"
-            };
-            if ui
-                .add_enabled(typed && self.frozen.is_none(), egui::Button::new(send))
-                .clicked()
-                || (typed && enter && self.frozen.is_none())
-            {
-                let question = std::mem::take(&mut self.draft);
-                self.frozen = None;
-                self.texture = None;
-                self.ask(&context, question, None);
-            }
-            if self.manual_input_active() {
-                self.finish_button(ui);
-                if ui.button("取消聆听").clicked() {
-                    self.cancel_input();
-                    self.notice = "已取消聆听，未发送问题。".into();
-                }
-            } else if ui
-                .add_enabled(
-                    self.input.can_transcribe(),
-                    egui::Button::new(
-                        if self.mood == Mood::Thinking || self.pending_answer.is_some() {
-                            "单次转写（仅本机）"
-                        } else {
-                            "按一下说话"
-                        },
-                    ),
-                )
-                .clicked()
-            {
-                self.start_input(&context, false);
-            }
-            if self.mood == Mood::Speaking && ui.button("停止播报").clicked() {
-                self.stop_speech();
-            }
-            if live {
-                if ui.button("打断解说").clicked() {
-                    self.watch.interrupt();
-                    self.stop_speech();
-                    self.notice = "已打断，仍在观察游戏画面。".into();
-                }
-            } else if ui
-                .add_enabled(
-                    self.snapshot.is_some() && !self.busy(),
-                    egui::Button::new("预览附图"),
-                )
-                .clicked()
-            {
-                self.frozen = self.snapshot.clone();
-                if let Some(snapshot) = &self.frozen {
-                    let load = |name, rgba: &image::RgbaImage| {
-                        let image = egui::ColorImage::from_rgba_unmultiplied(
-                            [rgba.width() as usize, rgba.height() as usize],
-                            rgba.as_raw(),
-                        );
-                        context.load_texture(name, image, egui::TextureOptions::LINEAR)
-                    };
-                    self.texture = Some([
-                        load("frozen-game-preview", &snapshot.preview.to_rgba8()),
-                        load(
-                            "frozen-game-details",
-                            &question_images::details(&snapshot.original, &self.options),
-                        ),
-                    ]);
-                }
-            }
-        });
-        if let Some(textures) = &self.texture {
-            ui.horizontal(|ui| {
-                let ratios = textures.each_ref().map(|tex| tex.aspect_ratio());
-                let height = ((ui.available_width() - ui.spacing().item_spacing.x)
-                    / (ratios[0] + ratios[1]))
-                    .min(152.0);
-                for (texture, ratio) in textures.iter().zip(ratios) {
-                    ui.image((texture.id(), vec2(height * ratio, height)));
-                }
-            });
-            ui.label(
-                RichText::new("仅本次发送上方冻结画面的全景和原图局部，可能含聊天和角色名。")
-                    .color(MUTED),
-            );
-            ui.horizontal(|ui| {
-                let can_attach = !self.draft.trim().is_empty() && !self.busy() && self.has_model();
-                if ui
-                    .add_enabled(can_attach, egui::Button::new("同意并发送此画面"))
-                    .clicked()
-                {
-                    let question = std::mem::take(&mut self.draft);
-                    let attachment = self.frozen.take();
-                    self.texture = None;
-                    self.ask(&context, question, attachment);
-                }
-                if ui.button("丢弃画面").clicked() {
-                    self.frozen = None;
-                    self.texture = None;
-                }
-            });
-        } else {
-            let hint = if self.control.uses_model() {
-                "AI 看图执行已授权。指令会随游戏窗口画面发送给所选模型。Ctrl+Alt+F9 急停。"
-            } else if live {
-                "在线解说会持续发送游戏窗口帧和你的问题。语音在本机转写，随时可停止。"
-            } else if self.control.enabled() {
-                "本地游戏操作已开启。说「停止操作」或按 Ctrl+Alt+F9 急停。"
-            } else if self.hybrid.ready() && !self.has_model() {
-                "本机可读角色、等级和地名。接入问答模型后可处理复杂问题。"
-            } else if self.hybrid.ready() {
-                "简单看图优先在本机处理。结果存疑或问题复杂时交给问答模型，图片可能含聊天和角色名。"
-            } else if !self.has_model() {
-                "当前仅本地观察。可在左侧「模型接入」选择 CC Switch。"
-            } else {
-                "普通问答可带线索和最近三轮对话。角色快读只发问题和两张图。附图可能含聊天和角色名。"
-            };
-            ui.label(RichText::new(hint).size(12.0).color(MUTED));
-        }
-    }
-
     fn show_overlay(&self, context: &egui::Context) {
         let skin = self.skin;
         let mood = self.mood;
@@ -1698,6 +1252,7 @@ impl App {
 mod tests {
     use super::*;
     use azeroth_companion::realtime::VideoFrame;
+    use egui::vec2;
 
     #[test]
     fn provisional_reads_never_commit_or_survive_a_finished_or_cancelled_question() {
@@ -1752,8 +1307,8 @@ mod tests {
     }
 
     #[test]
-    fn automatic_picture_toggle_is_visible_and_independent_of_online_commentary() {
-        for size in [vec2(820., 600.), vec2(1060., 760.)] {
+    fn settings_navigation_preserves_the_session_draft_and_attachment_consent() {
+        for size in [vec2(820., 600.), vec2(1060., 760.), vec2(1366., 1256.)] {
             let ctx = egui::Context::default();
             theme(&ctx);
             let mut app = App::new();
@@ -1763,7 +1318,7 @@ mod tests {
                 key: String::new(),
             };
             app.models = providers::Models::new(true);
-            app.session = Some(Session::synthetic_video(Duration::ZERO));
+            app.session = Some(Session::synthetic_image(image::RgbaImage::new(320, 180), Duration::ZERO));
             app.watch
                 .update_picture(&ctx, app.session.as_ref().unwrap().video().as_deref());
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
@@ -1793,27 +1348,81 @@ mod tests {
                     })
                     .unwrap_or_else(|| panic!("找不到 {name} @ {size:?}"))
             };
-            let _ = draw(&mut app, vec![]);
-            let output = draw(&mut app, vec![]);
-            let pos = locate(&output, "提问时自动附带当前画面");
-            locate(&output, "看图提问");
-            assert!(app.auto_attach && app.watch.live.is_none());
-            for pressed in [true, false] {
-                let _ = draw(
-                    &mut app,
-                    vec![
+            let click = |app: &mut App, name: &str| {
+                let _ = draw(app, vec![]);
+                let pos = locate(&draw(app, vec![]), name);
+                for pressed in [true, false] {
+                    let _ = draw(app, vec![
                         egui::Event::PointerMoved(pos),
                         egui::Event::PointerButton {
-                            pos,
-                            button: egui::PointerButton::Primary,
-                            pressed,
-                            modifiers: egui::Modifiers::NONE,
+                            pos, button: egui::PointerButton::Primary,
+                            pressed, modifiers: egui::Modifiers::NONE,
                         },
-                    ],
-                );
+                    ]);
+                }
+            };
+            app.draft = "我正在输入的问题".into();
+            app.caption("你", "上一个问题".into());
+            let _ = draw(&mut app, vec![]);
+            let output = draw(&mut app, vec![]);
+            for name in ["看图提问", "按一下说话", "连续语音", "预览附图", "停止捕捉", "上一个问题"] {
+                locate(&output, name);
             }
+            for name in ["提问时自动附带当前画面", "输入设备", "AI 看图执行", "一键接入", "允许操作游戏", "播报音色"] {
+                assert!(!output.shapes.iter().any(|s| matches!(&s.shape,
+                    egui::Shape::Text(t) if t.galley.text() == name)), "主界面仍显示 {name}");
+            }
+            assert!(app.auto_attach && app.watch.live.is_none());
+            click(&mut app, "设置");
+            assert!(app.settings_open);
+            click(&mut app, "提问时自动附带当前画面");
             assert!(!app.auto_attach && app.watch.live.is_none());
+            for (tab, label) in [
+                ("语音输入", "输入设备"),
+                ("语音播报", "播报音色"),
+                ("游戏画面", "目标框位置"),
+                ("游戏操作", "允许操作游戏"),
+                ("知识与记忆", "重新加载知识包"),
+                ("外观与浮窗", "显示桌面浮窗（鼠标穿透）"),
+            ] {
+                click(&mut app, tab);
+                locate(&draw(&mut app, vec![]), label);
+            }
+            click(&mut app, "返回对话");
+            assert!(!app.settings_open && app.session.is_some() && app.watch.has_picture());
+            assert_eq!(app.draft, "我正在输入的问题");
+            assert_eq!(app.captions.len(), 1);
             locate(&draw(&mut app, vec![]), "发送文字");
+
+            // A pending manual attachment must survive navigation, but Enter
+            // must never bypass its explicit confirmation.
+            let frame = app.session.as_ref().unwrap().question_frame().unwrap();
+            let observation = azeroth_companion::model::Observation {
+                game: app.options.game.clone(), minimap: String::new(),
+                tracker: String::new(), target: String::new(),
+            };
+            app.snapshot = Some(Arc::new(Snapshot {
+                time: frame.video.time, player: None, server: false, dialog: None,
+                result: azeroth_companion::model::recognize(&observation), observation,
+                frame_size: frame.original.dimensions(), original: frame.original,
+                preview: image::DynamicImage::ImageRgba8(frame.video.preview.clone()),
+            }));
+            click(&mut app, "预览附图");
+            assert!(app.frozen.is_some() && app.texture.is_some());
+            click(&mut app, "设置");
+            let key = |key| egui::Event::Key {
+                key, physical_key: None, pressed: true, repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let _ = draw(&mut app, vec![key(egui::Key::Escape)]);
+            assert!(!app.settings_open);
+            locate(&draw(&mut app, vec![]), "同意并发送此画面");
+            ctx.memory_mut(|m| m.request_focus(egui::Id::new("chat-draft")));
+            let _ = draw(&mut app, vec![key(egui::Key::Enter)]);
+            assert!(app.frozen.is_some() && app.pending_answer.is_none());
+            click(&mut app, "丢弃画面");
+            assert!(app.texture.is_none() && app.frozen.is_none());
+            assert_eq!(app.draft, "我正在输入的问题");
         }
     }
 

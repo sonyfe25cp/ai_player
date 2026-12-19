@@ -32,7 +32,7 @@ pub fn question_with_evidence(question: &str, energy: bool) -> String {
             );
         }
     }
-    if question.contains("单人") || question.contains("单练") {
+    if has(question, "单人 单练") && has(question, "练级 打怪 选怪 杀怪 升级") {
         text.push_str("第二句只给一条简短的单人选怪建议，不推荐组队，不编造技能效果。");
     }
     text
@@ -67,6 +67,21 @@ pub fn checked_for(question: &str, raw: &str, ocr: Option<&str>, energy: bool) -
         {
             return None;
         }
+    }
+    if !has(
+        question,
+        "建议 下一步 怎么 如何 该 需要 选哪 做什么 练级 升级",
+    ) {
+        // A speculative HUD read may help, but a fixed second sentence
+        // must not turn a simple question into unsolicited advice.
+        let observation = answer
+            .split("建议")
+            .next()?
+            .split('。')
+            .next()?
+            .trim()
+            .trim_end_matches(['！', '!', '.']);
+        return (!observation.is_empty()).then(|| format!("{observation}。"));
     }
     Some(answer)
 }

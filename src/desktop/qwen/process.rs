@@ -228,6 +228,31 @@ mod tests {
     const DONE: &[u8] = b"[Pipeline] Generation done : 1 frames\r\n[Perf] Total 71.4 ms (1 frames, 17.34 ms/frame AR, audio 0.08 s, RTF 0.893)\r\n";
 
     #[test]
+    #[ignore = "requires installed Qwen3-TTS, no playback"]
+    fn installed_engine_streams_distinct_lines_and_stops_on_cancel() -> Result<()> {
+        let mut child = Process::spawn("serena", 0)?;
+        let cancel = AtomicBool::new(false);
+        let mut previous = Vec::new();
+        for text in ["你好。", "先看一下任务日志。", "你的等级是三十五级。"] {
+            let mut pcm = Vec::new();
+            child.generate(text, &cancel, |packet| {
+                pcm.extend(packet);
+                Ok(())
+            })?;
+            assert!(child.alive() && pcm.len() >= FRAME_BYTES);
+            assert_ne!(pcm, previous);
+            previous = pcm;
+        }
+        let result = child.generate("我们再看一看这条路怎么走。", &cancel, |_| {
+            cancel.store(true, Ordering::Relaxed);
+            Ok(())
+        });
+        assert!(result.is_err() && cancel.load(Ordering::Relaxed));
+        assert!(!child.alive());
+        Ok(())
+    }
+
+    #[test]
     fn consecutive_lines_accept_either_pipe_order_and_split_samples() -> Result<()> {
         let (tx, events) = mpsc::sync_channel(16);
         let cancel = AtomicBool::new(false);

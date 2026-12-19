@@ -4,6 +4,7 @@ use super::{
     capture::Apartment,
     selection_ocr::{Filter, read},
 };
+use azeroth_companion::companion_state::PlayerReading;
 use image::{Rgba, RgbaImage, imageops};
 use windows::{Globalization::Language, Media::Ocr::OcrEngine, core::HSTRING};
 
@@ -14,30 +15,9 @@ pub(super) fn preview(image: &RgbaImage) -> Option<String> {
     let _apartment = Apartment::new().ok()?;
     let language = Language::CreateLanguage(&HSTRING::from("zh-Hans")).ok()?;
     let engine = OcrEngine::TryCreateFromLanguage(&language).ok()?;
-    let crop = |x, y, w, h| imageops::crop_imm(image, x, y, w, h).to_image();
-    // Backgrounds change through the translucent frame. Compare the continuous
-    // green channel with an independent mask on the gold strokes.
-    let label = crop(519, 790, 119, 16);
-    let first = green(&engine, &label)?;
-    let mask = read(&engine, &label, Filter::Gold)?;
-    let name = confirmed_name(&label, &first, &mask).or_else(|| {
-        // A translucent background can merge two glyphs at a tight crop.
-        // Change the surrounding pixels, then require two identical readings.
-        let wider = read(&engine, &crop(514, 777, 132, 27), Filter::Gold)?;
-        confirmed_name(&label, &first, &wider).or_else(|| confirmed_name(&label, &mask, &wider))
-    })?;
-    let digits = crop(449, 828, 24, 15);
-    // The light mask can erase thin strokes. Only retry an empty read,
-    // never choose between conflicting numbers based on a third reading.
-    let raw = read(&engine, &crop(448, 826, 26, 19), Filter::Original)?;
-    let bright = read(&engine, &digits, Filter::Light)?;
-    let level = confirmed_level(&raw, &if bright.is_empty() {
-        green(&engine, &digits)?
-    } else {
-        bright
-    })?;
+    let PlayerReading { name, level } = reading(&engine, image)?;
     let mut answer = format!("{name} · {level} 级");
-    let map = crop(1723, 35, 101, 16);
+    let map = imageops::crop_imm(image, 1723, 35, 101, 16).to_image();
     if let Some(zone) = read(&engine, &map, Filter::Original)
         && (2..=8).contains(&zone.chars().count())
         && zone.chars().all(han)
@@ -47,6 +27,40 @@ pub(super) fn preview(image: &RgbaImage) -> Option<String> {
         answer.push_str(&zone);
     }
     Some(answer)
+}
+
+// The capture worker already owns a WinRT apartment and an OCR engine.
+// Keep the two readings structured and local, separate from the OCR request.
+pub(super) fn reading(engine: &OcrEngine, image: &RgbaImage) -> Option<PlayerReading> {
+    if image.dimensions() != (1922, 1112) {
+        return None;
+    }
+    let crop = |x, y, w, h| imageops::crop_imm(image, x, y, w, h).to_image();
+    // Backgrounds change through the translucent frame. Compare the continuous
+    // green channel with an independent mask on the gold strokes.
+    let label = crop(519, 790, 119, 16);
+    let first = green(engine, &label)?;
+    let mask = read(engine, &label, Filter::Gold)?;
+    let name = confirmed_name(&label, &first, &mask).or_else(|| {
+        // A translucent background can merge two glyphs at a tight crop.
+        // Change the surrounding pixels, then require two identical readings.
+        let wider = read(engine, &crop(514, 777, 132, 27), Filter::Gold)?;
+        confirmed_name(&label, &first, &wider).or_else(|| confirmed_name(&label, &mask, &wider))
+    })?;
+    let digits = crop(449, 828, 24, 15);
+    // The light mask can erase thin strokes. Only retry an empty read,
+    // never choose between conflicting numbers based on a third reading.
+    let raw = read(engine, &crop(448, 826, 26, 19), Filter::Original)?;
+    let bright = read(engine, &digits, Filter::Light)?;
+    let level = confirmed_level(
+        &raw,
+        &if bright.is_empty() {
+            green(engine, &digits)?
+        } else {
+            bright
+        },
+    )?;
+    Some(PlayerReading { name, level })
 }
 
 fn green(engine: &OcrEngine, image: &RgbaImage) -> Option<String> {

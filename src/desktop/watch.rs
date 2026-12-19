@@ -1,4 +1,4 @@
-use super::{ACCENT, App, MUTED, Mood, Options, Settings, Snapshot, egui, vitals::Vitals};
+use super::{ACCENT, App, Mood, Options, Settings, Snapshot, egui, vitals::Vitals};
 use azeroth_companion::{
     coach::Coach,
     realtime::{Event, Live, VideoFrame},
@@ -83,6 +83,21 @@ impl Default for Watch {
 }
 
 impl Watch {
+    pub(super) fn needs_attention(&self, now: Instant) -> bool {
+        self.bars && self.vitals.needs_attention(now)
+    }
+
+    pub(super) fn route(&self) -> (&str, &str) {
+        (
+            self.destination.lines().next().unwrap_or_default(),
+            &self.destination,
+        )
+    }
+
+    pub(super) fn responding(&self) -> bool {
+        self.answering
+    }
+
     pub fn status(&self) -> String {
         if self.timed() {
             format!("定时看图  ·  已提交 {} 帧", self.sent)
@@ -104,6 +119,20 @@ impl Watch {
         self.last = None;
         self.coach = Coach::default();
         self.vitals = Vitals::default();
+    }
+
+    pub(super) fn preview(&self) -> Option<&egui::TextureHandle> {
+        self.picture.as_ref().map(|p| &p.texture)
+    }
+
+    pub(super) fn frame_info(&self) -> Option<String> {
+        self.picture.as_ref().map(|p| {
+            format!("窗口帧 #{}  ·  距采集 {} ms", p.seq, p.time.elapsed().as_millis())
+        })
+    }
+
+    pub(super) fn vitals_status(&self) -> Option<String> {
+        self.vitals.status()
     }
 
     pub fn has_picture(&self) -> bool {
@@ -164,22 +193,28 @@ impl App {
             return;
         }
         let source = session.video_source();
+        self.watch.destination = format!("{}\n{}", settings.model, settings.endpoint);
+        let shared = azeroth_companion::pi::SharedContext::new(self.live_context("", false).1);
+        shared.manage_automatic();
         let result = if timed {
-            Vision::start(&settings, allow_http, source).map(Connection::Timed)
+            Vision::start_with_agent(&settings, allow_http, source, shared.clone())
+                .map(Connection::Timed)
         } else {
-            Live::start(&settings, source).map(Connection::Realtime)
+            Live::start_with_agent(&settings, source, shared.clone()).map(Connection::Realtime)
         };
         match result {
             Ok(live) => {
+                self.reset_initiative();
+                self.companion.discard_reflection();
                 self.reset_voice_consent();
                 self.stop_speech();
                 self.frozen = None;
                 self.texture = None;
                 self.watch.last = None;
-                self.watch.destination = format!("{}\n{}", settings.model, settings.endpoint);
+                self.companion.live = Some(shared);
                 self.watch.live = Some(live);
                 self.notice = if timed {
-                    "已开始定时看图，正在请求第一条解说。"
+                    "已开始观察，等场景稳定且有新变化再解说。"
                 } else {
                     "正在建立实时会话，确认连接后开始发送画面。"
                 }
@@ -191,11 +226,13 @@ impl App {
 
     pub(super) fn watch_vitals(&mut self, context: &egui::Context, frame: &VideoFrame) {
         if self.watch.bars
+            && self.options.game == azeroth_companion::model::GAME
             && self.options.target == Options::game_layout().target
             && let Some(text) = self.watch.vitals.observe(frame)
             && !self.watch.answering
             && self.watch.partial.is_empty()
         {
+            self.pause_for_warning(frame.time);
             self.commentary(context, "溪灯  /  血蓝提醒", text, false);
         }
     }
@@ -204,6 +241,11 @@ impl App {
         if self.watch.live.take().is_none() {
             return;
         }
+        self.stop_initiative();
+        self.companion.discard_reflection();
+        self.companion.live = None;
+        self.companion.live_question = None;
+        self.companion.event = None;
         self.finish_voice_locally();
         if self.watch.answering {
             self.finish_question(false);
@@ -218,8 +260,15 @@ impl App {
         self.notice = "已停止在线解说。主动观察已切回本地。".into();
     }
 
-    pub(super) fn ask_live(&mut self, question: String) {
+    pub(super) fn ask_live(&mut self, question: String, voice: bool) {
         let Some(live) = &self.watch.live else { return };
+        let event = self.companion.event.is_some();
+        let (binding, turn) = self.live_context(&question, voice);
+        if let Some(shared) = &self.companion.live {
+            shared.set_automatic(false);
+            shared.replace(turn);
+        }
+        self.companion.live_question = (!event).then(|| (question.clone(), binding));
         match live.ask(question) {
             Ok(()) => {
                 self.watch.partial.clear();
@@ -227,13 +276,22 @@ impl App {
                 self.notice = "正在结合最近画面回答，随时可以继续提问。".into();
             }
             Err(error) => {
+                self.companion.live_question = None;
+                self.companion.event = None;
+                self.refresh_live_context();
                 self.finish_question(false);
                 self.notice = error.to_string();
             }
         }
     }
 
-    fn commentary(&mut self, context: &egui::Context, who: &str, text: String, answer: bool) {
+    pub(super) fn commentary(
+        &mut self,
+        context: &egui::Context,
+        who: &str,
+        text: String,
+        answer: bool,
+    ) {
         self.caption(who, text.clone());
         self.watch.last = Some((Instant::now(), text.clone()));
         if answer && self.narrator.previewing {
@@ -252,8 +310,15 @@ impl App {
                     .coach
                     .observe(frame.time, &frame.observation, &frame.result)
         {
-            let text = format!("看到  {}\n建议  {}", cue.happened, cue.advice);
-            self.commentary(context, "溪灯  /  本地观察", text, false);
+            let text = if cue.advice.trim().is_empty() {
+                cue.happened
+            } else {
+                format!("看到  {}\n建议  {}", cue.happened, cue.advice)
+            };
+            if self.allow_comment(&text) {
+                self.remember_comment(&text, None);
+                self.commentary(context, "溪灯  /  本地观察", text, false);
+            }
         }
     }
 
@@ -268,13 +333,42 @@ impl App {
                     }
                 }
                 Event::Uploaded(count) => self.watch.sent = count,
-                Event::Partial(text) => self.watch.partial = text,
-                Event::Final(text) => {
+                Event::Partial(text) => {
+                    // Unsolicited text must pass the full semantic check before display.
+                    if self.watch.answering && self.companion.event.is_none() {
+                        self.watch.partial = text;
+                    }
+                }
+                Event::Final(mut text) => {
                     self.watch.partial.clear();
-                    let answer = std::mem::take(&mut self.watch.answering);
+                    let moment = self.companion.event.take();
+                    let answer = std::mem::take(&mut self.watch.answering) && moment.is_none();
                     if answer {
                         self.finish_question(true);
+                        if let Some((question, binding)) = self.companion.live_question.take() {
+                            self.companion.split_dialogue(
+                                &binding,
+                                &question,
+                                &mut text,
+                                Instant::now(),
+                            );
+                            self.companion.record_online(&binding, &question, &text);
+                        }
+                        if text.is_empty() {
+                            self.refresh_live_context();
+                            self.notice = "溪灯暂时保持安静。".into();
+                            continue;
+                        }
+                    } else if moment
+                        .as_ref()
+                        .is_some_and(|m| !self.moment_still_welcome(m))
+                        || (moment.is_some() && !self.allow_moment_text(&text))
+                        || (moment.is_none() && !self.allow_comment(&text))
+                    {
+                        self.refresh_live_context();
+                        continue;
                     }
+                    self.remember_comment(&text, moment.map(|m| m.key()).as_deref());
                     self.notice = "继续观察中，随时可以插话。".into();
                     let who = if self.watch.timed() {
                         "溪灯  /  定时看图"
@@ -285,7 +379,22 @@ impl App {
                 }
                 Event::Quiet => {
                     self.watch.partial.clear();
-                    if std::mem::take(&mut self.watch.answering) {
+                    self.companion.live_question = None;
+                    self.refresh_live_context();
+                    if let Some(moment) = self.companion.event.take() {
+                        self.watch.answering = false;
+                        if matches!(
+                            moment,
+                            azeroth_companion::companion_state::Moment::MapChanged { .. }
+                        ) || !self.moment_still_welcome(&moment)
+                        {
+                            self.refresh_live_context();
+                            continue;
+                        }
+                        let text = self.moment_line(&moment);
+                        self.remember_comment(&text, Some(&moment.key()));
+                        self.commentary(context, "溪灯  /  旅途", text, false);
+                    } else if std::mem::take(&mut self.watch.answering) {
                         self.finish_question(false);
                         self.notice = "没有得到明确回答。试试打开对应面板再问。".into();
                     }
@@ -298,23 +407,10 @@ impl App {
         }
     }
 
-    pub(super) fn watch_controls(&mut self, ui: &mut egui::Ui) {
-        if let Some(picture) = &self.watch.picture {
-            let size = picture.texture.size_vec2();
-            ui.image((
-                picture.texture.id(),
-                size * (158.0 / size.y).min(ui.available_width() / size.x),
-            ));
-            ui.colored_label(
-                MUTED,
-                format!(
-                    "窗口帧 #{}   ·   距采集 {} ms",
-                    picture.seq,
-                    picture.time.elapsed().as_millis()
-                ),
-            );
-        }
-        if self.options.target == Options::game_layout().target {
+    pub(super) fn capture_preferences(&mut self, ui: &mut egui::Ui) {
+        if self.options.game == azeroth_companion::model::GAME
+            && self.options.target == Options::game_layout().target
+        {
             if ui
                 .checkbox(&mut self.watch.bars, "估算生命与法力（左下双条布局）")
                 .changed()
@@ -333,16 +429,20 @@ impl App {
             self.watch.coach = Coach::default();
             self.watch.last = None;
         }
-        ui.separator();
-        ui.heading("02  ·  模型接入");
+    }
+
+    pub(super) fn model_preferences(&mut self, ui: &mut egui::Ui) {
         if self.watch.live.is_none() {
             self.model_controls(ui);
         } else {
             ui.colored_label(ACCENT, &self.watch.destination);
             if self.watch.timed() {
-                ui.label("画面有变化时约每 10 秒请求一次。提问会额外发送画面。");
+                ui.label("新场景自动对比每小时最多 12 次，提问和升级换图另计。");
             }
         }
+    }
+
+    pub(super) fn read_aloud_preference(&mut self, ui: &mut egui::Ui) {
         ui.add_enabled(
             self.speech,
             egui::Checkbox::new(&mut self.watch.read_aloud, "自动朗读解说和建议"),

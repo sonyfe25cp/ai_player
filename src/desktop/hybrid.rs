@@ -122,7 +122,8 @@ impl Early {
     pub(super) fn begin(app: &App, ended: Instant, question: String) -> Option<Self> {
         let hud = azeroth_companion::assistant::focus::eligible(&question)
             || preview::player_analysis(&question);
-        if !hud
+        if app.options.game != azeroth_companion::model::GAME
+            || !hud
             || !app.auto_attach
             || !app.hybrid.ready()
             || app.watch.live.is_some()
@@ -212,9 +213,11 @@ impl Early {
             || self.id != reader?.id
             || Some(self.focus) != focus
             || self.ended.elapsed() > Duration::from_millis(1550)
+            || self.frame.video.time >= frame.as_ref()?.video.time
             || !app.session.as_ref()?.question_guard()(self.frame.video.time)
             || !same_hud(&self.frame.original, &frame.as_ref()?.original, self.focus)
-            || question_images::energy_bar(&self.frame.original,&app.options) != question_images::energy_bar(&frame.as_ref()?.original,&app.options)
+            || question_images::energy_bar(&self.frame.original, &app.options)
+                != question_images::energy_bar(&frame.as_ref()?.original, &app.options)
         {
             return None;
         }
@@ -232,22 +235,27 @@ fn same_hud(previous: &image::RgbaImage, current: &image::RgbaImage, focus: Focu
     // Label backgrounds and animated cooldowns change every frame. Compare
     // the bright strokes in the same native crops used by the independent OCR.
     let unchanged = |x0, y0, x1, y1| {
-        let stroke=|img:&image::RgbaImage,x,y| {
-            let [r,g,b,_]=img.get_pixel(x,y).0;
-            r>172 && g>146 && (b<130 || b>168)
+        let stroke = |img: &image::RgbaImage, x, y| {
+            let [r, g, b, _] = img.get_pixel(x, y).0;
+            r > 172 && g > 146 && !(130..=168).contains(&b)
         };
-        let mut changes=0;
+        let mut changes = 0;
         for y in y0..y1 {
             for x in x0..x1 {
-                if stroke(previous,x,y)!=stroke(current,x,y) {changes+=1;}
-                if changes>4 {return false;}
+                if stroke(previous, x, y) != stroke(current, x, y) {
+                    changes += 1;
+                }
+                if changes > 4 {
+                    return false;
+                }
             }
         }
         true
     };
     match focus {
         Focus::Player => {
-            unchanged(519,790,638,806) && unchanged(448,826,474,845)
+            unchanged(519, 790, 638, 806)
+                && unchanged(448, 826, 474, 845)
                 && unchanged(1723, 35, 1824, 51)
         }
         Focus::Selection { top, bottom } => {
@@ -264,10 +272,10 @@ impl Reader {
         prompt: &str,
         images: &[&[u8]],
     ) -> Option<String> {
-        if let Some(rx) = early
-            && let Ok(Some(text)) = rx.recv_timeout(Duration::from_secs(4))
-        {
-            return Some(text);
+        if let Some(rx) = early {
+            // This is the very same image and prompt. Don't spend another
+            // full timeout submitting it to the single local worker again.
+            return rx.recv_timeout(Duration::from_secs(4)).ok().flatten();
         }
         (self.read)(&self.id, system, prompt, images).ok()
     }
@@ -282,13 +290,26 @@ impl Reader {
     ) -> Option<String> {
         let refs: Vec<_> = images.iter().map(Vec::as_slice).collect();
         let prompt = preview::question_with_evidence(question, energy);
-        let raw = self.raw(early, preview::INSTRUCTIONS, &prompt, &refs)?;
+        // A confirmed pause gives us two different frames with the same
+        // player HUD and a measured yellow lower rail on both. Only this
+        // observation can stand alone if the local model stalls or abstains.
+        let measured = early.is_some() && energy && preview::player_analysis(question);
+        let raw = match early {
+            Some(rx) if measured => rx.recv_timeout(Duration::from_millis(320)).ok().flatten(),
+            other => self.raw(other, preview::INSTRUCTIONS, &prompt, &refs),
+        };
         let ocr = evidence
             .recv_timeout(Duration::from_millis(180))
             .ok()
             .flatten();
-        preview::checked_for(question, &raw, ocr.as_deref(), energy)
+        raw.as_deref()
+            .and_then(|text| preview::checked_for(question, text, ocr.as_deref(), energy))
             .or_else(|| preview::measured_preview(question, ocr.as_deref(), energy))
+            .or_else(|| {
+                measured.then(|| {
+                    "头像下方是黄色能量条。单凭颜色还不能确定职业，需要核对技能图标。".to_owned()
+                })
+            })
     }
 
     pub(super) fn answer(
@@ -297,11 +318,22 @@ impl Reader {
         images: &[&[u8]],
         evidence: mpsc::Receiver<Option<String>>,
         early: Option<Prepared>,
-    ) -> Option<String> {
-        let raw = self.raw(early, local_read::INSTRUCTIONS, question, images)?;
+    ) -> (Option<String>, Option<local_read::LevelCheck>) {
+        let raw = self.raw(early, local_read::INSTRUCTIONS, question, images);
         // A missing or late independent read never counts as confirmation.
-        let ocr = evidence.recv_timeout(Duration::from_millis(200)).ok()?;
-        local_read::checked_answer(question, &raw, ocr.as_deref())
+        let ocr = evidence
+            .recv_timeout(Duration::from_millis(200))
+            .ok()
+            .flatten();
+        let direct = raw
+            .as_deref()
+            .and_then(|text| local_read::checked_answer(question, text, ocr.as_deref()));
+        let check = if direct.is_none() {
+            local_read::LevelCheck::for_question(question, raw.as_deref(), ocr.as_deref())
+        } else {
+            None
+        };
+        (direct, check)
     }
 }
 
@@ -477,6 +509,54 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_changed_label_or_level_invalidates_a_paused_read() {
+        let before = RgbaImage::new(1922, 1112);
+        let mut after = before.clone();
+        let bright = Rgba([233, 211, 37, 255]);
+        after.put_pixel(761, 395, bright);
+        assert!(same_hud(&before, &after, Focus::Player));
+        for (x, y) in [(523, 790), (452, 833), (1731, 40)] {
+            let mut next = after.clone();
+            for i in 0..10 {
+                next.put_pixel(x + i, y, bright);
+            }
+            assert!(!same_hud(&before, &next, Focus::Player));
+        }
+        assert!(!same_hud(&before, &RgbaImage::new(1, 1), Focus::Player));
+        let selection = Focus::Selection {
+            top: 200,
+            bottom: 292,
+        };
+        for i in 0..10 {
+            after.put_pixel(1650 + i, 221, bright);
+        }
+        assert!(!same_hud(&before, &after, selection));
+    }
+
+    #[test]
+    fn a_verified_resource_read_never_invents_a_class_or_level() {
+        let question = "我现在是什么职业？根据资源条和技能栏说明依据，再给一条单人练级建议。";
+        let empty = || {
+            let (tx, rx) = mpsc::channel();
+            tx.send(None).unwrap();
+            rx
+        };
+        let read = |q, energy| demo().preliminary(q, &[], energy, empty(), Some(empty()));
+        let answer = read(question, true).unwrap();
+        assert!(answer.contains("黄色能量条"));
+        assert!(!answer.contains('级') && !answer.contains("潜行者"));
+        assert!(read(question, false).is_none());
+        assert!(read("给我推荐装备", true).is_none());
+    }
+
+    #[test]
+    fn failed_preload_does_not_issue_a_duplicate_inference() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(None).unwrap();
+        assert_eq!(demo().raw(Some(rx), "", "", &[]), None);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn remote_can_start_before_preview_and_only_its_final_text_enters_history() {
         use axum::{Json, Router, routing::post};
@@ -607,7 +687,10 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             tx.send(ocr.map(str::to_owned)).unwrap();
             assert_eq!(
-                reader.answer(question, &[&[1], &[2]], rx, None).as_deref(),
+                reader
+                    .answer(question, &[&[1], &[2]], rx, None)
+                    .0
+                    .as_deref(),
                 expected
             );
         }

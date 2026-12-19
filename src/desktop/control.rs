@@ -341,18 +341,21 @@ impl App {
     }
 
     pub(super) fn game_command(&mut self, context: &egui::Context, text: &str) -> bool {
+        if self.options.game != azeroth_companion::model::GAME {
+            return false;
+        }
         let Some(parsed) = orders::parse(text) else {
             return false;
         };
         self.stop_speech();
-        self.watch.interrupt();
+        self.interrupt_agent();
         let response = match parsed {
             Order::Stop => {
                 self.disable_control("已按指令关闭游戏操作。");
                 "已停止，游戏操作已关闭。".to_owned()
             }
             order => match &mut self.control.armed {
-                None => "游戏操作已关闭。请先开始捕捉，手动勾选「允许操作游戏」，再发指令。".into(),
+                None => "游戏操作已关闭。请先开始捕捉，在「设置 → 游戏操作」勾选「允许操作游戏」，再发指令。".into(),
                 Some(armed) if armed.window.stop_requested() => {
                     self.disable_control("已急停。");
                     "已急停，游戏操作已关闭。".into()
@@ -480,14 +483,11 @@ impl App {
             }
             if self.control.armed.is_some() {
                 ui.colored_label(ACCENT, "键鼠已开启 · Ctrl+Alt+F9 急停");
-                if ui.button("立即停止").clicked() {
-                    self.disable_control("已急停，游戏操作已关闭。");
-                }
             } else {
                 ui.colored_label(
                     MUTED,
                     if self.watch.has_picture() {
-                        "只观察 · 开启前请核对左侧游戏按键"
+                        "只观察 · 开启前请核对下方游戏按键"
                     } else {
                         "只观察 · 开始捕捉后可开启键鼠"
                     },
@@ -501,7 +501,7 @@ impl App {
 
     pub(super) fn key_controls(&mut self, ui: &mut egui::Ui) {
         let keys = &mut self.control.keys;
-        egui::CollapsingHeader::new(format!("游戏按键  ·  选怪 {}  /  攻击 {}", keys.find, keys.attack)).id_salt("game-keys").show(ui, |ui| {
+        super::ui::section(ui, "游戏按键", |ui| {
             ui.label("用自己的话说目标，例如「帮我完成右边追踪的任务，再回去交付」。说「停止操作」可随时中止。");
             ui.add_enabled_ui(self.control.armed.is_none(), |ui| {
                 egui::Grid::new("game-bindings").show(ui, |ui| {
@@ -513,19 +513,19 @@ impl App {
                         ("任务日志", &mut keys.journal),
                     ] {
                         ui.label(label);
-                        ui.add(egui::TextEdit::singleline(value).hint_text("手动").desired_width(76.).char_limit(5));
+                        ui.add(egui::TextEdit::singleline(value).hint_text("手动").margin(egui::Margin::symmetric(8, 6)).desired_width(76.).char_limit(5));
                         ui.end_row();
                     }
                 });
                 ui.label("AI 使用 WASD 移动转向、QE 平移。技能槽按数字键，0 对应第十格，清空则禁止施法。");
                 ui.horizontal(|ui| {
                     ui.label("允许的技能槽");
-                    ui.add(egui::TextEdit::singleline(&mut keys.slots).desired_width(102.).char_limit(10));
+                    ui.add(egui::TextEdit::singleline(&mut keys.slots).margin(egui::Margin::symmetric(8, 6)).desired_width(102.).char_limit(10));
                 });
                 ui.label("技能名称（选填，随指令发给看图模型）");
-                ui.add(egui::TextEdit::singleline(&mut keys.spells).desired_width(275.).char_limit(260).hint_text("1=技能名，2=技能名"));
+                ui.add(egui::TextEdit::singleline(&mut keys.spells).margin(egui::Margin::symmetric(8, 6)).desired_width(f32::INFINITY).char_limit(260).hint_text("1=技能名，2=技能名"));
                 ui.label("鼠标轨迹 · Input Motion Profile v1");
-                ui.add(egui::TextEdit::singleline(&mut keys.profile).desired_width(275.).hint_text("profile.json 完整路径，留空用示例轨迹"));
+                ui.add(egui::TextEdit::singleline(&mut keys.profile).margin(egui::Margin::symmetric(8, 6)).desired_width(f32::INFINITY).hint_text("profile.json 完整路径，留空用示例轨迹"));
                 if ui.button("保存游戏按键").clicked() {
                     self.notice = match keys.save() {
                         Ok(()) => "已保存按键。游戏操作每次启动仍默认关闭。".into(),
@@ -541,6 +541,10 @@ impl App {
 }
 
 impl Control {
+    pub(super) fn status_text(&self) -> &str {
+        &self.status
+    }
+
     pub fn enabled(&self) -> bool {
         self.armed.is_some()
     }

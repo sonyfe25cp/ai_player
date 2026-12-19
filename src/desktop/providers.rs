@@ -121,15 +121,22 @@ impl Models {
 }
 
 impl App {
-    pub(super) fn model_status(&self, ui: &mut egui::Ui) {
-        if let Some(p) = &self.models.bound {
-            let transport = if p.insecure { "  ·  明文 HTTP" } else { "" };
-            ui.colored_label(
-                ACCENT,
-                format!("问答  ·  {}  /  {}{transport}", p.name, p.model),
-            );
+    pub(super) fn model_status(&self) -> String {
+        if self.watch.live.is_some() {
+            self.watch.status()
+        } else if let Some(p) = &self.models.bound {
+            let transport = if p.insecure { " · 明文 HTTP" } else { "" };
+            format!("{} / {}{transport}", p.name, p.model)
         } else if self.has_model() {
-            ui.colored_label(ACCENT, format!("问答  ·  {}", self.settings.model));
+            if self.settings.model.trim().is_empty() {
+                "未填写模型名".into()
+            } else {
+                self.settings.model.clone()
+            }
+        } else if self.hybrid.ready() {
+            "本机 · Qwen3-VL".into()
+        } else {
+            "仅本地".into()
         }
     }
 
@@ -144,6 +151,12 @@ impl App {
     pub(super) fn has_model(&self) -> bool {
         self.cc_bound()
             || (self.models.source == Source::Manual && !self.settings.endpoint.trim().is_empty())
+    }
+
+    // Two CC Switch profiles can share a URL and a model but use different accounts.
+    pub(super) fn memory_route(&self, route: &str) -> String {
+        let profile = self.models.bound.as_ref().map(Profile::memory_partition);
+        serde_json::json!([route, profile]).to_string()
     }
 
     pub(super) fn vision_destination(&self) -> (&str, &str) {
@@ -167,7 +180,42 @@ impl App {
         Ok((self.models.resolve(profile)?, profile.insecure))
     }
 
+    // Capture just the approved route. Reopening CC Switch can block on a
+    // database lock, so resolve the credential on the reflection thread.
+    pub(super) fn reflection_settings(
+        &self,
+        realtime: bool,
+    ) -> impl FnOnce() -> Result<(Settings, bool)> + Send + 'static + use<> {
+        let manual = self.manual_models().then(|| {
+            if realtime {
+                self.stream_settings().map(|s| (s, false))
+            } else {
+                self.model_settings()
+            }
+        });
+        let profile = self.models.bound.clone().filter(|_| self.cc_bound());
+        let directory = self.models.directory.clone();
+        let allow_http = self.models.confirm_http;
+        let stream_model = self.models.realtime_model.clone();
+        move || {
+            if let Some(result) = manual {
+                return result;
+            }
+            let p = profile.context("当前模型未接入")?;
+            let dir = directory.context("找不到 CC Switch 目录")?;
+            let mut settings = cc_switch::resolve_in(&dir, &p, allow_http)?;
+            if realtime {
+                settings.endpoint = p.realtime_endpoint().context("实时接入不可用")?;
+                if !stream_model.trim().is_empty() {
+                    settings.model = stream_model;
+                }
+            }
+            Ok((settings, !realtime && p.insecure))
+        }
+    }
+
     fn discard_model_context(&mut self) {
+        self.companion.revoke_model();
         self.disable_control("模型接入已变化，请重新授权游戏操作。");
         self.reset_voice_consent();
         self.history.clear();
@@ -280,7 +328,7 @@ impl App {
             });
             let can_start = self.watch.has_picture() && !self.busy();
             ui.collapsing("定时看图  /  普通视觉模型", |ui| {
-                ui.label("需支持图片输入。画面有变化时约每 10 秒对比一次，提问时立即看图。");
+                ui.label("需支持图片输入。有新变化且方便说话时才自动对比，每小时最多 12 次。提问和升级换图另计。");
                 ui.colored_label(
                     ACCENT,
                     "每次最多发送两张完整窗口图，可能含聊天和角色名，可能持续计费。",
@@ -332,7 +380,8 @@ impl App {
         };
         let before = self.models.selected;
         egui::ComboBox::from_id_salt("cc-provider")
-            .width(278.0)
+            .width(ui.available_width().min(440.0))
+            .truncate()
             .selected_text(label(selected))
             .show_ui(ui, |ui| {
                 for (index, profile) in self.models.profiles.iter().enumerate() {
@@ -379,7 +428,7 @@ impl App {
         }
         ui.colored_label(
             MUTED,
-            "接入后用合成图自动检测图片和视频流，可能计费。提问默认附带当前窗口图。",
+            "接入后用合成图自动检测图片和视频流，可能计费。提问时是否附图由上方开关控制。",
         );
         if ui
             .add_enabled(
@@ -391,6 +440,7 @@ impl App {
             match self.models.resolve(p) {
                 Ok(_) => {
                     self.history.clear();
+                    self.companion.revoke_model();
                     self.models.bound = Some(p.clone());
                     self.notice = format!(
                         "已接入 {} · {}。图片和视频流检测结果见「模型接入」。",
@@ -405,6 +455,29 @@ impl App {
         }
     }
 
+    fn finish_manual_edit(&mut self, focused: bool) {
+        if matches!(self.models.image_check, Check::Editing) {
+            let ready = !self.settings.model.trim().is_empty()
+                && assistant::endpoint(&self.settings.endpoint).is_ok();
+            if self.models.image_check.finish_edit(focused, ready) && !self.models.custom_realtime {
+                self.models.stream_check = Check::Queued;
+            }
+        }
+    }
+
+    // Closing the settings page also ends editing. Saved addresses must be
+    // checked once at startup even if the user never visits the model picker.
+    pub(super) fn finish_hidden_model_edits(&mut self) {
+        if !self.manual_models() || self.busy() || self.watch.live.is_some() {
+            return;
+        }
+        self.finish_manual_edit(false);
+        let config = &self.watch.settings;
+        let ready = !self.separate_stream()
+            || (!config.endpoint.trim().is_empty() && !config.model.trim().is_empty());
+        self.models.stream_check.finish_edit(false, ready);
+    }
+
     fn manual_controls(&mut self, ui: &mut egui::Ui) {
         ui.colored_label(
             MUTED,
@@ -412,11 +485,12 @@ impl App {
         );
         ui.colored_label(
             MUTED,
-            "结束编辑后用合成图自动检测，可能计费。提问默认附带当前窗口图。",
+            "结束编辑后用合成图自动检测，可能计费。提问时是否附图由上方开关控制。",
         );
         let (changed, focused) = connection_fields(ui, &mut self.settings, false);
         if changed {
             self.reset_voice_consent();
+            self.companion.revoke_model();
             self.disable_control("模型设置已变化，请重新授权游戏操作。");
             self.history.clear();
             self.frozen = None;
@@ -426,13 +500,7 @@ impl App {
                 self.models.stream_check = Check::Idle;
             }
         }
-        if matches!(self.models.image_check, Check::Editing) {
-            let ready = !self.settings.model.trim().is_empty()
-                && assistant::endpoint(&self.settings.endpoint).is_ok();
-            if self.models.image_check.finish_edit(focused, ready) && !self.models.custom_realtime {
-                self.models.stream_check = Check::Queued;
-            }
-        }
+        self.finish_manual_edit(focused);
         if ui.button("保存地址和模型").clicked() {
             self.notice = match save_settings(&self.settings) {
                 Ok(()) => "地址和模型已保存，密钥不落盘。".into(),
@@ -521,7 +589,8 @@ impl App {
 fn connection_fields(ui: &mut egui::Ui, config: &mut Settings, realtime: bool) -> (bool, bool) {
     let endpoint = ui.add(
         egui::TextEdit::singleline(&mut config.endpoint)
-            .desired_width(275.0)
+            .desired_width(f32::INFINITY)
+            .margin(egui::Margin::symmetric(10, 8))
             .hint_text(if realtime {
                 "wss://主机/v1/realtime"
             } else {
@@ -533,7 +602,8 @@ fn connection_fields(ui: &mut egui::Ui, config: &mut Settings, realtime: bool) -
     }
     let model = ui.add(
         egui::TextEdit::singleline(&mut config.model)
-            .desired_width(275.0)
+            .desired_width(f32::INFINITY)
+            .margin(egui::Margin::symmetric(10, 8))
             .hint_text(if realtime {
                 "实时模型名"
             } else {
@@ -543,7 +613,8 @@ fn connection_fields(ui: &mut egui::Ui, config: &mut Settings, realtime: bool) -
     let key = ui.add(
         egui::TextEdit::singleline(&mut config.key)
             .password(true)
-            .desired_width(275.0)
+            .desired_width(f32::INFINITY)
+            .margin(egui::Margin::symmetric(10, 8))
             .hint_text("API Key（仅本次运行）"),
     );
     (
@@ -669,6 +740,26 @@ mod tests {
         std::fs::remove_file(file)?;
         std::fs::remove_dir(dir)?;
         Ok(())
+    }
+
+    #[test]
+    fn saved_model_is_checked_once_even_if_settings_are_not_opened() {
+        let mut app = App::new();
+        app.models = Models::new(true);
+        app.settings = Settings {
+            endpoint: "https://example.invalid/v1".into(),
+            model: "demo".into(),
+            key: String::new(),
+        };
+        let ctx = Context::default();
+        let _ = ctx.run(RawInput::default(), |ctx| app.render(ctx));
+        assert!(matches!(app.models.image_check, Check::Queued));
+        assert!(matches!(app.models.stream_check, Check::Queued));
+        app.models.image_check = Check::Verified;
+        app.models.stream_check = Check::Verified;
+        let _ = ctx.run(RawInput::default(), |ctx| app.render(ctx));
+        assert!(matches!(app.models.image_check, Check::Verified));
+        assert!(matches!(app.models.stream_check, Check::Verified));
     }
 
     #[test]
