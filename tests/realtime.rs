@@ -403,6 +403,58 @@ async fn managed_updates_keep_streaming_and_revoke_only_unsolicited_inference() 
 }
 
 #[tokio::test]
+async fn deferred_scene_refreshes_before_reenabled_automatic_turn_and_is_charged_once() {
+    timeout(Duration::from_secs(12), async {
+        let context = SharedContext::new(TurnContext {
+            model: "demo".into(),
+            ..TurnContext::default()
+        });
+        context.manage_automatic();
+        let (live, mut ws, frames) = connect_with(Some(context.clone())).await;
+        emit(&mut ws, json!({"type":"session.updated"})).await;
+        image_bytes(&receive(&mut ws).await);
+        *frames.lock().unwrap() = frame(2, [0, 255, 0, 255]);
+        image_bytes(&receive(&mut ws).await);
+        *frames.lock().unwrap() = frame(3, [0, 0, 255, 255]);
+        assert!(
+            timeout(Duration::from_millis(1350), receive(&mut ws))
+                .await
+                .is_err()
+        );
+        assert_eq!(context.automatic_requests(), 0);
+        context.set_automatic(true);
+        let latest = receive(&mut ws).await;
+        *frames.lock().unwrap() = frame(3, [0, 0, 255, 255]);
+        let image = image::load_from_memory(&image_bytes(&latest))
+            .unwrap()
+            .to_rgb8();
+        assert!(image.get_pixel(0, 0)[2] > 245);
+        assert_eq!(receive(&mut ws).await["type"], "conversation.item.delete");
+        let request = receive(&mut ws).await;
+        assert_eq!(request["response"]["input"][1]["id"], latest["item"]["id"]);
+        assert_eq!(context.automatic_requests(), 1);
+        begin(&mut ws, &request, "auto", "").await;
+        complete(&mut ws, "auto", "略").await;
+        loop {
+            match live.poll() {
+                Some(Event::Quiet) => break,
+                Some(Event::Ready | Event::Uploaded(_)) => {}
+                None => sleep(Duration::from_millis(5)).await,
+                other => panic!("unexpected reply {other:?}"),
+            }
+        }
+        live.ask("现在几级？".into()).unwrap();
+        let current = receive(&mut ws).await;
+        let input = current["response"]["input"].as_array().unwrap();
+        assert_eq!(input.len(), 2);
+        assert_eq!(input[0]["id"], latest["item"]["id"]);
+        assert_eq!(context.automatic_requests(), 1);
+    })
+    .await
+    .expect("managed resumption used a stale frame or stalled");
+}
+
+#[tokio::test]
 async fn live_agent_respects_interruptions_and_keeps_events_out_of_player_history() {
     timeout(Duration::from_secs(12), async {
         let context = SharedContext::new(TurnContext {

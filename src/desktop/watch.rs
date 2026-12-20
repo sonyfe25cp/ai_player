@@ -43,6 +43,7 @@ struct Picture {
     time: Instant,
     pending: Option<Arc<VideoFrame>>,
     texture: Option<egui::TextureHandle>,
+    displayed: Option<Arc<egui::ColorImage>>,
 }
 
 enum PendingReply {
@@ -155,6 +156,7 @@ impl Watch {
         if let Some(picture) = &mut self.picture {
             picture.pending = None;
             picture.texture = None;
+            picture.displayed = None;
         }
     }
 
@@ -166,6 +168,13 @@ impl Watch {
         let picture = self.picture.as_mut()?;
         if let Some(frame) = picture.pending.take() {
             let image = super::ui::display_image(&frame.preview, size * context.pixels_per_point());
+            if picture.displayed.as_deref() == Some(&image) {
+                return picture.texture.as_ref();
+            }
+            // Share the renderer's upload buffer for small sidebar previews.
+            // Never retain a full-sized frame just to detect duplicate uploads.
+            let image = Arc::new(image);
+            picture.displayed = (image.pixels.len() <= 128 * 1024).then(|| image.clone());
             let options = egui::TextureOptions::LINEAR;
             match &mut picture.texture {
                 // egui-wgpu can reuse both the texture and its bind group for a
@@ -205,6 +214,7 @@ impl Watch {
             time: frame.time,
             pending: None,
             texture: None,
+            displayed: None,
         });
         if picture.seq != frame.seq || picture.texture.is_none() {
             picture.seq = frame.seq;
@@ -580,8 +590,13 @@ mod tests {
         assert!(delta().set.is_empty());
         watch.update_picture(Some(&frame(2)));
         assert_eq!(watch.preview(&context, size).unwrap().id(), id);
+        assert!(delta().set.is_empty());
+        let mut changed = frame(3);
+        Arc::get_mut(&mut changed).unwrap().preview.fill(255);
+        watch.update_picture(Some(&changed));
+        assert_eq!(watch.preview(&context, size).unwrap().id(), id);
         assert_eq!(delta().set[0].1.pos, Some([0, 0]));
-        watch.update_picture(Some(&frame(3)));
+        watch.update_picture(Some(&frame(4)));
         assert_eq!(
             watch.preview(&context, size * 2.).unwrap().size(),
             [320, 180]
@@ -589,6 +604,7 @@ mod tests {
         assert_eq!(delta().set[0].1.pos, None);
         watch.hide_preview();
         assert!(delta().free.contains(&id));
+        assert!(watch.picture.as_ref().unwrap().displayed.is_none());
         assert!(watch.has_picture());
         watch.reset_picture();
         assert!(!watch.has_picture());

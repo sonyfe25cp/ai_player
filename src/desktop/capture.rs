@@ -1,5 +1,7 @@
+mod activity;
 #[path = "quest_dialog.rs"]
 mod quest_dialog;
+use activity::{Activity, Change};
 pub use quest_dialog::{DialogAction, QuestDialog};
 
 use anyhow::{Context as _, Result, ensure};
@@ -46,6 +48,7 @@ const VIDEO_INTERVAL: Duration = Duration::from_millis(166);
 const STEERING_INTERVAL: Duration = Duration::from_millis(75);
 const OCR_INTERVAL: Duration = Duration::from_millis(600);
 const PLAYER_INTERVAL: Duration = Duration::from_secs(2);
+const PARTY_TOOLTIP: [f32; 4] = [0.85, 0.79, 0.15, 0.14];
 
 #[derive(Clone, PartialEq)]
 pub struct Choice {
@@ -157,6 +160,25 @@ impl QuestionFrame {
             original: Arc::new(frame),
         }
     }
+
+    fn sampled(seq: u64, time: Instant, pixels: RgbaImage, previous: Option<&Self>) -> Self {
+        if let Some(old) = previous
+            && old.original.dimensions() == pixels.dimensions()
+            && old.original.as_raw() == pixels.as_raw()
+        {
+            // Equality is checked on every native byte of this *new* readback.
+            // Keep the immutable original and avoid recomputing the thumbnail.
+            return Self {
+                original: old.original.clone(),
+                video: Arc::new(VideoFrame {
+                    seq,
+                    time,
+                    preview: old.video.preview.clone(),
+                }),
+            };
+        }
+        Self::new(seq, time, pixels)
+    }
 }
 
 pub struct Session {
@@ -206,6 +228,13 @@ struct FeedState {
     dialog_since: Option<Instant>,
     game: Option<GameOcr>,
     frame: Option<QuestionFrame>,
+    activity: Activity,
+}
+
+impl FeedState {
+    fn interactive(&self) -> bool {
+        self.game.is_some() || self.dialog_since.is_some()
+    }
 }
 
 // Separate from the general recognition result. No gameplay notices are
@@ -227,6 +256,7 @@ impl Feed {
             // Invalidate both the displayed frame and in-flight work so a
             // restore cannot re-publish images from before minimization.
             state.frame = None;
+            state.activity = Activity::default();
             if let Some(game) = &mut state.game {
                 game.samples.clear();
             }
@@ -274,16 +304,23 @@ impl Feed {
         self.live()?.frame.as_ref().map(|frame| frame.video.clone())
     }
 
-    fn next_ocr_sample(&self, last: &mut Option<Instant>) -> Option<QuestionFrame> {
+    fn next_ocr_sample(&self, clocks: &mut OcrClocks) -> Option<QuestionFrame> {
         let state = self.live()?;
         let frame = state.frame.as_ref()?;
         let time = frame.video.time;
+        let interval = if state.interactive() {
+            OCR_INTERVAL
+        } else {
+            state.activity.ocr_interval(time, clocks)
+        };
         if time < state.visible_since
-            || last.is_some_and(|previous| time.saturating_duration_since(previous) < OCR_INTERVAL)
+            || clocks
+                .last
+                .is_some_and(|previous| time.saturating_duration_since(previous) < interval)
         {
             return None;
         }
-        *last = Some(time);
+        clocks.previous = clocks.last.replace(time);
         Some(frame.clone())
     }
 
@@ -313,6 +350,7 @@ impl Session {
                 dialog_since: None,
                 game: None,
                 frame: None,
+                activity: Activity::default(),
             }),
         });
         let (sender, frames) = mailbox();
@@ -341,16 +379,29 @@ impl Session {
         // worker takes the latest matched pair only once it is ready.
         let (ocr, samples) = mpsc::sync_channel(1);
         let stream = feed.clone();
+        let layout = options.clone();
         thread::spawn(move || {
             for (index, (time, frame)) in frames.enumerate() {
-                if !stream.accepts(time) {
+                let Some((old, interactive)) = stream
+                    .live()
+                    .filter(|s| time >= s.visible_since)
+                    .map(|s| (s.frame.clone(), s.interactive()))
+                else {
                     continue;
-                }
-                let frame = QuestionFrame::new(index as u64 + 1, time, frame);
+                };
+                let frame = QuestionFrame::sampled(index as u64 + 1, time, frame, old.as_ref());
+                // Pixel comparisons must stay off the WGC callback and outside
+                // the lock used by the UI, controller and network workers.
+                let change = match old.as_ref() {
+                    Some(previous) if !interactive => Change::between(previous, &frame, &layout),
+                    _ => Change::Motion,
+                };
+                drop(old);
                 let previous = {
                     let Some(mut state) = stream.live().filter(|s| time >= s.visible_since) else {
                         continue;
                     };
+                    state.activity.observe(time, change);
                     state.frame.replace(frame)
                 };
                 // A large old pixel buffer can be freed without holding the feed lock.
@@ -381,9 +432,8 @@ impl Session {
                 }
             };
             let mut clocks = OcrClocks::default();
-            let mut last_ocr = None;
             for () in samples {
-                let Some(sample) = stream.next_ocr_sample(&mut last_ocr) else {
+                let Some(sample) = stream.next_ocr_sample(&mut clocks) else {
                     continue;
                 };
                 let time = sample.video.time;
@@ -519,19 +569,15 @@ impl Sampler {
         if elapsed < STEERING_INTERVAL {
             return false;
         }
-        let steering = self
-            .feed
-            .state
-            .lock()
-            .unwrap()
-            .game
-            .as_ref()
-            .is_some_and(|g| g.steering);
-        let interval = if steering {
+        let state = self.feed.state.lock().unwrap();
+        let interval = if state.game.as_ref().is_some_and(|g| g.steering) {
             STEERING_INTERVAL
-        } else {
+        } else if state.interactive() {
             VIDEO_INTERVAL
+        } else {
+            state.activity.video_interval(last)
         };
+        drop(state);
         // Avoid a full GPU readback just to overwrite a queued frame. Keep
         // refreshing a stalled preview's slot at half rate to bound its age.
         elapsed >= interval
@@ -606,7 +652,7 @@ fn preview(frame: &RgbaImage) -> RgbaImage {
     if (w, h) == frame.dimensions() {
         return frame.clone();
     }
-    imageops::thumbnail(frame, w, h)
+    super::thumbnail::downscale(frame, w, h)
 }
 
 pub(super) struct Apartment;
@@ -628,6 +674,8 @@ impl Drop for Apartment {
 
 #[derive(Default)]
 struct OcrClocks {
+    previous: Option<Instant>,
+    last: Option<Instant>,
     empty_journal: Option<Instant>,
     player: Option<Instant>,
 }
@@ -726,7 +774,7 @@ fn analyze(
     if forever
         && options.target == Options::game_layout().target
         && stream.accepts(time)
-        && let Ok(text) = read(engine, &frame, [0.85, 0.79, 0.15, 0.14], true)
+        && let Ok(text) = read(engine, &frame, PARTY_TOOLTIP, true)
         && bounty_complete(&text)
     {
         observation
@@ -889,7 +937,7 @@ fn read(
     Ok(text.chars().take(2000).collect())
 }
 
-fn ocr_crop(frame: &RgbaImage, region: [f32; 4], small_text: bool, max: u32) -> RgbaImage {
+fn ocr_bounds(frame: &RgbaImage, region: [f32; 4]) -> (u32, u32, u32, u32) {
     let [left, top, width, height] = region;
     let bounds = |offset: f32, length: f32, total: u32| {
         let from = (offset * total as f32) as u32;
@@ -901,6 +949,11 @@ fn ocr_crop(frame: &RgbaImage, region: [f32; 4], small_text: bool, max: u32) -> 
     };
     let (left, width) = bounds(left, width, frame.width());
     let (top, height) = bounds(top, height, frame.height());
+    (left, top, width, height)
+}
+
+fn ocr_crop(frame: &RgbaImage, region: [f32; 4], small_text: bool, max: u32) -> RgbaImage {
+    let (left, top, width, height) = ocr_bounds(frame, region);
     // Resize directly from the source view. Large tracker/journal regions
     // otherwise require a temporary full-resolution copy for every read.
     let mut crop = imageops::crop_imm(frame, left, top, width, height);
@@ -1000,7 +1053,7 @@ mod tests {
     fn delayed_ocr_reads_the_latest_pair_once_and_respects_the_capture_interval() {
         let session = Session::synthetic_video(Duration::from_secs(2));
         let feed = &session.feed;
-        let mut last = None;
+        let mut last = OcrClocks::default();
         let first = feed.next_ocr_sample(&mut last).unwrap();
         let start = first.video.time;
         assert!(feed.next_ocr_sample(&mut last).is_none());
@@ -1143,6 +1196,7 @@ mod tests {
                     dialog_since: None,
                     game: None,
                     frame: Some(frame),
+                    activity: Activity::default(),
                 }),
             }),
             latest: Arc::new(Mutex::new(None)),

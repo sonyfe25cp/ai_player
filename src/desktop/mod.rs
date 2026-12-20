@@ -32,6 +32,7 @@ mod sensevoice;
 mod skill_library;
 mod speaker_model;
 mod system_voice;
+mod thumbnail;
 mod ui;
 mod vitals;
 mod voice;

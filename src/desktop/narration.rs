@@ -30,6 +30,8 @@ struct Preferences {
     allow_edge: bool,
     windows: Option<String>,
     qwen: String,
+    #[serde(default)]
+    qwen_cpu_only: bool,
     style: usize,
     doubao: String,
 }
@@ -56,6 +58,7 @@ impl Preferences {
                 edge: edge::VOICES[0].0.into(),
                 allow_edge: false,
                 qwen: qwen::VOICES[0].0.into(),
+                qwen_cpu_only: false,
                 style: 0,
                 doubao: doubao::VOICES[0].0.into(),
             });
@@ -102,7 +105,7 @@ pub(super) enum Speaker {
     Desktop(&'static str),
     Windows(String),
     Edge(String),
-    Qwen(String, usize, Option<Arc<qwen::Resident>>),
+    Qwen(String, usize, bool, Option<Arc<qwen::Resident>>),
     Doubao { speaker: String, key: String },
 }
 
@@ -116,9 +119,14 @@ impl Speaker {
                 let wav = system_voice::synthesize(&id, &text, cancel)?;
                 audio::play_wav(&wav, cancel)
             }
-            Self::Qwen(speaker, style, resident) => {
-                qwen::speak(&speaker, style, resident.as_deref(), &text, cancel)
-            }
+            Self::Qwen(speaker, style, cpu_only, resident) => qwen::speak(
+                &speaker,
+                style,
+                cpu_only,
+                resident.as_deref(),
+                &text,
+                cancel,
+            ),
             Self::Doubao { speaker, key } => {
                 let pcm = doubao::synthesize(&key, &speaker, &text, cancel)?;
                 audio::play_pcm(&pcm, 24_000, cancel)
@@ -194,15 +202,14 @@ impl Narrator {
     pub(super) fn prepare(&mut self, ctx: &egui::Context, enabled: bool) {
         if !enabled || self.active() != Engine::Qwen {
             self.resident = None;
-        } else if !self
-            .resident
-            .as_ref()
-            .is_some_and(|r| r.matches(&self.prefs.qwen, self.prefs.style))
-        {
+        } else if !self.resident.as_ref().is_some_and(|r| {
+            r.matches(&self.prefs.qwen, self.prefs.style, self.prefs.qwen_cpu_only)
+        }) {
             self.resident = None;
             self.resident = Some(qwen::Resident::prepare(
                 &self.prefs.qwen,
                 self.prefs.style,
+                self.prefs.qwen_cpu_only,
                 ctx,
             ));
         }
@@ -255,6 +262,7 @@ impl Narrator {
             Engine::Qwen => Speaker::Qwen(
                 self.prefs.qwen.clone(),
                 self.prefs.style,
+                self.prefs.qwen_cpu_only,
                 self.resident.clone(),
             ),
             Engine::Windows => match self.windows_voice(lang) {
@@ -356,6 +364,7 @@ impl App {
     pub(super) fn voice_controls(&mut self, ui: &mut egui::Ui) {
         if ui.checkbox(&mut self.speech, "启用语音播报").changed() && !self.speech {
             self.stop_speech();
+            self.narrator.resident = None;
         }
         let busy = self.busy();
         let n = &mut self.narrator;
@@ -447,9 +456,14 @@ impl App {
                         });
                 });
                 ui.colored_label(MUTED, "千问 1.7B  ·  本机流式合成，无需联网");
+                ui.checkbox(&mut n.prefs.qwen_cpu_only, "低显存模式（使用 CPU 合成）")
+                    .on_hover_text("仅影响千问语音。会占用更多内存和 CPU，合成可能变慢。");
+                if n.prefs.qwen_cpu_only {
+                    ui.colored_label(MUTED, "使用更多内存和 CPU，合成可能变慢。");
+                }
                 if let Some(resident) = &n.resident {
                     ui.colored_label(MUTED, resident.status()).on_hover_text(
-                        "千问空闲 5 分钟后自动释放显存，下次播报时重新加载。关闭播报、切换引擎或退出溪灯也会释放。",
+                        "首次播报或试听时加载，空闲 30 秒后自动卸载。关闭播报或切换引擎、音色、合成方式也会卸载。",
                     );
                 }
             }
@@ -502,6 +516,11 @@ impl App {
             );
         }
         if n.prefs != before {
+            if n.prefs.engine != before.engine {
+                // An unconfigured engine may still fall back to Qwen on the
+                // next utterance. Release the old selection immediately.
+                n.resident = None;
+            }
             if let Err(err) = n.prefs.save() {
                 self.notice = format!("本次音色已更改，保存失败。{err}");
             }
@@ -511,12 +530,49 @@ impl App {
         } else if preview {
             self.start_speech(ui.ctx(), None, None);
         }
+        self.narrator.prepare(ui.ctx(), self.speech);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qwen_backend_preference_is_backward_compatible_and_applies_to_each_utterance() -> Result<()>
+    {
+        let mut n = Narrator::new();
+        n.installed = true;
+        let mut legacy = serde_json::to_value(Preferences::restore(None, true, false))?;
+        legacy["qwen"] = "vivian".into();
+        legacy.as_object_mut().unwrap().remove("qwen_cpu_only");
+        n.prefs = Preferences::restore(Some(&serde_json::to_vec(&legacy)?), true, false);
+        assert!(!n.prefs.qwen_cpu_only);
+        assert_eq!(n.prefs.qwen, "vivian");
+        let ctx = egui::Context::default();
+        n.prepare(&ctx, true);
+        let original = Arc::downgrade(n.resident.as_ref().unwrap());
+        n.prefs.qwen_cpu_only = true;
+        n.prefs = Preferences::restore(Some(&serde_json::to_vec(&n.prefs)?), true, false);
+        n.prepare(&ctx, true);
+        assert!(original.upgrade().is_none());
+        let current = Arc::downgrade(n.resident.as_ref().unwrap());
+        for text in [None, Some("播报内容".into())] {
+            let (speaker, _) = n.utterance("zh-CN", text);
+            assert!(
+                matches!(speaker, Speaker::Qwen(_, _, true, Some(r)) if r.matches("vivian", 0, true))
+            );
+        }
+        n.prefs.engine = Engine::Doubao;
+        assert!(matches!(
+            n.utterance("zh-CN", Some("回退".into())).0,
+            Speaker::Qwen(_, _, true, _)
+        ));
+        n.prepare(&ctx, false);
+        assert!(current.upgrade().is_none());
+        assert!(n.resident.is_none());
+        Ok(())
+    }
 
     #[test]
     fn online_preview_is_limited_to_the_sample_until_opt_in() -> Result<()> {

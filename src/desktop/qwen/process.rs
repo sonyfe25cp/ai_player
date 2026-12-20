@@ -28,8 +28,8 @@ pub(super) struct Process {
 }
 
 impl Process {
-    pub(super) fn spawn(speaker: &str, style: usize) -> Result<Self> {
-        let child = super::command(speaker, style)?
+    pub(super) fn spawn(speaker: &str, style: usize, cpu_only: bool) -> Result<Self> {
+        let child = super::command(speaker, style, cpu_only)?
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -102,13 +102,17 @@ impl Process {
         result
     }
 
+    pub(super) fn terminate(&mut self) {
+        let _ = self.child.kill();
+    }
+
     fn stop(&mut self) {
         // Drop both channels before joining: a reader can be blocked sending a
         // packet to a full queue, and the writer can be waiting for new text.
         if self.pipes.take().is_none() {
             return;
         }
-        let _ = self.child.kill();
+        self.terminate();
         let _ = self.child.wait();
         for worker in self.workers.drain(..) {
             let _ = worker.join();
@@ -230,7 +234,7 @@ mod tests {
     #[test]
     #[ignore = "requires installed Qwen3-TTS, no playback"]
     fn installed_engine_streams_distinct_lines_and_stops_on_cancel() -> Result<()> {
-        let mut child = Process::spawn("serena", 0)?;
+        let mut child = Process::spawn("serena", 0, false)?;
         let cancel = AtomicBool::new(false);
         let mut previous = Vec::new();
         for text in ["你好。", "先看一下任务日志。", "你的等级是三十五级。"] {

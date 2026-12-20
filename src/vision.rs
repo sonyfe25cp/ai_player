@@ -33,6 +33,7 @@ struct Queued {
     event: Event,
     permit: AutomaticPermit,
     dialogue: bool,
+    automatic: bool,
 }
 
 struct State {
@@ -41,6 +42,7 @@ struct State {
     active: bool,
     pending: Option<String>,
     next_auto: Instant,
+    quiet: u8,
     last_frame: Option<Arc<Frame>>,
     last_scene: Option<Arc<Scene>>,
     last_text: String,
@@ -50,10 +52,10 @@ struct State {
 
 impl State {
     fn emit(&mut self, event: Event) {
-        self.enqueue(event, AutomaticPermit::default(), false);
+        self.enqueue(event, AutomaticPermit::default(), false, false);
     }
 
-    fn enqueue(&mut self, event: Event, permit: AutomaticPermit, dialogue: bool) {
+    fn enqueue(&mut self, event: Event, permit: AutomaticPermit, dialogue: bool, automatic: bool) {
         if matches!(event, Event::Final(_) | Event::Quiet) {
             self.next_auto = Instant::now() + PERIOD;
         }
@@ -64,6 +66,7 @@ impl State {
             event,
             permit,
             dialogue,
+            automatic,
         });
     }
 
@@ -72,6 +75,7 @@ impl State {
             event,
             permit,
             dialogue,
+            automatic,
         } = loop {
             let entry = self.events.pop_front()?;
             if entry.permit.valid() {
@@ -85,8 +89,16 @@ impl State {
             self.last_text.clone_from(text);
         }
         if matches!(event, Event::Final(_) | Event::Quiet) {
-            permit.delivered(matches!(event, Event::Quiet));
-            self.next_auto = Instant::now() + PERIOD;
+            let quiet = matches!(event, Event::Quiet);
+            permit.delivered(quiet);
+            // Back off only after a delivered automatic skip. A cancelled
+            // observation cannot delay the next turn or a player question.
+            self.quiet = if automatic && quiet {
+                (self.quiet + 1).min(2)
+            } else {
+                0
+            };
+            self.next_auto = Instant::now() + PERIOD * (1 << self.quiet);
         }
         Some(event)
     }
@@ -103,6 +115,7 @@ impl State {
         self.generation += 1;
         self.active = false;
         self.pending = prompt;
+        self.quiet = 0;
         self.next_auto = Instant::now() + PERIOD;
         self.events
             .retain(|q| matches!(q.event, Event::Ready | Event::Uploaded(_)));
@@ -166,6 +179,7 @@ impl Vision {
                 active: false,
                 pending: None,
                 next_auto: Instant::now(),
+                quiet: 0,
                 last_frame: None,
                 last_scene: None,
                 last_text: String::new(),
@@ -174,6 +188,7 @@ impl Vision {
                     event: Event::Ready,
                     permit: AutomaticPermit::default(),
                     dialogue: false,
+                    automatic: false,
                 }]),
             }),
             wake: Condvar::new(),
@@ -305,9 +320,9 @@ impl Session {
                     if skip_completion(&text, dialogue)
                         || (prompt.is_empty() && state.last_text == text) =>
                 {
-                    state.enqueue(Event::Quiet, permit, false)
+                    state.enqueue(Event::Quiet, permit, false, prompt.is_empty())
                 }
-                Ok(Some(event)) => state.enqueue(event, permit, dialogue),
+                Ok(Some(event)) => state.enqueue(event, permit, dialogue, prompt.is_empty()),
             }
             self.wake.notify_all();
         }
@@ -362,7 +377,7 @@ impl Session {
         if automatic && !permit.changed(Some(&scene)) {
             return Ok(None);
         }
-        let detail = media::detail(&frame.preview, !automatic && !milestone);
+        let detail = media::compact_detail(&frame.preview, !automatic && !milestone);
         let cached = {
             let state = self.state.lock().unwrap();
             if state.stopped || state.generation != generation || !permit.valid() {
@@ -389,7 +404,7 @@ impl Session {
             None => Arc::new(Frame {
                 seq: frame.seq,
                 time: frame.time,
-                jpeg: media::jpeg(&frame.preview, detail, false)?,
+                jpeg: media::timed_jpeg(&frame.preview, detail)?,
                 detail,
                 scene,
             }),
@@ -418,6 +433,11 @@ impl Session {
                     && old.time < current.time
                     && current.time.duration_since(old.time) <= COMPARISON_WINDOW
                     && current.scene.differs(&old.scene)
+                    && if automatic {
+                        current.scene.overlaps(&old.scene)
+                    } else {
+                        media::asks_for_change(prompt)
+                    }
             });
             (prior, state.last_text.clone())
         };
@@ -903,6 +923,68 @@ mod tests {
         answer.send("恭喜".into()).unwrap();
         assert!(matches!(event(&vision).await, Event::Final(_)));
         assert_eq!(vision.reported_usage(), (4, 140));
+    }
+
+    #[tokio::test]
+    async fn quiet_turns_back_off_and_only_use_recent_relevant_comparisons() {
+        let (settings, mut requests) = gateway().await;
+        let feed = Arc::new(Mutex::new(frame(Instant::now(), 0)));
+        let video = feed.clone();
+        let vision = Vision::start(&settings, false, move || {
+            Some(video.lock().unwrap().clone())
+        })
+        .unwrap();
+        let next = |image| {
+            *feed.lock().unwrap() = image;
+            vision.0.state.lock().unwrap().next_auto = Instant::now();
+            vision.0.wake.notify_all();
+        };
+        assert!(matches!(event(&vision).await, Event::Ready));
+        let (_, answer) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        assert!(matches!(event(&vision).await, Event::Uploaded(1)));
+        answer.send("略".into()).unwrap();
+        assert!(matches!(event(&vision).await, Event::Quiet));
+        assert!(
+            vision.0.state.lock().unwrap().next_auto > Instant::now() + Duration::from_secs(19)
+        );
+
+        // Half the window changed. A prior view still helps interpretation.
+        let mut panel = frame(Instant::now(), 230);
+        for (_, y, pixel) in Arc::get_mut(&mut panel)
+            .unwrap()
+            .preview
+            .enumerate_pixels_mut()
+        {
+            if y < 8 {
+                pixel[0] = 0;
+            }
+        }
+        next(panel);
+        let (body, answer) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        assert_eq!(body["messages"][1]["content"].as_array().unwrap().len(), 3);
+        assert!(matches!(event(&vision).await, Event::Uploaded(3)));
+        answer.send("略".into()).unwrap();
+        assert!(matches!(event(&vision).await, Event::Quiet));
+        assert!(
+            vision.0.state.lock().unwrap().next_auto > Instant::now() + Duration::from_secs(39)
+        );
+
+        // A different scene should not resend the unrelated old panel.
+        next(frame(Instant::now(), 120));
+        let (body, answer) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        assert_eq!(body["messages"][1]["content"].as_array().unwrap().len(), 2);
+        assert!(matches!(event(&vision).await, Event::Uploaded(4)));
+        answer.send("已换地图".into()).unwrap();
+        assert!(matches!(event(&vision).await, Event::Final(_)));
+        assert_eq!(vision.0.state.lock().unwrap().quiet, 0);
+
+        *feed.lock().unwrap() = frame(Instant::now(), 255);
+        vision.ask("我现在几级？".into()).unwrap();
+        let (body, answer) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        assert_eq!(body["messages"][1]["content"].as_array().unwrap().len(), 2);
+        answer.send("等级不清楚".into()).unwrap();
+        assert!(matches!(event(&vision).await, Event::Uploaded(5)));
+        assert!(matches!(event(&vision).await, Event::Final(_)));
     }
 
     #[tokio::test]

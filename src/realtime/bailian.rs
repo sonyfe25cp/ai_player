@@ -40,9 +40,17 @@ impl Omni {
 }
 
 impl Session<'_> {
+    pub(super) fn omni_expired(&self) -> bool {
+        self.omni.is_some()
+            && self
+                .frames
+                .front()
+                .is_some_and(|(_, time)| time.elapsed() > COMPARISON_WINDOW)
+    }
+
     pub(super) fn omni_window_complete(&self) -> bool {
         self.omni.as_ref().is_some_and(|b| {
-            self.uploaded - b.initial_count >= WINDOW_FRAMES
+            (self.uploaded - b.initial_count >= WINDOW_FRAMES || self.omni_expired())
                 && self.active.is_none()
                 && self.job.is_none()
         })
@@ -52,12 +60,20 @@ impl Session<'_> {
         if !self.omni_window_complete() {
             return false;
         }
+        // The protocol cannot evict one image. Drop the expired uncommitted
+        // pair together and wait for demand before priming the new socket.
+        if self.omni_expired() {
+            self.last_sample = None;
+        }
         let omni = self.omni.as_mut().unwrap();
         omni.initial_count = self.uploaded;
         omni.configured = false;
         self.ready = false;
         self.frames.clear();
         self.changed = false;
+        // A pending visual question can cross the window boundary while
+        // its last frame is being encoded. It still needs a fresh upload.
+        self.refresh = self.directive.question.is_some();
         true
     }
 

@@ -131,13 +131,34 @@ impl Scene {
         if self.size != old.size {
             return true;
         }
-        // At least one eighth of the patches change by a mean 20 RGB levels.
-        self.cells
-            .iter()
-            .zip(&old.cells)
-            .filter(|(a, b)| (0..3).map(|k| u16::from(a[k].abs_diff(b[k]))).sum::<u16>() >= 60)
-            .nth(11)
-            .is_some()
+        // Require both coverage and contrast. A dozen patches fluctuating
+        // just above the noise floor should not spend a whole model turn.
+        let mut changed = 0;
+        let mut contrast = 0;
+        for (a, b) in self.cells.iter().zip(&old.cells) {
+            let delta: u32 = (0..3).map(|k| u32::from(a[k].abs_diff(b[k]))).sum();
+            if delta >= 60 {
+                changed += 1;
+                contrast += delta.min(180);
+                if changed >= 12 && contrast >= 96 * 3 * 5 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// On a hard cut, the prior scene is a poor reference for unsolicited
+    /// observations. Explicit questions can still compare across a cut.
+    pub(crate) fn overlaps(&self, old: &Scene) -> bool {
+        self.size == old.size
+            && self
+                .cells
+                .iter()
+                .zip(&old.cells)
+                .filter(|(a, b)| (0..3).map(|k| u16::from(a[k].abs_diff(b[k]))).sum::<u16>() < 60)
+                .nth(23)
+                .is_some()
     }
 }
 
@@ -622,6 +643,19 @@ mod tests {
             16,
             Rgba([level, level, level, 255]),
         ))
+    }
+
+    #[test]
+    fn local_animation_needs_contrast_and_a_different_scene_can_be_a_hard_cut() {
+        let base = scene(0);
+        let mut weak = scene(0);
+        Arc::get_mut(&mut weak).unwrap().cells[..16].fill([25; 3]);
+        assert!(!weak.differs(&base));
+        let mut panel = scene(0);
+        Arc::get_mut(&mut panel).unwrap().cells[..16].fill([90; 3]);
+        assert!(panel.differs(&base) && panel.overlaps(&base));
+        let other = scene(160);
+        assert!(other.differs(&base) && !other.overlaps(&base));
     }
 
     #[test]

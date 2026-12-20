@@ -522,6 +522,7 @@ struct Session<'a> {
     frames: VecDeque<(String, Instant)>,
     uploaded: u64,
     last_sample: Option<Encoded>,
+    comparison: Option<media::Comparison>,
     // A manual visual turn waits for a fresh, detailed sample. A deferred
     // background change blocks automatic use of the previous scene only.
     refresh: bool,
@@ -548,6 +549,7 @@ impl<'a> Session<'a> {
             frames: VecDeque::new(),
             uploaded: 0,
             last_sample: None,
+            comparison: None,
             refresh: false,
             deferred: false,
             changed: false,
@@ -624,7 +626,8 @@ impl<'a> Session<'a> {
                     self.refresh = self.directive.question.as_deref().is_some_and(|prompt| {
                         self.agent.as_ref().is_none_or(|agent| question_context(agent, prompt).dialogue.is_none())
                     });
-                    if self.refresh && self.omni.is_none() {
+                    if self.refresh && (self.omni.is_none()
+                        || self.last_sample.as_ref().is_none_or(|s| s.time.elapsed() >= FRAME_PERIOD)) {
                         sample_at = Instant::now();
                     }
                 }
@@ -679,12 +682,15 @@ impl<'a> Session<'a> {
                 }
                 result = async { encoding.as_mut().unwrap().await }, if encoding.is_some() => {
                     encoding = None;
-                    let (image, generation) = result.context("视频编码线程异常")??;
+                    let (image, generation, prior) = result.context("视频编码线程异常")??;
                     // Recheck the window after CPU work, in case it was minimized.
                     if generation == self.directive.generation && image.time.elapsed() <= MAX_AGE && source().is_some() {
                         self.upload(image)?;
-                        self.deferred = false;
-                        self.refresh = false;
+                        self.deferred = prior;
+                        self.refresh = prior;
+                        if prior {
+                            sample_at = Instant::now() + if self.omni.is_some() { FRAME_PERIOD } else { Duration::ZERO };
+                        }
                     }
                 }
             }
@@ -697,6 +703,16 @@ impl<'a> Session<'a> {
 
     fn scene(&self) -> Option<&Arc<Scene>> {
         self.last_sample.as_ref()?.scene.as_ref()
+    }
+
+    fn reference_count(&self, question: Option<&str>) -> usize {
+        if self.omni.is_none()
+            && question.is_some_and(|q| q.starts_with(MOMENT_PREFIX) || !media::asks_for_change(q))
+        {
+            self.frames.len().min(1)
+        } else {
+            self.frames.len()
+        }
     }
 
     fn upload(&mut self, frame: Encoded) -> Result<()> {
@@ -796,18 +812,27 @@ impl<'a> Session<'a> {
             }
             return Ok(());
         }
-        if self.refresh || (self.deferred && self.directive.question.is_none()) {
-            return Ok(());
-        }
-        // The latest item can still describe a stationary panel. An older
-        // item from minutes ago is no longer useful for comparison.
-        if self.omni.is_none()
+        // Deferred changes must not keep an outdated scene alive for the
+        // next question. A stationary panel may still use the latest item.
+        while self.omni.is_none()
             && self.job.is_none()
-            && self.frames.len() > 1
-            && self.frames[0].1.elapsed() > COMPARISON_WINDOW
+            && (self.frames.len() > 1 || self.deferred || self.refresh)
+            && self
+                .frames
+                .front()
+                .is_some_and(|(_, time)| time.elapsed() > COMPARISON_WINDOW)
         {
             let (old, _) = self.frames.pop_front().unwrap();
             self.send(json!({"type":"conversation.item.delete","item_id":old}))?;
+            if self.frames.is_empty() {
+                self.last_sample = None;
+            }
+        }
+        if self.refresh
+            || (self.deferred && self.directive.question.is_none())
+            || self.omni_expired()
+        {
+            return Ok(());
         }
         if self.omni.is_some()
             && (!self.ready
@@ -845,7 +870,7 @@ impl<'a> Session<'a> {
             self.job = Some(AgentJob::start(
                 context,
                 &self.directive,
-                self.frames.len(),
+                self.reference_count(self.directive.question.as_deref()),
                 permit,
             ));
             return Ok(());
@@ -920,6 +945,7 @@ impl<'a> Session<'a> {
             let mut input: Vec<_> = self
                 .frames
                 .iter()
+                .skip(self.frames.len() - self.reference_count(question.as_deref()))
                 .filter(|_| dialogue.is_none())
                 .map(|(id, _)| json!({"type":"item_reference","id":id}))
                 .collect();

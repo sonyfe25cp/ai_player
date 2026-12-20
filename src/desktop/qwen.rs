@@ -1,5 +1,5 @@
-//! One private Qwen3-TTS worker per selected voice and style. No listening
-//! sockets or temporary audio files. The GUI never waits on model loading.
+//! Load the private Qwen3-TTS process on the first real utterance. No
+//! listening sockets, silent inference or temporary audio files.
 mod cadence;
 mod process;
 use super::{audio, egui, settings_path, voice};
@@ -10,7 +10,7 @@ use std::{
     path::PathBuf,
     process::{Command, Stdio},
     sync::{
-        Arc, Mutex, TryLockError,
+        Arc, Mutex, OnceLock, TryLockError,
         atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc,
     },
@@ -60,11 +60,16 @@ pub(super) fn installed() -> bool {
     })
 }
 
-fn command(speaker: &str, style: usize) -> Result<Command> {
-    command_in(folder().context("找不到千问语音目录")?, speaker, style)
+fn command(speaker: &str, style: usize, cpu_only: bool) -> Result<Command> {
+    command_in(
+        folder().context("找不到千问语音目录")?,
+        speaker,
+        style,
+        cpu_only,
+    )
 }
 
-fn command_in(dir: PathBuf, speaker: &str, style: usize) -> Result<Command> {
+fn command_in(dir: PathBuf, speaker: &str, style: usize, cpu_only: bool) -> Result<Command> {
     ensure!(
         VOICES.iter().any(|v| v.0 == speaker),
         "请选择有效的千问音色"
@@ -72,6 +77,11 @@ fn command_in(dir: PathBuf, speaker: &str, style: usize) -> Result<Command> {
     let mood = STYLES.get(style).context("请选择有效的说话风格")?.1;
     let instruction = format!("{DELIVERY} {mood}");
     let mut command = Command::new(dir.join(EXE));
+    if cpu_only {
+        // Override only this child. Otherwise keep the installed backend's
+        // normal selection, including any environment set by the user.
+        command.env("GGML_BACKEND", "CPU");
+    }
     command
         .current_dir(dir)
         .args([
@@ -112,12 +122,14 @@ fn line(text: &str) -> String {
 fn generate(
     speaker: &str,
     style: usize,
+    cpu_only: bool,
     text: &str,
     cancel: &AtomicBool,
     packets: mpsc::SyncSender<Vec<u8>>,
 ) -> Result<()> {
-    let command = command(speaker, style)?;
     let text = line(text);
+    ensure!(!text.is_empty(), "朗读内容为空");
+    let command = command(speaker, style, cpu_only)?;
     voice::run_stream(
         command,
         Some(text.as_bytes()),
@@ -175,28 +187,29 @@ fn valid_header(header: &[u8; 44]) -> bool {
         && &header[32..40] == b"\x02\0\x10\0data"
 }
 
-const WARMING: u8 = 0;
+const UNLOADED: u8 = 0;
 const READY: u8 = 1;
 const STOPPED: u8 = 2;
-const INTERRUPTED: u8 = 3;
+const LOADING: u8 = 3;
 const IDLE: u8 = 4;
-const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Shared {
     process: Mutex<Option<process::Process>>,
     state: AtomicU8,
-    stop: AtomicBool,
 }
 
 pub(super) struct Resident {
     speaker: String,
     style: usize,
+    cpu_only: bool,
     shared: Arc<Shared>,
-    activity: mpsc::SyncSender<()>,
+    activity: OnceLock<mpsc::SyncSender<()>>,
+    ctx: egui::Context,
 }
 
-// Reuse the warm-up thread as a sleeping timer. The sender lives only as long
-// as the selected voice, so changing engines wakes this thread immediately.
+// Start one sleeping timer after the first successful synthesis. The sender
+// lives only as long as this voice, so switching engines wakes it immediately.
 fn release_when_idle<T>(
     process: &Mutex<Option<T>>,
     activity: mpsc::Receiver<()>,
@@ -228,58 +241,57 @@ fn release_when_idle<T>(
 }
 
 impl Resident {
-    pub(super) fn prepare(speaker: &str, style: usize, ctx: &egui::Context) -> Arc<Self> {
-        let shared = Arc::new(Shared {
-            process: Mutex::new(None),
-            state: AtomicU8::new(WARMING),
-            stop: AtomicBool::new(false),
-        });
-        let (activity, timer) = mpsc::sync_channel(1);
-        let current = Arc::new(Self {
+    pub(super) fn prepare(
+        speaker: &str,
+        style: usize,
+        cpu_only: bool,
+        ctx: &egui::Context,
+    ) -> Arc<Self> {
+        // Called by the UI when preferences change. Do not start a process,
+        // load weights or even create the idle thread until speech is needed.
+        Arc::new(Self {
             speaker: speaker.into(),
             style,
-            shared: shared.clone(),
-            activity,
-        });
-        let speaker = speaker.to_owned();
-        let ctx = ctx.clone();
-        thread::spawn(move || {
-            if shared.stop.load(Ordering::Relaxed) {
-                return;
-            }
-            // Run the whole first inference, including the codec and its tail.
-            // Warming with an empty prompt would only load the model weights.
-            let warmed = (|| -> Result<process::Process> {
-                let mut process = process::Process::spawn(&speaker, style)?;
-                process.generate("你好。", &shared.stop, |_| Ok(()))?;
-                Ok(process)
-            })();
-            let ready = warmed.is_ok();
-            if let Ok(mut slot) = shared.process.lock() {
-                *slot = warmed.ok();
-            }
-            shared
-                .state
-                .store(if ready { READY } else { STOPPED }, Ordering::Release);
-            ctx.request_repaint();
-            release_when_idle(&shared.process, timer, IDLE_TIMEOUT, || {
-                shared.state.store(IDLE, Ordering::Release);
-                ctx.request_repaint();
-            });
-        });
-        current
+            cpu_only,
+            shared: Arc::new(Shared {
+                process: Mutex::new(None),
+                state: AtomicU8::new(UNLOADED),
+            }),
+            activity: OnceLock::new(),
+            ctx: ctx.clone(),
+        })
     }
 
-    pub(super) fn matches(&self, speaker: &str, style: usize) -> bool {
-        self.speaker == speaker
-            && self.style == style
-            && self.shared.state.load(Ordering::Acquire) != INTERRUPTED
+    fn reset_idle_timer(&self) -> bool {
+        let activity = self.activity.get_or_init(|| {
+            let (activity, timer) = mpsc::sync_channel(1);
+            let shared = self.shared.clone();
+            let ctx = self.ctx.clone();
+            let _ = thread::Builder::new().spawn(move || {
+                release_when_idle(&shared.process, timer, IDLE_TIMEOUT, || {
+                    shared.state.store(IDLE, Ordering::Release);
+                    ctx.request_repaint();
+                });
+            });
+            activity
+        });
+        // A queued reset already covers the current sentence. If the timer
+        // failed to start, release the child instead of retaining it forever.
+        !matches!(
+            activity.try_send(()),
+            Err(mpsc::TrySendError::Disconnected(()))
+        )
+    }
+
+    pub(super) fn matches(&self, speaker: &str, style: usize, cpu_only: bool) -> bool {
+        self.speaker == speaker && self.style == style && self.cpu_only == cpu_only
     }
 
     pub(super) fn status(&self) -> &'static str {
         match self.shared.state.load(Ordering::Acquire) {
-            READY => "本机千问已预热",
-            WARMING => "正在预热本机千问…",
+            UNLOADED => "千问将在首次播报或试听时加载",
+            READY => "本机千问已加载",
+            LOADING => "正在加载本机千问…",
             IDLE => "千问空闲已卸载，下次播报时重新加载",
             _ => "千问将在下次播报时重新加载",
         }
@@ -291,51 +303,69 @@ impl Resident {
         cancel: &AtomicBool,
         packets: mpsc::SyncSender<Vec<u8>>,
     ) -> Result<()> {
+        let text = line(text);
+        ensure!(!text.is_empty(), "朗读内容为空");
         let start = Instant::now();
         let mut slot = loop {
             ensure!(!cancel.load(Ordering::Relaxed), "语音已取消");
-            ensure!(start.elapsed() < Duration::from_secs(25), "千问预热超时");
-            if self.shared.state.load(Ordering::Acquire) != WARMING {
-                match self.shared.process.try_lock() {
-                    Ok(lock) => break lock,
-                    Err(TryLockError::Poisoned(_)) => bail!("千问预热进程异常"),
-                    Err(TryLockError::WouldBlock) => {}
-                }
+            ensure!(
+                start.elapsed() < Duration::from_secs(25),
+                "等待千问语音超时"
+            );
+            match self.shared.process.try_lock() {
+                Ok(lock) => break lock,
+                Err(TryLockError::Poisoned(_)) => bail!("千问语音进程异常"),
+                Err(TryLockError::WouldBlock) => {}
             }
             thread::sleep(Duration::from_millis(10));
         };
-        let text = line(text);
-        ensure!(!text.is_empty(), "朗读内容为空");
-        let mut emitted = false;
-        let result = (|| -> Result<()> {
-            if !slot.as_mut().is_some_and(process::Process::alive) {
-                *slot = Some(process::Process::spawn(&self.speaker, self.style)?);
+        if !slot.as_mut().is_some_and(process::Process::alive) {
+            // Shut down stale workers before starting another copy of the model.
+            *slot = None;
+            ensure!(!cancel.load(Ordering::Relaxed), "语音已取消");
+            self.shared.state.store(LOADING, Ordering::Release);
+            match process::Process::spawn(&self.speaker, self.style, self.cpu_only) {
+                Ok(child) => *slot = Some(child),
+                Err(error) => {
+                    self.shared.state.store(STOPPED, Ordering::Release);
+                    return Err(error);
+                }
             }
-            slot.as_mut()
-                .context("千问未就绪")?
-                .generate(&text, cancel, |pcm| {
-                    packets
-                        .send(pcm)
-                        .map_err(|_| anyhow::anyhow!("播放已停止"))?;
-                    emitted = true;
-                    Ok(())
-                })
-        })();
+        }
+        let mut received_audio = false;
+        let result = slot
+            .as_mut()
+            .context("千问未就绪")?
+            .generate(&text, cancel, |pcm| {
+                // Once audio exists, a closed playback channel is a stop,
+                // not a reason to launch a second copy of the model.
+                received_audio = true;
+                packets
+                    .send(pcm)
+                    .map_err(|_| anyhow::anyhow!("播放已停止"))?;
+                Ok(())
+            });
         if result.is_err() {
             // A cancelled sentence can leave a partial WAV in either pipe.
             // Never give the next request the old process in that situation.
             *slot = None;
             let cancelled = cancel.load(Ordering::Relaxed);
-            self.shared.state.store(
-                if cancelled { INTERRUPTED } else { STOPPED },
-                Ordering::Release,
-            );
-            if !emitted && !cancelled {
-                return generate(&self.speaker, self.style, &text, cancel, packets);
+            self.shared.state.store(STOPPED, Ordering::Release);
+            if !received_audio && !cancelled {
+                return generate(
+                    &self.speaker,
+                    self.style,
+                    self.cpu_only,
+                    &text,
+                    cancel,
+                    packets,
+                );
             }
-        } else {
+        } else if self.reset_idle_timer() {
             self.shared.state.store(READY, Ordering::Release);
-            let _ = self.activity.try_send(());
+        } else {
+            *slot = None;
+            self.shared.state.store(IDLE, Ordering::Release);
         }
         result
     }
@@ -343,27 +373,33 @@ impl Resident {
 
 impl Drop for Resident {
     fn drop(&mut self) {
-        // Dropping activity wakes the timer. Let that worker own shutdown
-        // so the UI never waits on process exit or pipe-thread joins.
-        self.shared.stop.store(true, Ordering::Relaxed);
+        // Initiate termination even if the application is about to exit.
+        // Dropping activity wakes the timer for wait() and pipe-thread joins.
+        if let Ok(mut slot) = self.shared.process.try_lock()
+            && let Some(process) = slot.as_mut()
+        {
+            process.terminate();
+        }
     }
 }
 
 pub(super) fn speak(
     speaker: &str,
     style: usize,
+    cpu_only: bool,
     resident: Option<&Resident>,
     text: &str,
     cancel: &AtomicBool,
 ) -> Result<()> {
     let (tx, rx) = mpsc::sync_channel(16);
     thread::scope(|scope| {
-        let generator = scope.spawn(
-            move || match resident.filter(|r| r.matches(speaker, style)) {
-                Some(r) => r.stream(text, cancel, tx),
-                None => generate(speaker, style, text, cancel, tx),
-            },
-        );
+        let generator =
+            scope.spawn(
+                move || match resident.filter(|r| r.matches(speaker, style, cpu_only)) {
+                    Some(r) => r.stream(text, cancel, tx),
+                    None => generate(speaker, style, cpu_only, text, cancel, tx),
+                },
+            );
         let played = cadence::play(rx, text, cancel);
         if played.is_err() && !generator.is_finished() {
             cancel.store(true, Ordering::Relaxed);
@@ -386,7 +422,7 @@ mod tests {
     fn all_moods_keep_the_selected_speaker_and_shared_delivery() -> Result<()> {
         for &(speaker, _) in VOICES {
             for (style, &(_, mood)) in STYLES.iter().enumerate() {
-                let cmd = command_in(PathBuf::from("voices"), speaker, style)?;
+                let cmd = command_in(PathBuf::from("voices"), speaker, style, false)?;
                 let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
                 let value = |flag| args[args.iter().position(|&s| s == flag).unwrap() + 1];
                 assert_eq!(value("--speaker"), speaker);
@@ -403,25 +439,42 @@ mod tests {
     }
 
     #[test]
-    fn only_an_interrupted_session_is_automatically_rewarmed() {
-        let resident = Resident {
-            speaker: "serena".into(),
-            style: 0,
-            activity: mpsc::sync_channel(1).0,
-            shared: Arc::new(Shared {
-                process: Mutex::new(None),
-                state: AtomicU8::new(WARMING),
-                stop: AtomicBool::new(false),
-            }),
-        };
-        for state in [WARMING, READY, STOPPED, IDLE] {
-            resident.shared.state.store(state, Ordering::Release);
-            assert!(resident.matches("serena", 0));
-            assert!(!resident.matches("serena", 1));
-            assert!(!resident.matches("vivian", 0));
+    fn cpu_override_is_opt_in_and_child_local() -> Result<()> {
+        let before = std::env::var_os("GGML_BACKEND");
+        for cpu_only in [false, true, false] {
+            let cmd = command_in(PathBuf::from("voices"), "serena", 0, cpu_only)?;
+            let backend = cmd.get_envs().find(|(key, _)| *key == "GGML_BACKEND");
+            if cpu_only {
+                assert_eq!(backend.unwrap().1.unwrap(), "CPU");
+            } else {
+                assert!(backend.is_none());
+            }
+            assert_eq!(std::env::var_os("GGML_BACKEND"), before);
         }
-        resident.shared.state.store(INTERRUPTED, Ordering::Release);
-        assert!(!resident.matches("serena", 0));
+        Ok(())
+    }
+
+    #[test]
+    fn selecting_a_voice_and_skipping_empty_or_cancelled_speech_never_loads_it() {
+        let resident = Resident::prepare("serena", 0, false, &egui::Context::default());
+        for (text, cancelled) in [("  \n", false), ("先看看任务日志。", true)] {
+            let (tx, _rx) = mpsc::sync_channel(1);
+            assert!(
+                resident
+                    .stream(text, &AtomicBool::new(cancelled), tx)
+                    .is_err()
+            );
+            assert_eq!(resident.shared.state.load(Ordering::Acquire), UNLOADED);
+            assert!(resident.shared.process.lock().unwrap().is_none());
+            assert!(resident.activity.get().is_none());
+        }
+        for state in [UNLOADED, LOADING, READY, STOPPED, IDLE] {
+            resident.shared.state.store(state, Ordering::Release);
+            assert!(resident.matches("serena", 0, false));
+            assert!(!resident.matches("serena", 1, false));
+            assert!(!resident.matches("vivian", 0, false));
+            assert!(!resident.matches("serena", 0, true));
+        }
         assert_eq!(line("甲\r\n乙\0丙"), "甲  乙 丙");
     }
 
@@ -448,6 +501,20 @@ mod tests {
     }
 
     #[test]
+    fn dropping_the_selected_voice_wakes_the_timer_before_the_idle_deadline() {
+        let resident = Resident::prepare("serena", 0, false, &egui::Context::default());
+        let shared = Arc::downgrade(&resident.shared);
+        assert!(resident.reset_idle_timer());
+        assert!(resident.reset_idle_timer());
+        drop(resident);
+        let start = Instant::now();
+        while shared.strong_count() != 0 && start.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(shared.strong_count(), 0);
+    }
+
+    #[test]
     fn live_wav_uses_only_complete_samples_and_ignores_placeholder_lengths() {
         let wav = b"RIFF\xff\xff\xff\x7fWAVEfmt \x10\0\0\0\x01\0\x01\0\xc0\x5d\0\0\x80\xbb\0\0\x02\0\x10\0data\xff\xff\xff\x7f\x01\x02\x03\x04";
         let cancel = AtomicBool::new(false);
@@ -468,7 +535,14 @@ mod tests {
             let cancel = AtomicBool::new(false);
             let pcm = thread::scope(|scope| -> Result<_> {
                 let g = scope.spawn(move || {
-                    generate(name, style, "先别急，咱们看看任务日志。", &cancel, tx)
+                    generate(
+                        name,
+                        style,
+                        false,
+                        "先别急，咱们看看任务日志。",
+                        &cancel,
+                        tx,
+                    )
                 });
                 let mut pcm = Vec::new();
                 for bytes in rx {
