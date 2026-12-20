@@ -41,11 +41,15 @@ fn validate_args(name: &str, args: &Value) -> Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
+pub(super) struct Round {
+    pub tools: Vec<Value>,
+    pub followup: Vec<Value>,
+}
+
 /// The worker decides which capabilities exist for this turn. Only an initial
 /// request can advertise them. A continuation replays the matched results once.
-pub(super) fn apply(body: &mut Value, responses: bool, plan: &Plan, calls: &[Value]) -> Result<()> {
-    let key = if responses { "input" } else { "messages" };
-    ensure!(body[key].is_array(), "模型消息格式错误");
+pub(super) fn prepare(responses: bool, plan: &Plan, calls: &[Value]) -> Result<Round> {
     ensure!(
         plan.tools.len() <= READ_ONLY.len()
             && calls.len() <= MAX_CALLS
@@ -104,22 +108,14 @@ pub(super) fn apply(body: &mut Value, responses: bool, plan: &Plan, calls: &[Val
             outputs.push(json!({"role":"tool","tool_call_id":id,"content":text}));
         }
     }
-    // No mutation before the entire batch has been validated.
-    if tools.is_empty() {
-        body.as_object_mut().unwrap().remove("tools");
-    } else {
-        body["tools"] = Value::Array(tools);
+    if !responses && !calls.is_empty() {
+        requests = vec![json!({"role":"assistant","content":null,"tool_calls":requests})];
     }
-    if !calls.is_empty() {
-        let messages = body[key].as_array_mut().unwrap();
-        if responses {
-            messages.extend(requests);
-        } else {
-            messages.push(json!({"role":"assistant","content":null,"tool_calls":requests}));
-        }
-        messages.extend(outputs);
-    }
-    Ok(())
+    requests.extend(outputs);
+    Ok(Round {
+        tools,
+        followup: requests,
+    })
 }
 
 fn completed(value: &Value) -> bool {
@@ -218,22 +214,21 @@ mod tests {
     }
 
     #[test]
-    fn tools_use_the_native_schema_and_preserve_user_input() {
+    fn tools_use_the_native_schema_without_followup_messages() {
         let plan = Plan {
             tools: vec![json!({"name":"read_ocr", "description":"只读",
                 "parameters":{"type":"object","properties":{}}, "extraneous":"discard"})],
             ..Plan::default()
         };
-        for (responses, key) in [(true, "input"), (false, "messages")] {
-            let mut body = json!({key:[{"role":"user","content":"你好"}]});
-            apply(&mut body, responses, &plan, &[]).unwrap();
-            assert_eq!(body[key][0]["content"], "你好");
-            let tool = &body["tools"][0];
+        for responses in [true, false] {
+            let round = prepare(responses, &plan, &[]).unwrap();
+            assert!(round.followup.is_empty());
+            let tool = &round.tools[0];
             assert_eq!(tool["type"], "function");
             let function = if responses { tool } else { &tool["function"] };
             assert_eq!(function["name"], "read_ocr");
             assert_eq!(function["parameters"]["type"], "object");
-            assert!(!body.to_string().contains("discard"));
+            assert!(!tool.to_string().contains("discard"));
         }
     }
 
@@ -258,10 +253,10 @@ mod tests {
                 .collect(),
             ..Plan::default()
         };
-        for (responses, key, first) in [(true, "input", 4), (false, "messages", 1)] {
-            let mut body = json!({key:[]});
-            apply(&mut body, responses, &plan, &calls).unwrap();
-            let messages = body[key].as_array().unwrap();
+        for (responses, first) in [(true, 4), (false, 1)] {
+            let round = prepare(responses, &plan, &calls).unwrap();
+            assert!(round.tools.is_empty());
+            let messages = &round.followup;
             assert_eq!(messages.len(), first + 4);
             if responses {
                 assert_eq!(messages[0]["call_id"], "c1");
@@ -272,9 +267,7 @@ mod tests {
             }
         }
         plan.results[0]["id"] = json!("c1");
-        let mut body = json!({"input":[]});
-        assert!(apply(&mut body, true, &plan, &calls).is_err());
-        assert_eq!(body, json!({"input":[]}));
+        assert!(prepare(true, &plan, &calls).is_err());
     }
 
     #[test]

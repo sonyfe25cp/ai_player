@@ -202,15 +202,7 @@ impl BackgroundTask {
                 "后台输出超限或用量无效"
             );
         }
-        let input = value["input_tokens"]
-            .as_u64()
-            .or_else(|| value["prompt_tokens"].as_u64());
-        let output = value["output_tokens"]
-            .as_u64()
-            .or_else(|| value["completion_tokens"].as_u64());
-        Ok(value["total_tokens"]
-            .as_u64()
-            .or_else(|| input?.checked_add(output?)))
+        Ok(super::reported_tokens(value))
     }
 }
 

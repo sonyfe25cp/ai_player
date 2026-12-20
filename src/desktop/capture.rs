@@ -11,7 +11,7 @@ use azeroth_companion::{
     model::{GAME, Observation, Recognition, recognize},
     realtime::VideoFrame,
 };
-use image::{DynamicImage, RgbaImage, imageops};
+use image::{GenericImageView, RgbaImage, imageops};
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex, MutexGuard, mpsc},
@@ -33,7 +33,7 @@ use windows::{
 use windows_capture::{
     capture::{CaptureControl, Context, GraphicsCaptureApiHandler},
     frame::Frame,
-    graphics_capture_api::InternalCaptureControl,
+    graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl},
     settings::{
         ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
         MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
@@ -127,10 +127,15 @@ pub struct Snapshot {
     pub observation: Observation,
     pub result: Recognition,
     pub server: bool,
-    pub preview: DynamicImage,
-    pub original: Arc<RgbaImage>,
     pub frame_size: (u32, u32),
-    pub dialog: Option<QuestDialog>,
+    pub dialog: Option<DialogSample>,
+}
+
+// Only panel verification needs to retain pixels after OCR. Bind the panel
+// to its exact preview so an unrelated later frame can never authorize a click.
+pub struct DialogSample {
+    pub panel: QuestDialog,
+    pub video: Arc<VideoFrame>,
 }
 
 // The original and scaled preview always refer to the same WGC sample. Cloning
@@ -269,6 +274,19 @@ impl Feed {
         self.live()?.frame.as_ref().map(|frame| frame.video.clone())
     }
 
+    fn next_ocr_sample(&self, last: &mut Option<Instant>) -> Option<QuestionFrame> {
+        let state = self.live()?;
+        let frame = state.frame.as_ref()?;
+        let time = frame.video.time;
+        if time < state.visible_since
+            || last.is_some_and(|previous| time.saturating_duration_since(previous) < OCR_INTERVAL)
+        {
+            return None;
+        }
+        *last = Some(time);
+        Some(frame.clone())
+    }
+
     fn stop(&self) {
         let mut state = self.state.lock().unwrap();
         state.stopped = true;
@@ -303,7 +321,13 @@ impl Session {
             CursorCaptureSettings::WithoutCursor,
             DrawBorderSettings::Default,
             SecondaryWindowSettings::Default,
-            MinimumUpdateIntervalSettings::Default,
+            // Limit work in the compositor too, where supported. Leave room
+            // for low-latency steering and keep the callback limits below.
+            if GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false) {
+                MinimumUpdateIntervalSettings::Custom(Duration::from_millis(40))
+            } else {
+                MinimumUpdateIntervalSettings::Default
+            },
             DirtyRegionSettings::Default,
             ColorFormat::Rgba8,
             Sampler {
@@ -313,10 +337,11 @@ impl Session {
             },
         ))
         .map_err(|error| anyhow::anyhow!("窗口捕捉启动失败：{error}"))?;
-        let (ocr, samples) = mailbox();
+        // A slow OCR pass must not pin a second queued native window. The
+        // worker takes the latest matched pair only once it is ready.
+        let (ocr, samples) = mpsc::sync_channel(1);
         let stream = feed.clone();
         thread::spawn(move || {
-            let mut last_ocr = None;
             for (index, (time, frame)) in frames.enumerate() {
                 if !stream.accepts(time) {
                     continue;
@@ -326,16 +351,12 @@ impl Session {
                     let Some(mut state) = stream.live().filter(|s| time >= s.visible_since) else {
                         continue;
                     };
-                    state.frame.replace(frame.clone())
+                    state.frame.replace(frame)
                 };
                 // A large old pixel buffer can be freed without holding the feed lock.
                 drop(previous);
-                // OCR gets the original pixels and the exact matching preview.
-                // Missing OCR support must never shut down the video path.
-                if last_ocr.is_none_or(|last| time.duration_since(last) >= OCR_INTERVAL) {
-                    last_ocr = Some(time);
-                    ocr.publish(frame);
-                }
+                // A pending wake-up or missing OCR support never blocks video.
+                let _ = ocr.try_send(());
             }
         });
         let latest = Arc::new(Mutex::new(None));
@@ -360,11 +381,12 @@ impl Session {
                 }
             };
             let mut clocks = OcrClocks::default();
-            for sample in samples {
-                let time = sample.video.time;
-                if !stream.accepts(time) {
+            let mut last_ocr = None;
+            for () in samples {
+                let Some(sample) = stream.next_ocr_sample(&mut last_ocr) else {
                     continue;
-                }
+                };
+                let time = sample.video.time;
                 let result = analyze(sample, &engine, &options, &stream, &mut clocks)
                     .map_err(|error| format!("画面分析失败：{error}"));
                 if stream.accepts(time) {
@@ -488,6 +510,35 @@ struct Sampler {
     last: Option<Instant>,
 }
 
+impl Sampler {
+    fn readback_due(&self, now: Instant) -> bool {
+        let Some(last) = self.last else {
+            return true;
+        };
+        let elapsed = now.saturating_duration_since(last);
+        if elapsed < STEERING_INTERVAL {
+            return false;
+        }
+        let steering = self
+            .feed
+            .state
+            .lock()
+            .unwrap()
+            .game
+            .as_ref()
+            .is_some_and(|g| g.steering);
+        let interval = if steering {
+            STEERING_INTERVAL
+        } else {
+            VIDEO_INTERVAL
+        };
+        // Avoid a full GPU readback just to overwrite a queued frame. Keep
+        // refreshing a stalled preview's slot at half rate to bound its age.
+        elapsed >= interval
+            && (elapsed >= interval * 2 || self.sender.pending.lock().unwrap().is_none())
+    }
+}
+
 impl GraphicsCaptureApiHandler for Sampler {
     type Flags = Self;
     type Error = CaptureError;
@@ -507,30 +558,14 @@ impl GraphicsCaptureApiHandler for Sampler {
         control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
         let now = Instant::now();
-        if let Some(last) = self.last {
-            let elapsed = now.duration_since(last);
-            if elapsed < STEERING_INTERVAL
-                || (elapsed < VIDEO_INTERVAL
-                    && !self
-                        .feed
-                        .state
-                        .lock()
-                        .unwrap()
-                        .game
-                        .as_ref()
-                        .is_some_and(|g| g.steering))
-            {
-                return Ok(());
-            }
-        }
-        if !self.feed.accepts(now) {
+        if !self.readback_due(now) || !self.feed.accepts(now) {
             return Ok(());
         }
-        self.last = Some(now);
         let (width, height) = (frame.width(), frame.height());
         if width < 200 || height < 150 || width > 7680 || height > 4320 {
             return Ok(());
         }
+        self.last = Some(now);
         let mut buffer = frame.buffer()?;
         let stride = buffer.row_pitch() as usize;
         let image = copy_rgba(width, height, stride, buffer.as_raw_buffer());
@@ -555,17 +590,23 @@ fn copy_rgba(width: u32, height: u32, stride: usize, pixels: &[u8]) -> RgbaImage
     RgbaImage::from_raw(width, height, bytes).expect("WGC RGBA8 frame")
 }
 
-fn preview(frame: &RgbaImage) -> RgbaImage {
-    let (w, h) = frame.dimensions();
+pub(super) fn preview_size((w, h): (u32, u32)) -> (u32, u32) {
     if w <= 1280 && h <= 800 {
-        return frame.clone();
+        return (w, h);
     }
     let scale = (1280.0 / w as f64).min(800.0 / h as f64);
-    imageops::thumbnail(
-        frame,
+    (
         (w as f64 * scale).round() as u32,
         (h as f64 * scale).round() as u32,
     )
+}
+
+fn preview(frame: &RgbaImage) -> RgbaImage {
+    let (w, h) = preview_size(frame.dimensions());
+    if (w, h) == frame.dimensions() {
+        return frame.clone();
+    }
+    imageops::thumbnail(frame, w, h)
 }
 
 pub(super) struct Apartment;
@@ -693,6 +734,10 @@ fn analyze(
             .push_str("\n悬赏：黑石氏族\n15/15 黑石勇士");
     }
     observation.tracker = observation.tracker.chars().take(2000).collect();
+    // Release the native window and any unneeded preview before recognition
+    // can block on the optional local server.
+    drop(frame);
+    let dialog = dialog.map(|panel| DialogSample { panel, video });
     let remote = (options.server
         && observation.valid()
         && time.elapsed() < Duration::from_secs(5)
@@ -704,19 +749,12 @@ fn analyze(
     });
     let server = remote.is_some();
     let result = remote.unwrap_or_else(|| recognize(&observation));
-    // When the feed has advanced during OCR, reuse the old preview allocation.
-    let preview = match Arc::try_unwrap(video) {
-        Ok(video) => video.preview,
-        Err(shared) => shared.preview.clone(),
-    };
     Ok(Snapshot {
         time,
         player,
         observation,
         result,
         server,
-        preview: DynamicImage::ImageRgba8(preview),
-        original: frame,
         frame_size,
         dialog: dialog.filter(|_| stream.wants_dialog(time)),
     })
@@ -836,43 +874,7 @@ fn read(
     region: [f32; 4],
     small_text: bool,
 ) -> Result<String> {
-    let [left, top, width, height] = region;
-    let bounds = |offset: f32, length: f32, total: u32| {
-        let from = (offset * total as f32) as u32;
-        let start = from.min(total - 1);
-        (
-            start,
-            ((length * total as f32) as u32).clamp(1, total - start),
-        )
-    };
-    let (left, width) = bounds(left, width, frame.width());
-    let (top, height) = bounds(top, height, frame.height());
-    let mut crop = imageops::crop_imm(frame, left, top, width, height).to_image();
-    // The small gold location label is surrounded by the clock and a metallic
-    // frame. Exclude those edges and give the OCR engine a clean page margin.
-    if small_text && region[2] <= 0.1 && region[3] <= 0.04 {
-        let mut padded = RgbaImage::from_pixel(width + 16, height + 20, image::Rgba([255; 4]));
-        for (x, y, pixel) in crop.enumerate_pixels() {
-            let shade = 255 - pixel[1];
-            padded.put_pixel(x + 8, y + 10, image::Rgba([shade, shade, shade, 255]));
-        }
-        crop = padded;
-    }
-    let (width, height) = crop.dimensions();
-    let max = OcrEngine::MaxImageDimension()?;
-    let scale = if region[2] <= 0.14 && region[3] <= 0.08 {
-        (max.min(1280) as f32 / width.max(height) as f32).min(4.0)
-    } else if small_text {
-        (max.min(1280) as f32 / width.max(height) as f32).min(2.4)
-    } else {
-        (max as f32 / width.max(height) as f32).min(if width < 550 { 1.6 } else { 1.0 })
-    };
-    let crop = imageops::resize(
-        &crop,
-        ((width as f32 * scale) as u32).max(1),
-        ((height as f32 * scale) as u32).max(1),
-        imageops::FilterType::Triangle,
-    );
+    let crop = ocr_crop(frame, region, small_text, OcrEngine::MaxImageDimension()?);
     let lines = ocr_pixels(engine, crop)?.Lines()?;
     let mut text = String::new();
     for line in lines {
@@ -887,12 +889,50 @@ fn read(
     Ok(text.chars().take(2000).collect())
 }
 
+fn ocr_crop(frame: &RgbaImage, region: [f32; 4], small_text: bool, max: u32) -> RgbaImage {
+    let [left, top, width, height] = region;
+    let bounds = |offset: f32, length: f32, total: u32| {
+        let from = (offset * total as f32) as u32;
+        let start = from.min(total - 1);
+        (
+            start,
+            ((length * total as f32) as u32).clamp(1, total - start),
+        )
+    };
+    let (left, width) = bounds(left, width, frame.width());
+    let (top, height) = bounds(top, height, frame.height());
+    // Resize directly from the source view. Large tracker/journal regions
+    // otherwise require a temporary full-resolution copy for every read.
+    let mut crop = imageops::crop_imm(frame, left, top, width, height);
+    // The small gold location label is surrounded by the clock and a metallic
+    // frame. Exclude those edges and give the OCR engine a clean page margin.
+    let mut padded;
+    if small_text && region[2] <= 0.1 && region[3] <= 0.04 {
+        padded = RgbaImage::from_pixel(width + 16, height + 20, image::Rgba([255; 4]));
+        for (x, y, pixel) in crop.pixels() {
+            let shade = 255 - pixel[1];
+            padded.put_pixel(x + 8, y + 10, image::Rgba([shade, shade, shade, 255]));
+        }
+        crop = imageops::crop_imm(&padded, 0, 0, padded.width(), padded.height());
+    }
+    let (width, height) = crop.dimensions();
+    let scale = if region[2] <= 0.14 && region[3] <= 0.08 {
+        (max.min(1280) as f32 / width.max(height) as f32).min(4.0)
+    } else if small_text {
+        (max.min(1280) as f32 / width.max(height) as f32).min(2.4)
+    } else {
+        (max as f32 / width.max(height) as f32).min(if width < 550 { 1.6 } else { 1.0 })
+    };
+    imageops::resize(
+        &*crop,
+        ((width as f32 * scale) as u32).max(1),
+        ((height as f32 * scale) as u32).max(1),
+        imageops::FilterType::Triangle,
+    )
+}
+
 pub(super) fn ocr_pixels(engine: &OcrEngine, crop: RgbaImage) -> Result<OcrResult> {
-    let bitmap = SoftwareBitmap::Create(
-        BitmapPixelFormat::Bgra8,
-        crop.width() as i32,
-        crop.height() as i32,
-    )?;
+    let (width, height) = crop.dimensions();
     let mut bgra = crop.into_raw();
     for pixel in bgra.chunks_exact_mut(4) {
         pixel.swap(0, 2);
@@ -900,13 +940,89 @@ pub(super) fn ocr_pixels(engine: &OcrEngine, crop: RgbaImage) -> Result<OcrResul
     }
     let writer = DataWriter::new()?;
     writer.WriteBytes(&bgra)?;
-    bitmap.CopyFromBuffer(&writer.DetachBuffer()?)?;
+    // DataWriter owns a copy. Free the Rust pixels before allocating the
+    // software bitmap, so only two copies overlap instead of three.
+    drop(bgra);
+    let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
+        &writer.DetachBuffer()?,
+        BitmapPixelFormat::Bgra8,
+        width as i32,
+        height as i32,
+    )?;
     Ok(engine.RecognizeAsync(&bitmap)?.join()?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ocr_crops_preserve_native_regions_scaling_and_inverted_title_padding() {
+        let source = RgbaImage::from_fn(100, 100, |x, y| image::Rgba([x as u8, y as u8, 11, 255]));
+        let scaled = ocr_crop(&source, [0.25, 0.5, 0.5, 0.25], false, 4096);
+        let region = imageops::crop_imm(&source, 25, 50, 50, 25).to_image();
+        assert_eq!(
+            scaled,
+            imageops::resize(&region, 80, 40, imageops::FilterType::Triangle)
+        );
+        let padded = ocr_crop(&source, [0.25, 0.5, 0.1, 0.04], true, 26);
+        assert_eq!(padded.dimensions(), (26, 24));
+        assert_eq!(padded[(7, 10)], image::Rgba([255; 4]));
+        assert_eq!(padded[(8, 10)], image::Rgba([205, 205, 205, 255]));
+        assert_eq!(padded[(17, 13)], image::Rgba([202, 202, 202, 255]));
+        assert_eq!(padded[(18, 13)], image::Rgba([255; 4]));
+    }
+
+    #[test]
+    fn slow_preview_defers_readback_without_losing_steering_or_freshness() {
+        let session = Session::synthetic_video(Duration::ZERO);
+        let (sender, mut frames) = mailbox();
+        let now = Instant::now();
+        let sampler = Sampler {
+            feed: session.feed.clone(),
+            sender,
+            last: Some(now),
+        };
+        assert!(!sampler.readback_due(now + STEERING_INTERVAL));
+        assert!(sampler.readback_due(now + VIDEO_INTERVAL));
+        assert!(sampler.sender.publish((now, RgbaImage::new(1, 1))));
+        assert!(!sampler.readback_due(now + VIDEO_INTERVAL));
+        assert!(sampler.readback_due(now + VIDEO_INTERVAL * 2));
+        session.set_game_ocr(true);
+        session.set_steering(true);
+        assert!(!sampler.readback_due(now + STEERING_INTERVAL));
+        assert!(sampler.readback_due(now + STEERING_INTERVAL * 2));
+        assert!(frames.next().is_some());
+        assert!(sampler.readback_due(now + STEERING_INTERVAL));
+    }
+
+    #[test]
+    fn delayed_ocr_reads_the_latest_pair_once_and_respects_the_capture_interval() {
+        let session = Session::synthetic_video(Duration::from_secs(2));
+        let feed = &session.feed;
+        let mut last = None;
+        let first = feed.next_ocr_sample(&mut last).unwrap();
+        let start = first.video.time;
+        assert!(feed.next_ocr_sample(&mut last).is_none());
+        let publish = |seq, since| {
+            let frame = QuestionFrame::new(seq, start + since, RgbaImage::new(2, 2));
+            let pixels = Arc::downgrade(&frame.original);
+            feed.state.lock().unwrap().frame = Some(frame);
+            pixels
+        };
+        publish(2, OCR_INTERVAL - Duration::from_millis(1));
+        assert!(feed.next_ocr_sample(&mut last).is_none());
+        let skipped = publish(3, OCR_INTERVAL);
+        let newest = publish(4, OCR_INTERVAL + VIDEO_INTERVAL);
+        assert!(skipped.upgrade().is_none());
+        let sample = feed.next_ocr_sample(&mut last).unwrap();
+        assert_eq!(sample.video.seq, 4);
+        assert!(Arc::ptr_eq(&sample.original, &newest.upgrade().unwrap()));
+        publish(5, OCR_INTERVAL * 2);
+        assert!(feed.next_ocr_sample(&mut last).is_none());
+        publish(6, OCR_INTERVAL * 2 + VIDEO_INTERVAL);
+        assert_eq!(feed.next_ocr_sample(&mut last).unwrap().video.seq, 6);
+    }
 
     #[test]
     fn background_player_reads_require_a_matching_game_layout_and_fresh_hud() {
@@ -994,7 +1110,7 @@ mod tests {
     }
 
     #[test]
-    fn disconnected_ocr_discards_pixels() {
+    fn disconnected_preview_discards_pixels() {
         let (tx, samples) = mailbox();
         drop(samples);
         assert!(!tx.publish(42));

@@ -111,7 +111,7 @@ async fn verify(
             return Err(unsupported().context("当前模型或接口不支持 Realtime 会话"));
         }
         session.receive(data)?;
-        let event = events.0.lock().unwrap().pop_front();
+        let event = events.queue.lock().unwrap().pop_front();
         match event {
             Some((_, Event::Ready)) => {
                 for (i, jpeg) in frames.iter_mut().enumerate() {
@@ -119,6 +119,8 @@ async fn verify(
                         seq: i as u64 + 1,
                         time: Instant::now(),
                         jpeg: std::mem::take(jpeg),
+                        detail: true,
+                        scene: None,
                     })?;
                 }
                 session.directive.question =

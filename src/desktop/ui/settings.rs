@@ -121,7 +121,10 @@ impl App {
         let stopped = self.session.is_none();
         match self.settings_tab {
             SettingsTab::Models => {
-                section(ui, "提问附图", |ui| {
+                let before = (self.auto_attach, self.local_model_preferences());
+                section(ui, "模型状态", |ui| {
+                    self.model_overview(ui);
+                    ui.separator();
                     ui.add_enabled(
                         self.watch.live.is_none(),
                         egui::Checkbox::new(&mut self.auto_attach, "提问时自动附带当前画面"),
@@ -137,7 +140,10 @@ impl App {
                         },
                     );
                 });
-                section(ui, "问答模型", |ui| self.model_preferences(ui));
+                section(ui, if self.watch.live.is_some() { "当前在线解说" } else { "模型配置" }, |ui| self.model_preferences(ui));
+                if (self.auto_attach, self.local_model_preferences()) != before {
+                    self.save_model_preferences();
+                }
                 if !self.network.is_empty() || self.first_audio.is_some() {
                     section(ui, "连接详情", |ui| {
                         if let Some(elapsed) = self.first_audio {

@@ -93,7 +93,10 @@ impl SharedContext {
 // Compare locally against the last *requested* scene, not the previous frame.
 // Sparse cursor movement, compression noise and tiny HUD changes should not
 // trigger a turn. Slow changes can still accumulate into a different scene.
-pub(crate) struct Scene([[u8; 3]; 12 * 8]);
+pub(crate) struct Scene {
+    size: (u32, u32),
+    cells: [[u8; 3]; 12 * 8],
+}
 
 impl Scene {
     pub(crate) fn sample(image: &image::RgbaImage) -> Arc<Self> {
@@ -118,14 +121,20 @@ impl Scene {
                 *rgb = sum.map(|v| (v / count) as u8);
             }
         }
-        Arc::new(Self(cells))
+        Arc::new(Self {
+            size: (w, h),
+            cells,
+        })
     }
 
-    fn differs(&self, old: &Scene) -> bool {
+    pub(crate) fn differs(&self, old: &Scene) -> bool {
+        if self.size != old.size {
+            return true;
+        }
         // At least one eighth of the patches change by a mean 20 RGB levels.
-        self.0
+        self.cells
             .iter()
-            .zip(&old.0)
+            .zip(&old.cells)
             .filter(|(a, b)| (0..3).map(|k| u16::from(a[k].abs_diff(b[k]))).sum::<u16>() >= 60)
             .nth(11)
             .is_some()

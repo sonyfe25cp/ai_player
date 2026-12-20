@@ -1,13 +1,18 @@
-use super::{ACCENT, App, Event, MUTED, Settings, assistant, egui, save_settings};
+use super::{ACCENT, App, MUTED, Settings, assistant, egui};
 use anyhow::{Context, Result, ensure};
 use azeroth_companion::cc_switch::{self, Profile};
 use azeroth_companion::realtime::{self, Provider};
-use std::{path::PathBuf, sync::Arc, thread};
+use std::path::PathBuf;
 
 mod bailian;
 mod capabilities;
+mod overview;
+mod personal;
+mod vault;
 use bailian::Drafts;
+pub(super) use capabilities::Capability;
 use capabilities::Check;
+pub(super) use personal::Success;
 
 pub(super) fn probe() -> Result<()> {
     let profiles = cc_switch::discover()?;
@@ -55,7 +60,11 @@ pub(super) struct Models {
     chat_drafts: Drafts,
     pub(super) provider: Provider,
     stream_drafts: Drafts,
+    personal: personal::Store,
+    text_check: Check,
     image_check: Check,
+    timed_check: Check,
+    decision_check: Check,
     stream_check: Check,
 }
 
@@ -75,7 +84,11 @@ impl Models {
             chat_drafts: Drafts::default(),
             provider: Provider::OpenAi,
             stream_drafts: Drafts::default(),
+            personal: personal::Store::default(),
+            text_check: Check::Idle,
             image_check: Check::Idle,
+            timed_check: Check::Idle,
+            decision_check: Check::Idle,
             stream_check: Check::Idle,
         };
         if cfg!(test) {
@@ -100,13 +113,22 @@ impl Models {
         self.bound = None;
         self.confirm_http = false;
         self.realtime_model.clear();
-        self.custom_realtime = false;
+        self.reset_http_checks();
+        if !self.provider.is_bailian() && !self.custom_realtime {
+            self.stream_check = Check::Idle;
+        }
+    }
+
+    fn reset_http_checks(&mut self) {
+        self.text_check = Check::Idle;
         self.image_check = Check::Idle;
-        self.stream_check = Check::Idle;
+        self.timed_check = Check::Idle;
+        self.decision_check = Check::Idle;
     }
 
     fn independent_probe(&self) -> bool {
         self.provider.is_bailian()
+            || self.custom_realtime
             || (self.source == Source::Manual && self.chat_provider.is_bailian())
     }
 
@@ -206,7 +228,7 @@ impl App {
         &self,
         realtime: bool,
     ) -> impl FnOnce() -> Result<(Settings, bool)> + Send + 'static + use<> {
-        let manual = self.manual_models().then(|| {
+        let manual = (self.manual_models() || (realtime && self.separate_stream())).then(|| {
             if realtime {
                 self.stream_settings().map(|s| (s, false))
             } else {
@@ -244,42 +266,6 @@ impl App {
         self.models.reset();
     }
 
-    fn test_model(&mut self, context: egui::Context) {
-        let (settings, allow_http) = match self.model_settings() {
-            Ok(config) => config,
-            Err(error) => {
-                self.notice = error.to_string();
-                return;
-            }
-        };
-        self.stop_speech();
-        self.request_id += 1;
-        let id = self.request_id;
-        self.begin_request();
-        self.notice = "正在测试文字问答。测试不含画面和对话历史。".into();
-        let tx = self.tx.clone();
-        let scope = Arc::downgrade(&self.request_scope);
-        thread::spawn(move || {
-            let result = assistant::ask_with_images(
-                &settings,
-                "连接测试，请只回复“收到”。",
-                None,
-                &[],
-                &[],
-                allow_http,
-                &mut |attempt| {
-                    ensure!(scope.upgrade().is_some(), "连接测试已取消");
-                    let _ = tx.send(Event::Retry(id, attempt));
-                    context.request_repaint();
-                    Ok(())
-                },
-            )
-            .map(|_| ());
-            let _ = tx.send(Event::Tested(id, result));
-            context.request_repaint();
-        });
-    }
-
     pub(super) fn model_controls(&mut self, ui: &mut egui::Ui) {
         ui.add_enabled_ui(!self.busy(), |ui| {
             let source = self.models.source;
@@ -290,6 +276,9 @@ impl App {
             });
             if source != self.models.source {
                 self.discard_model_context();
+                if self.models.source == Source::Local {
+                    self.suspend_saved_chat();
+                }
                 if self.manual_models() {
                     self.models.image_check = Check::Editing;
                 }
@@ -326,11 +315,11 @@ impl App {
             });
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .button("测试文字连接")
+                    .add_enabled(!self.models.text_check.running(), egui::Button::new("测试文字连接"))
                     .on_hover_text("只发送一条测试文本，可能产生少量费用。")
                     .clicked()
                 {
-                    self.test_model(ui.ctx().clone());
+                    self.models.text_check = Check::Queued;
                 }
                 let independent = self.models.independent_probe();
                 let running = self.models.image_check.running()
@@ -352,7 +341,7 @@ impl App {
                 ui.label("需支持图片输入。有新变化且方便说话时才自动对比，每小时最多 12 次。提问和升级换图另计。");
                 ui.colored_label(
                     ACCENT,
-                    "每次最多发送两张完整窗口图，可能含聊天和角色名，可能持续计费。",
+                    "自动观察先在本机去重，按需发送 1–2 张完整窗口图。画面可能含聊天和角色名，可能持续计费。",
                 );
                 if !can_start {
                     ui.colored_label(MUTED, "先开始捕捉并核对预览。");
@@ -423,11 +412,12 @@ impl App {
                     if insecure {
                         "已接入 · 明文 HTTP"
                     } else {
-                        "已接入 · 仅本次"
+                        "已接入 · 验证后记住此供应商"
                     },
                 );
                 if ui.button("解除接入").clicked() {
                     self.discard_model_context();
+                    self.suspend_saved_chat();
                     self.notice = "已解除 CC Switch 接入，当前仅本地观察。".into();
                 }
             });
@@ -496,8 +486,7 @@ impl App {
         }
     }
 
-    // Closing the settings page also ends editing. Saved addresses must be
-    // checked once at startup even if the user never visits the model picker.
+    // Closing the settings page also ends editing. Restored routes are not edits.
     pub(super) fn finish_hidden_model_edits(&mut self) {
         if !self.manual_models() || self.busy() || self.watch.live.is_some() {
             return;
@@ -521,7 +510,7 @@ impl App {
             bailian::hints(ui, provider, false);
             ui.colored_label(
                 MUTED,
-                "问答配置仅本次运行有效。填写后不会自动检测，实时解说需另选服务商并填写密钥。",
+                "问答测试通过后自动加密保存。实时解说需另选服务商并填写密钥。",
             );
         } else {
             ui.colored_label(
@@ -553,22 +542,17 @@ impl App {
             self.history.clear();
             self.frozen = None;
             self.texture = None;
+            self.models.reset_http_checks();
             self.models.image_check = if switched || provider.is_bailian() {
                 Check::Idle
             } else {
                 Check::Editing
             };
-            if !self.models.custom_realtime && !self.models.provider.is_bailian() {
+            if !self.models.provider.is_bailian() && !self.models.custom_realtime {
                 self.models.stream_check = Check::Idle;
             }
         }
         self.finish_manual_edit(focused);
-        if !provider.is_bailian() && ui.button("保存地址和模型").clicked() {
-            self.notice = match save_settings(&self.settings) {
-                Ok(()) => "地址和模型已保存，密钥不落盘。".into(),
-                Err(error) => error.to_string(),
-            };
-        }
     }
 
     fn realtime_controls(&mut self, ui: &mut egui::Ui) {
@@ -585,16 +569,16 @@ impl App {
             let provider = self.models.provider;
             let ready = if provider.is_bailian() {
                 ui.push_id(("realtime", provider.label()), |ui| self.bailian_controls(ui)).inner
-            } else if self.manual_models() || (self.cc_bound() && !insecure) {
+            } else if self.manual_models() || self.models.custom_realtime || (self.cc_bound() && !insecure) {
                 self.openai_controls(ui);
-                true
+                !self.models.stream_check.running()
             } else {
                 ui.colored_label(MUTED, "OpenAI 实时连接请先接入安全网关或选「手动填写」。也可在上方选择百炼，单独使用实时解说。");
                 return;
             };
             ui.colored_label(
                 ACCENT,
-                "将持续发送完整窗口，含聊天、角色名等。最多约每秒 1 帧，可能持续计费。",
+                "后台每秒最多采样 1 次，跳过相似画面。提问时可额外刷新。完整窗口可能含聊天、角色名，可能持续计费。",
             );
             if !self.watch.has_picture() {
                 ui.colored_label(MUTED, "先开始捕捉，核对预览后再连接。");
@@ -615,14 +599,14 @@ impl App {
     }
 
     fn openai_controls(&mut self, ui: &mut egui::Ui) {
-        if self.manual_models()
-            && self.has_model()
-            && !self.models.chat_provider.is_bailian()
+        if self.has_model()
+            && !(self.manual_models() && self.models.chat_provider.is_bailian())
+            && !self.models.bound.as_ref().is_some_and(|p| p.insecure)
             && ui
                 .checkbox(&mut self.models.custom_realtime, "单独填写实时地址和密钥")
                 .changed()
         {
-            self.models.stream_check = Check::Queued;
+            self.models.stream_check = Check::Idle;
         }
         if self.separate_stream() {
             ui.label("独立的实时连接。结束编辑后用合成图检测，可能计费。");
@@ -700,7 +684,7 @@ fn connection_fields(ui: &mut egui::Ui, config: &mut Settings, realtime: bool) -
             .password(true)
             .desired_width(f32::INFINITY)
             .margin(egui::Margin::symmetric(10, 8))
-            .hint_text("api_key · 密钥仅本次运行有效"),
+            .hint_text("api_key · 验证后在本机加密保存"),
     );
     (
         endpoint.changed() || model.changed() || key.changed(),
@@ -713,6 +697,7 @@ mod tests {
     use super::*;
     use egui::{Context, Pos2, RawInput, Rect, epaint::Shape, vec2};
     use std::collections::HashMap;
+    use std::sync::Arc;
 
     // Drive the actual model picker, without starting WGC or an external app.
     fn draw(app: &mut App, ctx: &Context, events: Vec<egui::Event>) -> HashMap<String, Pos2> {

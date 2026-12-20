@@ -1655,9 +1655,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn questions_share_one_current_frame_and_respect_voice_and_image_settings() {
-        use super::super::{Session, Settings, Snapshot, providers::Models};
+        use super::super::{Session, Settings, providers::Models, question_images::Frozen};
         use axum::{Json, Router, routing::post};
-        use azeroth_companion::model::{GAME, Observation, recognize};
         use base64::{Engine, engine::general_purpose::STANDARD};
         use image::{RgbImage, Rgba, RgbaImage};
         use serde_json::{Value, json};
@@ -1804,24 +1803,12 @@ mod tests {
         let mut app = listener(Duration::ZERO);
         app.session = Some(window(0, true));
         let frame = window(2, true).question_frame().unwrap();
-        let observation = Observation {
-            game: GAME.into(),
-            minimap: String::new(),
-            tracker: String::new(),
-            target: String::new(),
-        };
-        let frozen = Snapshot {
-            player: None,
-            time: frame.video.time,
-            result: recognize(&observation),
-            observation,
-            server: false,
-            preview: image::DynamicImage::ImageRgba8(frame.video.preview.clone()),
-            frame_size: frame.original.dimensions(),
-            original: frame.original,
-            dialog: None,
-        };
-        app.ask(&ctx, question.into(), Some(Arc::new(frozen)));
+        let original = Arc::downgrade(&frame.original);
+        let frozen = Frozen::new(frame, &app.options);
+        assert!(original.upgrade().is_none());
+        // Layout changes after preview must not alter the approved crops.
+        app.options.player = [0., 0., 0.2, 0.2];
+        app.ask(&ctx, question.into(), Some(frozen));
         assert!(app.captions[0].0.contains("预览附图 · 全景＋原图局部"));
         check_pair(sent_images(app), 2, false);
         assert!(rx.try_recv().is_err());

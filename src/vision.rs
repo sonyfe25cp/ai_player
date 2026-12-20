@@ -4,10 +4,9 @@
 use crate::{
     assistant::{self, Settings},
     pi::{AutomaticPermit, Scene, SharedContext, Turn, TurnContext},
-    realtime::{Event, VideoFrame, question_context, skip_completion},
+    realtime::{COMPARISON_WINDOW, Event, VideoFrame, media, question_context, skip_completion},
 };
 use anyhow::{Context, Result, ensure};
-use image::codecs::jpeg::JpegEncoder;
 use std::{
     collections::VecDeque,
     sync::{Arc, Condvar, Mutex},
@@ -23,8 +22,11 @@ const NO_VIDEO: &str = "窗口无新画面，已停止图文解说";
 type Source = Box<dyn Fn() -> Option<Arc<VideoFrame>> + Send>;
 
 struct Frame {
+    seq: u64,
     time: Instant,
     jpeg: Vec<u8>,
+    detail: bool,
+    scene: Arc<Scene>,
 }
 
 struct Queued {
@@ -40,6 +42,7 @@ struct State {
     pending: Option<String>,
     next_auto: Instant,
     last_frame: Option<Arc<Frame>>,
+    last_scene: Option<Arc<Scene>>,
     last_text: String,
     uploaded: u64,
     events: VecDeque<Queued>,
@@ -119,6 +122,7 @@ struct Session {
     allow_remote_http: bool,
     source: Mutex<Source>,
     state: Mutex<State>,
+    usage: assistant::Usage,
     wake: Condvar,
 }
 
@@ -155,6 +159,7 @@ impl Vision {
             agent,
             allow_remote_http,
             source: Mutex::new(Box::new(source)),
+            usage: assistant::Usage::default(),
             state: Mutex::new(State {
                 stopped: false,
                 generation: 0,
@@ -162,6 +167,7 @@ impl Vision {
                 pending: None,
                 next_auto: Instant::now(),
                 last_frame: None,
+                last_scene: None,
                 last_text: String::new(),
                 uploaded: 0,
                 events: VecDeque::from([Queued {
@@ -183,6 +189,11 @@ impl Vision {
 
     pub fn poll(&self) -> Option<Event> {
         self.0.state.lock().unwrap().poll()
+    }
+
+    /// Number of service reports and total tokens reported in this session.
+    pub fn reported_usage(&self) -> (u64, u64) {
+        self.0.usage.totals()
     }
 
     pub fn ask(&self, question: String) -> Result<()> {
@@ -222,6 +233,15 @@ impl Session {
         loop {
             if state.stopped {
                 return None;
+            }
+            // After the comparison window keep only the tiny scene sample,
+            // even during a long pause or when the hourly budget is spent.
+            if state
+                .last_frame
+                .as_ref()
+                .is_some_and(|f| f.time.elapsed() > COMPARISON_WINDOW)
+            {
+                state.last_frame = None;
             }
             if !state.active {
                 if let Some(prompt) = state.pending.take() {
@@ -316,13 +336,14 @@ impl Session {
                 return Ok(None);
             }
         }
-        let text = assistant::ask_frames_with_pi(
+        let text = assistant::ask_frames_metered(
             &self.settings,
             prompt,
             &[],
             "",
             self.allow_remote_http,
             turn.plan(),
+            &self.usage,
         )?;
         self.finish(generation, permit, started, Some(turn), text)
     }
@@ -335,18 +356,44 @@ impl Session {
         context: Option<TurnContext>,
     ) -> Result<Option<Event>> {
         let frame = self.frame()?;
-        let scene = prompt.is_empty().then(|| Scene::sample(&frame.preview));
-        if !permit.changed(scene.as_ref()) {
+        let scene = Scene::sample(&frame.preview);
+        let automatic = prompt.is_empty();
+        let milestone = prompt.starts_with("【溪灯事件】");
+        if automatic && !permit.changed(Some(&scene)) {
             return Ok(None);
         }
-        let mut jpeg = Vec::new();
-        JpegEncoder::new_with_quality(&mut jpeg, 78)
-            .encode_image(&frame.preview)
-            .context("图文解说帧编码失败")?;
-        let current = Arc::new(Frame {
-            time: frame.time,
-            jpeg,
-        });
+        let detail = media::detail(&frame.preview, !automatic && !milestone);
+        let cached = {
+            let state = self.state.lock().unwrap();
+            if state.stopped || state.generation != generation || !permit.valid() {
+                return Ok(None);
+            }
+            if automatic
+                && state
+                    .last_scene
+                    .as_ref()
+                    .is_some_and(|old| !scene.differs(old))
+            {
+                return Ok(None);
+            }
+            state
+                .last_frame
+                .as_ref()
+                .filter(|old| {
+                    old.seq == frame.seq && old.time == frame.time && old.detail == detail
+                })
+                .cloned()
+        };
+        let current = match cached {
+            Some(cached) => cached,
+            None => Arc::new(Frame {
+                seq: frame.seq,
+                time: frame.time,
+                jpeg: media::jpeg(&frame.preview, detail, false)?,
+                detail,
+                scene,
+            }),
+        };
         drop(frame);
         // No locks are held during JPEG compression or network I/O. Recheck
         // consent, visibility and freshness immediately before dispatch.
@@ -362,13 +409,15 @@ impl Session {
                 .last_frame
                 .as_ref()
                 .is_some_and(|f| f.jpeg == current.jpeg);
-            if prompt.is_empty() && same {
+            if automatic && same {
                 return Ok(None);
             }
             let prior = state.last_frame.clone().filter(|old| {
-                !same
+                !milestone
+                    && !same
                     && old.time < current.time
-                    && current.time.duration_since(old.time) <= PERIOD * 2
+                    && current.time.duration_since(old.time) <= COMPARISON_WINDOW
+                    && current.scene.differs(&old.scene)
             });
             (prior, state.last_text.clone())
         };
@@ -390,31 +439,27 @@ impl Session {
         }
         {
             let mut state = self.state.lock().unwrap();
-            if state.stopped || state.generation != generation || !permit.start(scene.as_ref()) {
+            if state.stopped
+                || state.generation != generation
+                || !permit.start(Some(&current.scene))
+            {
                 return Ok(None);
             }
+            state.last_scene = Some(current.scene.clone());
             state.last_frame = Some(current.clone());
             state.uploaded += frames.len() as u64;
             let count = state.uploaded;
             state.emit(Event::Uploaded(count));
         }
-        let text = match &turn {
-            Some(turn) => assistant::ask_frames_with_pi(
-                &self.settings,
-                prompt,
-                &frames,
-                &previous,
-                self.allow_remote_http,
-                turn.plan(),
-            )?,
-            None => assistant::ask_frames(
-                &self.settings,
-                prompt,
-                &frames,
-                &previous,
-                self.allow_remote_http,
-            )?,
-        };
+        let text = assistant::ask_frames_metered(
+            &self.settings,
+            prompt,
+            &frames,
+            &previous,
+            self.allow_remote_http,
+            turn.as_ref().map(Turn::plan).unwrap_or(&Default::default()),
+            &self.usage,
+        )?;
         self.finish(generation, permit, current.time, turn, text)
     }
 
@@ -473,7 +518,7 @@ mod tests {
                     let (answer, result) = oneshot::channel();
                     let _ = tx.send((body, answer)).await;
                     let text = result.await.unwrap_or_default();
-                    Json(json!({"choices":[{"message":{"content":text}}]}))
+                    Json(json!({"choices":[{"message":{"content":text}}], "usage":{"prompt_tokens":30,"completion_tokens":5}}))
                 }
             }),
         );
@@ -808,6 +853,56 @@ mod tests {
         assert!(matches!(event(&vision).await, Event::Failed(_)));
         assert!(vision.ask("窗口已隐藏".into()).is_err());
         assert!(requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn jitter_skips_automatic_turns_but_never_suppresses_explicit_questions() {
+        let (settings, mut requests) = gateway().await;
+        let feed = Arc::new(Mutex::new(frame(Instant::now(), 20)));
+        let video = feed.clone();
+        let vision = Vision::start(&settings, false, move || {
+            Some(video.lock().unwrap().clone())
+        })
+        .unwrap();
+        assert!(matches!(event(&vision).await, Event::Ready));
+        let (_, answer) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        answer.send("第一次".into()).unwrap();
+        assert!(matches!(event(&vision).await, Event::Uploaded(1)));
+        assert!(matches!(event(&vision).await, Event::Final(_)));
+        assert_eq!(vision.reported_usage(), (1, 35));
+        *feed.lock().unwrap() = frame(Instant::now(), 30);
+        assert!(
+            vision
+                .0
+                .observe(0, "", &AutomaticPermit::default(), None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(requests.try_recv().is_err());
+        vision.ask("左上角的读数呢？".into()).unwrap();
+        let (body, answer) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        assert_eq!(body["messages"][1]["content"].as_array().unwrap().len(), 2);
+        assert!(matches!(event(&vision).await, Event::Uploaded(2)));
+        answer.send("已看清".into()).unwrap();
+        assert!(matches!(event(&vision).await, Event::Final(_)));
+        let last = vision.0.state.lock().unwrap().last_frame.clone().unwrap();
+        vision.ask("再读一次".into()).unwrap();
+        let (_, answer) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        assert!(Arc::ptr_eq(
+            &last,
+            vision.0.state.lock().unwrap().last_frame.as_ref().unwrap()
+        ));
+        assert!(matches!(event(&vision).await, Event::Uploaded(3)));
+        answer.send("确认".into()).unwrap();
+        assert!(matches!(event(&vision).await, Event::Final(_)));
+        *feed.lock().unwrap() = frame(Instant::now(), 245);
+        vision.ask("【溪灯事件】已升级".into()).unwrap();
+        let (body, answer) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        assert_eq!(body["messages"][1]["content"].as_array().unwrap().len(), 2);
+        assert!(matches!(event(&vision).await, Event::Uploaded(4)));
+        answer.send("恭喜".into()).unwrap();
+        assert!(matches!(event(&vision).await, Event::Final(_)));
+        assert_eq!(vision.reported_usage(), (4, 140));
     }
 
     #[tokio::test]

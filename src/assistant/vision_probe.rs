@@ -1,6 +1,6 @@
 //! Verify vision with a synthetic challenge. An accepted request alone does not
 //! prove the gateway passed image data through to the model.
-use super::{Settings, complete_with_retries};
+use super::{Settings, ask_frames, complete_with_retries, pilot};
 use anyhow::{Context, Result, ensure};
 use image::{Rgb, RgbImage, codecs::jpeg::JpegEncoder};
 use serde_json::Value;
@@ -9,6 +9,9 @@ use std::{
     hash::{BuildHasher, RandomState},
     io::Read,
 };
+
+#[cfg(test)]
+mod capability_tests;
 
 pub const PROMPT: &str = "图中有一排六个彩色方块。请从左到右读出颜色，红色用 R，绿色用 G，蓝色用 B，黄色用 Y，紫色用 P。";
 
@@ -81,6 +84,57 @@ pub fn probe_image_with_retry(
     ensure!(
         matches(&answer, &expected),
         "测试图的颜色顺序未核对通过，暂时无法确认看图能力"
+    );
+    Ok(())
+}
+
+/// Exercise the same ordered HTTP image batch used by timed observations.
+/// Check both complete rows and a change, so either a missing or swapped
+/// image fails even when the gateway accepts the request.
+pub fn probe_timed(settings: &Settings, allow_remote_http: bool) -> Result<()> {
+    let (first, before) = challenge()?;
+    for _ in 0..4 {
+        let (second, after) = challenge()?;
+        let Some(index) = before.bytes().zip(after.bytes()).position(|(a, b)| a != b) else {
+            continue;
+        };
+        let prompt = format!(
+            "请比较两张合成测试图。每张{PROMPT}按时间先后写出第一张的六个字母、第二张的六个字母，最后写出从左数第一个颜色发生变化的位置编号（1 至 6）。只回复这十三个字符，不加其他文字。缺图请回复 NONE。"
+        );
+        let answer = ask_frames(
+            settings,
+            &prompt,
+            &[(&first, 0), (&second, 10_000)],
+            "",
+            allow_remote_http,
+        )?;
+        ensure!(
+            matches(&answer, &format!("{before}{after}{}", index + 1)),
+            "未能按顺序读出两张测试图并找出首个变化位置，暂时无法确认定时看图能力"
+        );
+        return Ok(());
+    }
+    anyhow::bail!("两张测试图重复，请重试")
+}
+
+/// A one-shot proposal goes through the normal Pi schema and Rust parser.
+/// Only stop is in scope. No decision or input handle leaves this function.
+pub fn probe_decision(settings: &Settings, allow_remote_http: bool) -> Result<()> {
+    let (jpeg, expected) = challenge()?;
+    let goal = format!(
+        "这是合成图决策测试，没有真实游戏画面，无需任何操作。{PROMPT}把六个大写字母连续写入 progress，不加其他文字。step 只允许选择 stop，reason 写“合成测试结束”。"
+    );
+    let decision = pilot::decide(
+        settings,
+        &goal,
+        r#"{"allowed_actions":["stop"]}"#,
+        &[],
+        &jpeg,
+        allow_remote_http,
+    )?;
+    ensure!(
+        matches!(decision.action, pilot::Action::Stop { .. }) && decision.progress == expected,
+        "决策未正确报告测试图的颜色或未按要求停止，暂时无法确认游戏操作决策能力"
     );
     Ok(())
 }

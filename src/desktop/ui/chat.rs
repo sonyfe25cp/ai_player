@@ -102,7 +102,7 @@ impl App {
             });
         });
         ui.add_space(3.);
-        scene::preview(ui, &self.watch);
+        scene::preview(ui, &mut self.watch);
         ui.add_space(2.);
         if stopped {
             ui.horizontal(|ui| {
@@ -376,7 +376,7 @@ impl App {
                     } else if self.frozen.is_none()
                         && ui
                             .add_enabled(
-                                self.snapshot.is_some() && !self.busy(),
+                                self.watch.has_picture() && !self.busy(),
                                 Button::new((icon("\u{e8b9}", MUTED), "预览附图"))
                                     .frame_when_inactive(false),
                             )
@@ -488,23 +488,25 @@ impl App {
     }
 
     fn freeze_picture(&mut self, context: &egui::Context) {
-        self.frozen = self.snapshot.clone();
-        if let Some(snapshot) = &self.frozen {
-            let load = |name, rgba: &image::RgbaImage| {
-                let image = egui::ColorImage::from_rgba_unmultiplied(
-                    [rgba.width() as usize, rgba.height() as usize],
-                    rgba.as_raw(),
-                );
-                context.load_texture(name, image, egui::TextureOptions::LINEAR)
-            };
-            self.texture = Some([
-                load("frozen-game-preview", &snapshot.preview.to_rgba8()),
-                load(
-                    "frozen-game-details",
-                    &question_images::details(&snapshot.original, &self.options),
-                ),
-            ]);
-        }
+        let Some(frame) = self
+            .session
+            .as_ref()
+            .and_then(Session::question_frame)
+            .filter(|frame| frame.video.time.elapsed() < crate::desktop::FRAME_MAX_AGE)
+        else {
+            self.notice = "没有新画面，请还原游戏窗口再预览。".into();
+            return;
+        };
+        let frozen = question_images::Frozen::new(frame, &self.options);
+        let bounds = vec2(context.content_rect().width(), 152.) * context.pixels_per_point();
+        let load = |name, rgba: &image::RgbaImage| {
+            context.load_texture(name, display_image(rgba, bounds), egui::TextureOptions::LINEAR)
+        };
+        self.texture = Some([
+            load("frozen-game-preview", &frozen.video.preview),
+            load("frozen-game-details", &frozen.details),
+        ]);
+        self.frozen = Some(frozen);
     }
 
     fn attachment_preview(&mut self, ui: &mut Ui) {

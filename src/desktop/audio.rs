@@ -196,33 +196,44 @@ pub(super) fn play_stream(
     rate: u32,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    let receive = |poll: &mut dyn FnMut() -> Result<()>| {
-        let start = Instant::now();
-        loop {
-            ensure!(!cancel.load(Ordering::Relaxed), "语音已取消");
-            ensure!(
-                start.elapsed() < Duration::from_secs(30),
-                "等待语音数据超时"
-            );
-            match packets.recv_timeout(Duration::from_millis(10)) {
-                Ok(packet) => return Ok(Some(packet)),
-                Err(RecvTimeoutError::Disconnected) => return Ok(None),
-                Err(RecvTimeoutError::Timeout) => poll()?,
-            }
-        }
-    };
-    play(receive, rate, cancel)
+    play(
+        |poll| receive(&packets, cancel, || poll().map(drop)),
+        rate,
+        cancel,
+    )
 }
 
-fn play<P: AsRef<[u8]>>(
-    mut next: impl FnMut(&mut dyn FnMut() -> Result<()>) -> Result<Option<P>>,
+/// The timeout covers a stalled producer, not time spent building a buffer.
+pub(super) fn receive(
+    packets: &Receiver<Vec<u8>>,
+    cancel: &AtomicBool,
+    mut poll: impl FnMut() -> Result<()>,
+) -> Result<Option<Vec<u8>>> {
+    let start = Instant::now();
+    loop {
+        ensure!(!cancel.load(Ordering::Relaxed), "语音已取消");
+        ensure!(
+            start.elapsed() < Duration::from_secs(30),
+            "等待语音数据超时"
+        );
+        match packets.recv_timeout(Duration::from_millis(10)) {
+            Ok(packet) => return Ok(Some(packet)),
+            Err(RecvTimeoutError::Disconnected) => return Ok(None),
+            Err(RecvTimeoutError::Timeout) => poll()?,
+        }
+    }
+}
+
+/// While waiting for more data, poll reports whether the running device ran dry.
+pub(super) fn play<P: AsRef<[u8]>>(
+    mut next: impl FnMut(&mut dyn FnMut() -> Result<bool>) -> Result<Option<P>>,
     rate: u32,
     cancel: &AtomicBool,
 ) -> Result<()> {
     ensure!(!cancel.load(Ordering::Relaxed), "语音已取消");
     ensure!((8_000..=96_000).contains(&rate), "语音采样率异常");
     let mut remaining = 180 * rate as usize * 2;
-    let mut read_packet = |poll: &mut dyn FnMut() -> Result<()>| -> Result<_> {
+    let mut read_packet = |poll: &mut dyn FnMut() -> Result<bool>| -> Result<_> {
         let packet = next(poll)?;
         if let Some(data) = &packet {
             let len = data.as_ref().len();
@@ -234,7 +245,7 @@ fn play<P: AsRef<[u8]>>(
         }
         Ok(packet)
     };
-    let mut packet = read_packet(&mut || Ok(()))?;
+    let mut packet = read_packet(&mut || Ok(false))?;
     ensure!(packet.is_some(), "未收到可播放的语音");
     let mut offset = 0;
     let _apartment = Apartment::init()?;
@@ -285,10 +296,9 @@ fn play<P: AsRef<[u8]>>(
                 // A slow producer must not delay the first render observation
                 // until the next packet or EOF, possibly seconds later.
                 packet = read_packet(&mut || {
-                    if onset.is_some() && !cancel.load(Ordering::Relaxed) {
-                        report_consumption(&mut onset, padding()?, Instant::now());
-                    }
-                    Ok(())
+                    let queued = padding()?;
+                    report_consumption(&mut onset, queued, Instant::now());
+                    Ok(queued == 0)
                 })?;
                 offset = 0;
             } else {

@@ -4,8 +4,7 @@ use super::*;
 
 // A manual input buffer cannot delete individual image items like OpenAI.
 // Bound the media and repeated history cost even when the player is quiet.
-const WINDOW_FRAMES: u64 = 60;
-const MAX_JPEG: usize = 190_000;
+const WINDOW_FRAMES: u64 = 8;
 
 pub(super) struct Omni {
     provider: Provider,
@@ -26,6 +25,10 @@ impl Omni {
         }
     }
 
+    pub(super) fn committing(&self) -> bool {
+        self.pending.is_some()
+    }
+
     fn setup(&self) -> Value {
         json!({"type":"session.update","session":{
             "modalities":["text"],
@@ -34,46 +37,6 @@ impl Omni {
             "turn_detection":null, "input_audio_transcription":null
         }})
     }
-}
-
-// Keep the original size for small HUD text whenever possible. All limits
-// apply after encoding, even for busy scenes that compress poorly.
-pub(super) fn encode_frame(frame: Arc<VideoFrame>) -> Result<(Encoded, Arc<Scene>)> {
-    let mut jpeg = Vec::new();
-    let mut image = std::borrow::Cow::Borrowed(&frame.preview);
-    ensure!(image.width() > 0 && image.height() > 0, "画面为空");
-    for (max_w, max_h, quality) in [
-        (1280, 800, 78),
-        (1280, 800, 57),
-        (960, 600, 55),
-        (640, 400, 42),
-        (384, 240, 36),
-    ] {
-        if image.width() > max_w || image.height() > max_h {
-            let ratio = (max_w as f64 / frame.preview.width() as f64)
-                .min(max_h as f64 / frame.preview.height() as f64);
-            image = std::borrow::Cow::Owned(image::imageops::thumbnail(
-                &frame.preview,
-                (frame.preview.width() as f64 * ratio).round().max(1.) as u32,
-                (frame.preview.height() as f64 * ratio).round().max(1.) as u32,
-            ));
-        }
-        jpeg.clear();
-        JpegEncoder::new_with_quality(&mut jpeg, quality)
-            .encode_image(image.as_ref())
-            .context("百炼视频帧编码失败")?;
-        if jpeg.len() <= MAX_JPEG {
-            return Ok((
-                Encoded {
-                    seq: frame.seq,
-                    time: frame.time,
-                    jpeg,
-                },
-                Scene::sample(&frame.preview),
-            ));
-        }
-    }
-    bail!("百炼视频帧压缩后仍过大")
 }
 
 impl Session<'_> {
@@ -104,24 +67,40 @@ impl Session<'_> {
         // for commentary. Confirm it on the next sample before deduplicating.
         let need_sample =
             self.frames.len() == 1 || (self.frames.is_empty() && self.directive.question.is_some());
-        if omni.pending.is_some() || (frame.jpeg == self.last_jpeg && !need_sample) {
+        if omni.pending.is_some()
+            || (!need_sample
+                && self
+                    .last_sample
+                    .as_ref()
+                    .is_some_and(|old| frame.jpeg == old.jpeg))
+        {
             return Ok(());
         }
-        ensure!(frame.jpeg.len() <= MAX_JPEG, "百炼视频帧超过大小限制");
+        ensure!(
+            frame.jpeg.len() <= media::MAX_OMNI_JPEG,
+            "百炼视频帧超过大小限制"
+        );
         // One second of signed 16-bit mono silence precedes each sampled
         // frame. No data URI, audio file header or microphone samples.
-        static SILENCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        let audio = SILENCE.get_or_init(|| STANDARD.encode([0_u8; 32_000]));
-        self.send(json!({"type":"input_audio_buffer.append","audio":audio}))?;
-        self.enqueue(
-            json!({"type":"input_image_buffer.append","image":STANDARD.encode(&frame.jpeg)}),
+        static SILENCE: std::sync::OnceLock<Message> = std::sync::OnceLock::new();
+        let audio = SILENCE.get_or_init(|| {
+            Message::text(
+                json!({"type":"input_audio_buffer.append","audio":STANDARD.encode([0_u8; 32_000])})
+                    .to_string(),
+            )
+        });
+        self.enqueue_message(audio.clone(), None, None)?;
+        let mut data = String::with_capacity(frame.jpeg.len().div_ceil(3) * 4 + 64);
+        data.push_str(r#"{"type":"input_image_buffer.append","image":""#);
+        STANDARD.encode_string(&frame.jpeg, &mut data);
+        data.push_str("\"}");
+        self.enqueue_message(
+            Message::text(data),
             Some((self.uploaded + 1, frame.time)),
+            None,
         )?;
-        self.frames.push_back(frame.seq.to_string());
-        if self.frames.len() > KEEP_FRAMES {
-            self.frames.pop_front();
-        }
-        self.last_jpeg = frame.jpeg;
+        self.frames.push_back((frame.seq.to_string(), frame.time));
+        self.last_sample = Some(frame);
         self.uploaded += 1;
         self.changed = true;
         Ok(())
@@ -249,14 +228,9 @@ mod tests {
             let [_, r, g, b] = seed.to_le_bytes();
             Rgba([r, g, b, 255])
         });
-        let (frame, _) = encode_frame(Arc::new(VideoFrame {
-            seq: 9,
-            time: Instant::now(),
-            preview,
-        }))
-        .unwrap();
-        assert!(STANDARD.encode(&frame.jpeg).len() <= 256_000);
-        let image = image::load_from_memory(&frame.jpeg).unwrap();
+        let jpeg = media::jpeg(&preview, true, true).unwrap();
+        assert!(STANDARD.encode(&jpeg).len() <= 256_000);
+        let image = image::load_from_memory(&jpeg).unwrap();
         assert_eq!(image.width() * 5, image.height() * 8);
     }
 
@@ -270,7 +244,7 @@ mod tests {
         rx.try_recv().unwrap();
         session.receive(json!({"type":"session.updated","session":{"modalities":["text"],"turn_detection":null}})).unwrap();
         session.uploaded = WINDOW_FRAMES;
-        session.frames.push_back("7".into());
+        session.frames.push_back(("7".into(), Instant::now()));
         session.directive.question = Some("旧问题".into());
         session.request_reply(None).unwrap();
         assert!(!session.omni_window_complete());
@@ -332,6 +306,8 @@ mod tests {
                     seq,
                     time: Instant::now(),
                     jpeg: vec![1],
+                    detail: false,
+                    scene: None,
                 })
                 .unwrap();
         }
@@ -384,7 +360,7 @@ mod tests {
             assert_eq!(session.last_cue, "已播报");
             assert!(!session.ready && session.frames.is_empty());
             assert!(matches!(
-                events.0.lock().unwrap().pop_front(),
+                events.queue.lock().unwrap().pop_front(),
                 Some((_, Event::Uploaded(WINDOW_FRAMES)))
             ));
         };

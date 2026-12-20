@@ -55,7 +55,7 @@ pub(super) fn game_probe() -> Result<()> {
                     "ms":start.elapsed().as_millis(), "seq":seq,
                     "age_ms":snapshot.time.elapsed().as_millis(),
                     "vitals":vitals.status(),
-                    "size":[snapshot.preview.width(), snapshot.preview.height()],
+                    "size":capture::preview_size(snapshot.frame_size),
                     "matches":snapshot.result.matches.iter().map(|e|&e.name).collect::<Vec<_>>(),
                     "cue":cue.map(|c| [c.happened, c.advice]),
                 })

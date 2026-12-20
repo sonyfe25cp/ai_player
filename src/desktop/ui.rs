@@ -18,6 +18,58 @@ const LINE: Color32 = Color32::from_rgb(45, 58, 66);
 const MINT: Color32 = Color32::from_rgb(115, 211, 179);
 const ALERT: Color32 = Color32::from_rgb(255, 158, 134);
 
+// Only the GPU copy is bounded by the widget's physical pixel size. Retain
+// the original in capture for OCR, questions and explicit attachment consent.
+pub(super) fn display_image(source: &image::RgbaImage, bounds: egui::Vec2) -> egui::ColorImage {
+    let (w, h) = (source.width() as usize, source.height() as usize);
+    let size = vec2(w as f32, h as f32);
+    let scale = (bounds / size).min_elem().min(1.);
+    if scale >= 1. || w == 0 || h == 0 {
+        return egui::ColorImage::from_rgba_unmultiplied([w, h], source.as_raw());
+    }
+    let width = (size.x * scale).round().max(1.) as usize;
+    let height = (size.y * scale).round().max(1.) as usize;
+    // Sample the four quadrant centers of each output pixel directly into
+    // egui's buffer. Cost depends on the widget size, with no RGBA scratch image.
+    let samples = |i: usize, from: usize, to: usize| {
+        ((4 * i + 1) * from / (4 * to), (4 * i + 3) * from / (4 * to))
+    };
+    let columns: Vec<_> = (0..width).map(|x| samples(x, w, width)).collect();
+    let rgba = source.as_raw().as_chunks::<4>().0;
+    let row = |y| &rgba[y * w..(y + 1) * w];
+    let mut pixels = Vec::with_capacity(width * height);
+    for y in 0..height {
+        let (a, b) = samples(y, h, height);
+        let (top, bottom) = (row(a), row(b));
+        pixels.extend(columns.iter().map(|&(x, z)| {
+            let (tl, tr, bl, br) = (top[x], top[z], bottom[x], bottom[z]);
+            let mean = |c: usize| {
+                ((tl[c] as u16 + tr[c] as u16 + bl[c] as u16 + br[c] as u16 + 2) / 4) as u8
+            };
+            Color32::from_rgba_unmultiplied(mean(0), mean(1), mean(2), mean(3))
+        }));
+    }
+    egui::ColorImage::new([width, height], pixels)
+}
+
+#[test]
+fn display_sampling_preserves_aspect_ratio_and_never_upscales() {
+    let source = image::RgbaImage::from_fn(4, 2, |x, y| {
+        image::Rgba([(x * 20) as u8, (y * 30) as u8, 100, 255])
+    });
+    let image = display_image(&source, vec2(2., 10.));
+    assert_eq!(image.size, [2, 1]);
+    assert_eq!(
+        image.pixels,
+        [
+            Color32::from_rgb(10, 15, 100),
+            Color32::from_rgb(50, 15, 100)
+        ]
+    );
+    assert_eq!(display_image(&source, vec2(120., 120.)).size, [4, 2]);
+    assert_eq!(display_image(&source, vec2(0., 0.)).size, [1, 1]);
+}
+
 pub(super) fn theme(context: &egui::Context) {
     let font_dir =
         PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into()))
@@ -158,6 +210,7 @@ impl App {
         }
         self.header(context);
         if self.settings_open {
+            self.watch.hide_preview();
             self.settings_page(context);
         } else {
             self.chat_page(context);

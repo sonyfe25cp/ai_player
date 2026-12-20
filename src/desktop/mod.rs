@@ -72,6 +72,23 @@ fn versioned(label: &str) -> String {
     }
 }
 
+fn desktop_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    let mut options = eframe::egui_wgpu::WgpuConfiguration::default();
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup {
+        // A small preview and the font atlas don't need DX12's large default
+        // allocation blocks. Keep eframe's adapter selection and device limits.
+        let descriptor = Arc::clone(&setup.device_descriptor);
+        setup.device_descriptor = Arc::new(move |adapter| {
+            let mut device = descriptor(adapter);
+            if adapter.get_info().backend == wgpu::Backend::Dx12 {
+                device.memory_hints = wgpu::MemoryHints::MemoryUsage;
+            }
+            device
+        });
+    }
+    options
+}
+
 pub fn run() -> eframe::Result {
     if let Some(mode @ ("--microphones" | "--microphone-test")) = std::env::args().nth(1).as_deref()
     {
@@ -130,6 +147,7 @@ pub fn run() -> eframe::Result {
     eframe::run_native(
         APP_NAME,
         eframe::NativeOptions {
+            wgpu_options: desktop_wgpu_options(),
             viewport: egui::ViewportBuilder::default()
                 .with_title(versioned(APP_NAME))
                 .with_inner_size([1060.0, 760.0])
@@ -148,7 +166,6 @@ enum Event {
     Voices(Result<Vec<system_voice::Voice>>),
     VoicePack(Result<()>),
     VoiceProgress(String),
-    Tested(u64, Result<()>),
     Retry(u64, u8),
     Network(u64, String),
     Preliminary(u64, String),
@@ -162,6 +179,7 @@ enum Event {
 }
 
 struct PendingAnswer {
+    remote_capability: Option<providers::Capability>,
     master_query: Option<master_query::Query>,
     binding: Option<companion::Binding>,
     dialogue: bool,
@@ -177,6 +195,7 @@ struct PendingAnswer {
 impl PendingAnswer {
     fn new() -> Self {
         Self {
+            remote_capability: None,
             master_query: None,
             binding: None,
             dialogue: false,
@@ -209,7 +228,7 @@ struct App {
     request_scope: Arc<()>,
     session: Option<Session>,
     snapshot: Option<Arc<Snapshot>>,
-    frozen: Option<Arc<Snapshot>>,
+    frozen: Option<question_images::Frozen>,
     texture: Option<[egui::TextureHandle; 2]>,
     gate: StoryGate,
     companion: companion::Companion,
@@ -303,6 +322,9 @@ impl App {
             capture_error: None,
             capture_started: None,
         };
+        if !cfg!(test) {
+            app.restore_personal_models();
+        }
         app.refresh();
         app
     }
@@ -437,15 +459,6 @@ impl App {
                         self.notice = format!("网络连接中断，正在重试（{attempt}/2）…");
                     }
                 }
-                Event::Tested(id, result) => {
-                    if id == self.request_id {
-                        self.end_request();
-                        self.notice = match result {
-                            Ok(()) => "文字连接成功。图片和视频流的检测结果见「模型接入」。".into(),
-                            Err(error) => format!("连接测试失败。{error}"),
-                        };
-                    }
-                }
                 Event::Answer(_, mut turn, result) => {
                     let pending = self.pending_answer.take();
                     let preliminary = pending.as_ref().and_then(|p| p.preliminary.as_ref());
@@ -465,6 +478,11 @@ impl App {
                     }
                     match result {
                         Ok(mut answer) => {
+                            if !answer.trim().is_empty()
+                                && let Some(which) = pending.as_ref().and_then(|p| p.remote_capability)
+                            {
+                                self.note_model_use(which);
+                            }
                             self.notice = if reviewed {
                                 "问答模型复核完成"
                             } else {
@@ -570,7 +588,7 @@ impl App {
             self.refresh_live_context();
             self.gate.reset_candidate();
         }
-        self.watch.update_picture(context, video.as_deref());
+        self.watch.update_picture(video.as_ref());
         if let Some(video) = &video {
             self.watch_vitals(context, video);
         }
@@ -735,7 +753,7 @@ impl App {
         &mut self,
         context: &egui::Context,
         question: String,
-        attachment: Option<Arc<Snapshot>>,
+        attachment: Option<question_images::Frozen>,
     ) {
         if question.trim().is_empty() {
             return;
@@ -762,7 +780,7 @@ impl App {
         &mut self,
         context: &egui::Context,
         question: String,
-        attachment: Option<Arc<Snapshot>>,
+        attachment: Option<question_images::Frozen>,
         early: Option<hybrid::Early>,
         voice: bool,
     ) {
@@ -791,9 +809,16 @@ impl App {
             self.ask_live(question, voice);
             return;
         }
-        let state = attachment
+        // A manual preview is independent of OCR. Only attach recognition
+        // results if they describe the very same sample the user approved.
+        let state = self
+            .snapshot
             .as_ref()
-            .or(self.snapshot.as_ref())
+            .filter(|frame| {
+                attachment
+                    .as_ref()
+                    .is_none_or(|frozen| frame.time == frozen.video.time)
+            })
             .filter(|frame| fresh(frame));
         let result = state.map(|state| state.result.clone());
         // Only the user's ordinary auto-attachment can be routed locally. A
@@ -905,7 +930,7 @@ impl App {
                 .is_some_and(|frame| question_images::energy_bar(&frame.original, &layout));
         let frame_time = attachment
             .as_ref()
-            .map(|s| s.time)
+            .map(|s| s.video.time)
             .or_else(|| automatic.as_ref().map(|frame| frame.video.time));
         let capture =
             frame_time.and_then(|time| self.session.as_ref().map(|s| (s.question_guard(), time)));
@@ -952,6 +977,11 @@ impl App {
             agent_context.tools_enabled = false;
         }
         let mut pending = PendingAnswer::new();
+        pending.remote_capability = remote.then_some(if frame_time.is_some() {
+            providers::Capability::Image
+        } else {
+            providers::Capability::Text
+        });
         pending.binding = Some(binding);
         pending.dialogue = agent_context.dialogue.is_some();
         self.pending_answer = Some(pending);
@@ -975,11 +1005,7 @@ impl App {
             let response = (|| -> Result<String> {
                 let (ocr_tx, ocr_rx) = mpsc::sync_channel(1);
                 let bytes = if let Some(frame) = attachment {
-                    let preview = frame
-                        .preview
-                        .as_rgba8()
-                        .ok_or_else(|| anyhow::anyhow!("预览画面格式无效"))?;
-                    question_images::encode(preview, &frame.original, &layout)?
+                    frame.encode()?
                 } else if let Some(frame) = automatic {
                     // OCR and inference use the exact same sample independently.
                     // Neither model receives the proposed local transcription.
@@ -1188,6 +1214,10 @@ fn fresh(snapshot: &Snapshot) -> bool {
 }
 
 fn settings_path() -> Option<PathBuf> {
+    // Tests that exercise persistence inject an isolated temporary path.
+    if cfg!(test) {
+        return None;
+    }
     Some(
         PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
             .join("Xideng")
@@ -1199,16 +1229,6 @@ fn load_settings() -> Settings {
         .and_then(|path| std::fs::read(path).ok())
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
-}
-
-fn save_settings(settings: &Settings) -> Result<()> {
-    if !settings.endpoint.trim().is_empty() {
-        assistant::endpoint(&settings.endpoint)?;
-    }
-    let path = settings_path().ok_or_else(|| anyhow::anyhow!("找不到本地设置目录"))?;
-    std::fs::create_dir_all(path.parent().expect("settings parent"))?;
-    std::fs::write(path, serde_json::to_vec_pretty(settings)?)?;
-    Ok(())
 }
 
 impl eframe::App for App {
@@ -1357,7 +1377,7 @@ mod tests {
             app.models = providers::Models::new(true);
             app.session = Some(Session::synthetic_image(image::RgbaImage::new(320, 180), Duration::ZERO));
             app.watch
-                .update_picture(&ctx, app.session.as_ref().unwrap().video().as_deref());
+                .update_picture(app.session.as_ref().unwrap().video().as_ref());
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
             let draw = |app: &mut App, events| {
                 ctx.run(
@@ -1420,6 +1440,14 @@ mod tests {
             assert!(app.auto_attach && app.watch.live.is_none());
             click(&mut app, "设置");
             assert!(app.settings_open);
+            let overview = draw(&mut app, vec![]);
+            let mut previous = 0.;
+            for label in ["文本问答", "截图问答", "定时看图", "游戏操作决策", "实时视频模型", "本地模型"] {
+                let position = locate(&overview, label);
+                assert!(position.y > previous);
+                previous = position.y;
+            }
+            locate(&overview, "测试结果");
             click(&mut app, "提问时自动附带当前画面");
             assert!(!app.auto_attach && app.watch.live.is_none());
             for (tab, label) in [
@@ -1443,21 +1471,15 @@ mod tests {
             assert_eq!(app.captions.len(), 1);
             locate(&draw(&mut app, vec![]), "发送文字");
 
-            // A pending manual attachment must survive navigation, but Enter
-            // must never bypass its explicit confirmation.
+            // A manual attachment works without OCR and survives navigation,
+            // but Enter must never bypass explicit confirmation.
+            assert!(app.snapshot.is_none());
+            app.session = Some(Session::synthetic_image(image::RgbaImage::new(320, 180), Duration::ZERO));
             let frame = app.session.as_ref().unwrap().question_frame().unwrap();
-            let observation = azeroth_companion::model::Observation {
-                game: app.options.game.clone(), minimap: String::new(),
-                tracker: String::new(), target: String::new(),
-            };
-            app.snapshot = Some(Arc::new(Snapshot {
-                time: frame.video.time, player: None, server: false, dialog: None,
-                result: azeroth_companion::model::recognize(&observation), observation,
-                frame_size: frame.original.dimensions(), original: frame.original,
-                preview: image::DynamicImage::ImageRgba8(frame.video.preview.clone()),
-            }));
             click(&mut app, "预览附图");
             assert!(app.frozen.is_some() && app.texture.is_some());
+            assert!(Arc::ptr_eq(&app.frozen.as_ref().unwrap().video, &frame.video));
+            assert_eq!(Arc::strong_count(&frame.original), 2);
             click(&mut app, "设置");
             let key = |key| egui::Event::Key {
                 key, physical_key: None, pressed: true, repeat: false,
@@ -1516,11 +1538,11 @@ mod tests {
         let context = egui::Context::default();
         theme(&context);
         let mut app = App::new();
-        let video = VideoFrame {
+        let video = Arc::new(VideoFrame {
             time: Instant::now(),
             seq: 1,
             preview: image::RgbaImage::new(320, 180),
-        };
+        });
         let sample = "看到  目标框显示「黑石猎人」。\n建议  先核对任务需要哪种怪。";
         app.caption("溪灯", sample.into());
         app.watch.last = Some((Instant::now(), sample.into()));
@@ -1532,7 +1554,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    app.watch.update_picture(ctx, Some(&video));
+                    app.watch.update_picture(Some(&video));
                     app.render(ctx);
                 },
             );

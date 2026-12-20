@@ -3,12 +3,16 @@
 use super::*;
 use egui::{Pos2, Rect, Shape};
 
-pub(super) fn preview(ui: &mut Ui, watch: &crate::desktop::watch::Watch) {
+pub(super) fn preview(ui: &mut Ui, watch: &mut crate::desktop::watch::Watch) {
     let width = ui.available_width();
     let size = vec2(width, width * 9. / 16.);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    if !ui.is_rect_visible(rect) || ui.input(|i| i.viewport().minimized == Some(true)) {
+        watch.hide_preview();
+        return;
+    }
     let p = ui.painter_at(rect);
-    if let Some(texture) = watch.preview() {
+    if let Some(texture) = watch.preview(ui.ctx(), size) {
         p.rect_filled(rect, 10, BACKGROUND);
         let scale = (size / texture.size_vec2()).min_elem();
         let target = Rect::from_center_size(rect.center(), texture.size_vec2() * scale);

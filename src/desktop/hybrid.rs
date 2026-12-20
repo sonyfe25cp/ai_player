@@ -76,18 +76,36 @@ fn start_service() -> Result<()> {
     Ok(())
 }
 
-fn connect(start: bool, previous: Option<&str>) -> Result<String> {
+struct Detection {
+    id: String,
+    // Catalog-only refreshes leave the last actual inference result intact.
+    vision: Option<Result<(), String>>,
+}
+
+fn connect(start: bool, previous: Option<&str>) -> Result<Detection> {
     if start {
         start_service()?;
     }
     let id = local_vision::detect()?;
-    if previous != Some(&id) {
+    let vision = if previous != Some(&id) {
         // First vision inference can compile GPU kernels. Move that cost off
         // the user's question, once per connection, without using any game data.
-        let (jpeg, _) = vision_probe::challenge()?;
-        let _ = local_vision::read(&id, "只输出六个颜色字母。", vision_probe::PROMPT, &[&jpeg]);
-    }
-    Ok(id)
+        let (jpeg, expected) = vision_probe::challenge()?;
+        let result =
+            local_vision::read(&id, "只输出六个颜色字母。", vision_probe::PROMPT, &[&jpeg])
+                .map_err(|e| e.to_string())
+                .and_then(|answer| {
+                    if vision_probe::matches(&answer, &expected) {
+                        Ok(())
+                    } else {
+                        Err("测试图颜色顺序未通过".into())
+                    }
+                });
+        Some(result)
+    } else {
+        None
+    };
+    Ok(Detection { id, vision })
 }
 
 #[derive(Clone)]
@@ -341,7 +359,8 @@ pub(super) struct Hybrid {
     enabled: bool,
     preliminary: bool,
     reader: Option<Reader>,
-    check: Option<mpsc::Receiver<Result<String>>>,
+    check: Option<mpsc::Receiver<Result<Detection>>>,
+    vision: Option<Result<(), String>>,
     next: Instant,
     error: Option<String>,
 }
@@ -353,6 +372,7 @@ impl Default for Hybrid {
             preliminary: true,
             reader: None,
             check: None,
+            vision: None,
             next: Instant::now(),
             error: None,
         }
@@ -397,7 +417,10 @@ impl Hybrid {
             };
             self.check = None;
             match result {
-                Ok(id) => {
+                Ok(Detection { id, vision }) => {
+                    if vision.is_some() {
+                        self.vision = vision;
+                    }
                     self.reader = Some(Reader {
                         id,
                         read: local_vision::read,
@@ -406,6 +429,7 @@ impl Hybrid {
                 }
                 Err(e) => {
                     self.reader = None;
+                    self.vision = None;
                     self.error = Some(e.to_string());
                 }
             }
@@ -415,14 +439,21 @@ impl Hybrid {
             ctx.request_repaint_after(self.next.saturating_duration_since(Instant::now()));
             return;
         }
-        self.check_now(ctx, false);
+        self.check_now(ctx, false, false);
     }
 
-    fn check_now(&mut self, ctx: &egui::Context, start: bool) {
+    fn check_now(&mut self, ctx: &egui::Context, start: bool, retest: bool) {
+        if !self.enabled || self.check.is_some() {
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         self.check = Some(rx);
         self.error = None;
-        let previous = self.reader.as_ref().map(|r| r.id.clone());
+        let previous = self
+            .reader
+            .as_ref()
+            .filter(|_| !retest)
+            .map(|r| r.id.clone());
         let context = ctx.clone();
         thread::spawn(move || {
             let _ = tx.send(connect(start, previous.as_deref()));
@@ -432,6 +463,58 @@ impl Hybrid {
 }
 
 impl App {
+    pub(super) fn local_model_preferences(&self) -> (bool, bool) {
+        (self.hybrid.enabled, self.hybrid.preliminary)
+    }
+
+    pub(super) fn restore_local_model_preferences(&mut self, enabled: bool, parallel: bool) {
+        if self.hybrid.enabled != enabled {
+            self.hybrid = Hybrid {
+                enabled,
+                ..Hybrid::default()
+            };
+        }
+        self.hybrid.preliminary = parallel;
+    }
+
+    pub(super) fn local_model_summary(&self) -> (&'static str, String, String, bool) {
+        let h = &self.hybrid;
+        let config = if !h.enabled {
+            "LM Studio · 已关闭"
+        } else if h.ready() {
+            "LM Studio · 在线"
+        } else {
+            "LM Studio · 已启用"
+        };
+        let result = if !h.enabled {
+            "已停用"
+        } else if h.check.is_some() {
+            if h.reader.is_some() {
+                "检测中"
+            } else {
+                "检测并预热中"
+            }
+        } else if let Some(error) = &h.error {
+            error.as_str()
+        } else {
+            match &h.vision {
+                Some(Ok(())) => "看图已验证",
+                Some(Err(error)) => error.as_str(),
+                None => "未检测",
+            }
+        };
+        (
+            "Qwen3-VL-4B-Instruct",
+            config.into(),
+            result.into(),
+            h.enabled && h.check.is_none(),
+        )
+    }
+
+    pub(super) fn test_local_model(&mut self, ctx: &egui::Context) {
+        self.hybrid.check_now(ctx, false, true);
+    }
+
     pub(super) fn hybrid_controls(&mut self, ui: &mut egui::Ui) {
         let remote = self.has_model();
         let hybrid = &mut self.hybrid;
@@ -439,8 +522,8 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut hybrid.enabled, "简单看图优先用 LM Studio")
                 .on_hover_text("仅连接本机 127.0.0.1:1234。角色、等级和地名优先在本机识别。结果存疑或问题复杂时交给已接入的问答模型。");
-            if hybrid.enabled && ui.small_button("检测本机").clicked() {
-                hybrid.next = Instant::now();
+            if hybrid.enabled && ui.add_enabled(hybrid.check.is_none(), egui::Button::new("检测本机").small()).clicked() {
+                hybrid.check_now(ui.ctx(), false, true);
             }
         });
         if previous != hybrid.enabled {
@@ -482,7 +565,7 @@ impl App {
                 "{reason}。在 LM Studio 加载 Qwen3-VL-4B-Instruct，启动本地服务后可重新检测。"
             ));
             if ui.small_button("启动本机模型").on_hover_text("仅使用本机已安装的 Qwen3-VL 4B 和 4096 上下文。启动本机服务会占用显存，关闭溪灯不会卸载模型。").clicked() {
-                hybrid.check_now(ui.ctx(), true);
+                hybrid.check_now(ui.ctx(), true, true);
             }
         } else {
             ui.colored_label(MUTED, "正在检测并预热本机视觉模型…");
@@ -507,6 +590,44 @@ mod tests {
                 Ok(r#"{"name":"雨林 微风","level":26,"class":null,"zone":"湿地"}"#.into())
             },
         }
+    }
+
+    #[test]
+    fn local_status_separates_catalog_availability_from_vision_success() {
+        let mut app = App::new();
+        let ctx = egui::Context::default();
+        app.hybrid = Hybrid::default();
+        assert_eq!(app.local_model_summary().2, "未检测");
+        for (vision, status) in [
+            (Some(Err("首轮超时".into())), "首轮超时"),
+            (None, "首轮超时"),
+            (Some(Ok(())), "看图已验证"),
+            (None, "看图已验证"),
+        ] {
+            let (tx, rx) = mpsc::channel();
+            app.hybrid.check = Some(rx);
+            assert!(!app.local_model_summary().3);
+            tx.send(Ok(Detection {
+                id: local_vision::MODEL_ID.into(),
+                vision,
+            }))
+            .unwrap();
+            app.hybrid.poll(&ctx);
+            let (_, config, tested, can_test) = app.local_model_summary();
+            assert!(config.contains("在线") && can_test);
+            assert_eq!(tested, status);
+        }
+        app.restore_local_model_preferences(true, false);
+        assert_eq!(app.local_model_preferences(), (true, false));
+        assert_eq!(app.local_model_summary().2, "看图已验证");
+        app.restore_local_model_preferences(false, false);
+        assert_eq!(app.local_model_preferences(), (false, false));
+        assert!(!app.hybrid.ready() && !app.local_model_summary().3);
+        app.test_local_model(&ctx);
+        assert!(app.hybrid.check.is_none());
+        app.restore_local_model_preferences(true, true);
+        assert_eq!(app.local_model_preferences(), (true, true));
+        assert_eq!(app.local_model_summary().2, "未检测");
     }
 
     #[test]

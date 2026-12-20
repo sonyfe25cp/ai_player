@@ -4,7 +4,7 @@ use super::*;
 
 pub const BAILIAN_MODEL: &str = "qwen3.8-omni-flash-realtime";
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Provider {
     #[default]
     OpenAi,

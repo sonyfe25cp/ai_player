@@ -52,9 +52,10 @@ impl DialogCheck {
 
     fn sample(&self, frame: &Snapshot, size: Pixel) -> Result<Option<Pixel>> {
         ensure!(frame.frame_size == size, "对话面板尺寸已变化");
-        let Some(panel) = &frame.dialog else {
+        let Some(dialog) = &frame.dialog else {
             return Ok(None);
         };
+        let panel = &dialog.panel;
         match &self.target {
             Target::Quest(title, button) => Self::quest_position(*button, panel.action(title)),
             Target::FlightService => Ok(panel.flight_service),

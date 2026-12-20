@@ -1,8 +1,10 @@
 //! Two JPEGs from one capture. The second keeps HUD text at native resolution
 //! even when the full window exceeds the overview's 1280 x 800 limit.
-use super::capture::Options;
+use super::capture::{Options, QuestionFrame};
 use anyhow::Result;
+use azeroth_companion::realtime::VideoFrame;
 use image::{Rgba, RgbaImage, codecs::jpeg::JpegEncoder, imageops};
+use std::sync::Arc;
 
 const GAP: u32 = 8;
 
@@ -12,16 +14,39 @@ fn jpeg(image: &RgbaImage, quality: u8) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+// Keep exactly what the user reviewed. Building the sheet on demand releases
+// the native frame even if the consent prompt stays open for a long time.
+pub(super) struct Frozen {
+    pub(super) video: Arc<VideoFrame>,
+    pub(super) details: RgbaImage,
+}
+
+impl Frozen {
+    pub(super) fn new(frame: QuestionFrame, layout: &Options) -> Self {
+        Self {
+            video: frame.video,
+            details: details(&frame.original, layout),
+        }
+    }
+
+    pub(super) fn encode(&self) -> Result<Vec<Vec<u8>>> {
+        encode_pair(&self.video.preview, &self.details)
+    }
+}
+
+fn encode_pair(preview: &RgbaImage, sheet: &RgbaImage) -> Result<Vec<Vec<u8>>> {
+    Ok(vec![jpeg(preview, 80)?, jpeg(sheet, 92)?])
+}
+
 pub(super) fn encode(
     preview: &RgbaImage,
     original: &RgbaImage,
     layout: &Options,
 ) -> Result<Vec<Vec<u8>>> {
-    let mut images = vec![jpeg(preview, 80)?];
-    if original.width() >= 200 && original.height() >= 150 {
-        images.push(jpeg(&details(original, layout), 92)?);
+    if original.width() < 200 || original.height() < 150 {
+        return Ok(vec![jpeg(preview, 80)?]);
     }
-    Ok(images)
+    encode_pair(preview, &details(original, layout))
 }
 
 /// Only select a compact crop when we can locate the relevant UI on this

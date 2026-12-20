@@ -1,10 +1,14 @@
+use super::providers::{Capability, Success};
 use super::{ACCENT, App, Mood, Options, Settings, Snapshot, egui, vitals::Vitals};
 use azeroth_companion::{
     coach::Coach,
     realtime::{Event, Live, Provider, VideoFrame},
     vision::Vision,
 };
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 pub(super) enum Connection {
     Realtime(Live),
@@ -37,7 +41,13 @@ impl Connection {
 struct Picture {
     seq: u64,
     time: Instant,
-    texture: egui::TextureHandle,
+    pending: Option<Arc<VideoFrame>>,
+    texture: Option<egui::TextureHandle>,
+}
+
+enum PendingReply {
+    Visual,
+    Dialogue,
 }
 
 pub(super) struct Watch {
@@ -53,7 +63,7 @@ pub(super) struct Watch {
     destination: String,
     ready: bool,
     sent: u64,
-    answering: bool,
+    pending_reply: Option<PendingReply>,
     pub partial: String,
     pub last: Option<(Instant, String)>,
 }
@@ -77,7 +87,7 @@ impl Default for Watch {
             destination: String::new(),
             ready: false,
             sent: 0,
-            answering: false,
+            pending_reply: None,
             partial: String::new(),
             last: None,
         }
@@ -97,7 +107,15 @@ impl Watch {
     }
 
     pub(super) fn responding(&self) -> bool {
-        self.answering
+        self.pending_reply.is_some()
+    }
+
+    fn visual_reply(&self, text: &str) -> bool {
+        // Uploads are counted across the session, including interrupted turns.
+        // Both transports omit the images for private dialogue.
+        self.sent > 0
+            && !matches!(self.pending_reply, Some(PendingReply::Dialogue))
+            && !text.trim().is_empty()
     }
 
     pub(super) fn bailian(&self) -> bool {
@@ -116,21 +134,48 @@ impl Watch {
         }
     }
 
-    fn timed(&self) -> bool {
+    pub(super) fn timed(&self) -> bool {
         matches!(self.live, Some(Connection::Timed(_)))
+    }
+
+    pub(super) fn ready(&self) -> bool {
+        self.ready
     }
 
     pub fn reset_picture(&mut self) {
         self.picture = None;
         self.partial.clear();
-        self.answering = false;
+        self.pending_reply = None;
         self.last = None;
         self.coach = Coach::default();
         self.vitals = Vitals::default();
     }
 
-    pub(super) fn preview(&self) -> Option<&egui::TextureHandle> {
-        self.picture.as_ref().map(|p| &p.texture)
+    pub(super) fn hide_preview(&mut self) {
+        if let Some(picture) = &mut self.picture {
+            picture.pending = None;
+            picture.texture = None;
+        }
+    }
+
+    pub(super) fn preview(
+        &mut self,
+        context: &egui::Context,
+        size: egui::Vec2,
+    ) -> Option<&egui::TextureHandle> {
+        let picture = self.picture.as_mut()?;
+        if let Some(frame) = picture.pending.take() {
+            let image = super::ui::display_image(&frame.preview, size * context.pixels_per_point());
+            let options = egui::TextureOptions::LINEAR;
+            match &mut picture.texture {
+                // egui-wgpu can reuse both the texture and its bind group for a
+                // partial update, even when the region covers the whole image.
+                Some(tex) if tex.size() == image.size => tex.set_partial([0, 0], image, options),
+                Some(tex) => tex.set(image, options),
+                None => picture.texture = Some(context.load_texture("live-view", image, options)),
+            }
+        }
+        picture.texture.as_ref()
     }
 
     pub(super) fn frame_info(&self) -> Option<String> {
@@ -151,30 +196,20 @@ impl Watch {
         self.picture.is_some()
     }
 
-    pub fn update_picture(&mut self, context: &egui::Context, frame: Option<&VideoFrame>) {
+    pub fn update_picture(&mut self, frame: Option<&Arc<VideoFrame>>) {
         let Some(frame) = frame else { return };
-        if self
-            .picture
-            .as_ref()
-            .is_some_and(|picture| picture.seq == frame.seq)
-        {
-            return;
-        }
-        let pixels = &frame.preview;
-        let image = egui::ColorImage::from_rgba_unmultiplied(
-            [pixels.width() as usize, pixels.height() as usize],
-            pixels.as_raw(),
-        );
-        if let Some(picture) = &mut self.picture {
-            picture.texture.set(image, egui::TextureOptions::LINEAR);
+        // Capture status, hotkeys and model input stay live without a visible
+        // preview. Only hold this reference until the UI draws or hides it.
+        let picture = self.picture.get_or_insert_with(|| Picture {
+            seq: frame.seq,
+            time: frame.time,
+            pending: None,
+            texture: None,
+        });
+        if picture.seq != frame.seq || picture.texture.is_none() {
             picture.seq = frame.seq;
             picture.time = frame.time;
-        } else {
-            self.picture = Some(Picture {
-                texture: context.load_texture("live-view", image, egui::TextureOptions::LINEAR),
-                seq: frame.seq,
-                time: frame.time,
-            });
+            picture.pending = Some(Arc::clone(frame));
         }
     }
 
@@ -183,7 +218,7 @@ impl Watch {
             live.interrupt();
         }
         self.partial.clear();
-        self.answering = false;
+        self.pending_reply = None;
     }
 
     pub fn subtitle(&self) -> Option<&str> {
@@ -243,7 +278,7 @@ impl App {
             && self.options.game == azeroth_companion::model::GAME
             && self.options.target == Options::game_layout().target
             && let Some(text) = self.watch.vitals.observe(frame)
-            && !self.watch.answering
+            && !self.watch.responding()
             && self.watch.partial.is_empty()
         {
             self.pause_for_warning(frame.time);
@@ -261,7 +296,7 @@ impl App {
         self.companion.live_question = None;
         self.companion.event = None;
         self.finish_voice_locally();
-        if self.watch.answering {
+        if self.watch.responding() {
             self.finish_question(false);
         }
         self.watch.ready = false;
@@ -285,6 +320,11 @@ impl App {
             self.notice = "百炼推流期间仅支持画面问答。纯文字闲聊请先停止推流。".into();
             return;
         }
+        let pending_reply = if turn.dialogue.is_some() && !event {
+            PendingReply::Dialogue
+        } else {
+            PendingReply::Visual
+        };
         if let Some(shared) = &self.companion.live {
             shared.set_automatic(false);
             shared.replace(turn);
@@ -293,7 +333,7 @@ impl App {
         match live.ask(question) {
             Ok(()) => {
                 self.watch.partial.clear();
-                self.watch.answering = true;
+                self.watch.pending_reply = Some(pending_reply);
                 self.notice = "正在结合最近画面回答，随时可以继续提问。".into();
             }
             Err(error) => {
@@ -349,6 +389,9 @@ impl App {
                 Event::Ready => {
                     self.watch.ready = true;
                     if !self.watch.timed() {
+                        // A real WebSocket session proves connectivity only.
+                        // Timed mode reports Ready before any network request.
+                        self.remember_model(Capability::Stream, Success::Connected);
                         self.notice =
                             "已连接，正在对比画面。没有值得提醒的变化时会保持安静。".into();
                     }
@@ -356,14 +399,21 @@ impl App {
                 Event::Uploaded(count) => self.watch.sent = count,
                 Event::Partial(text) => {
                     // Unsolicited text must pass the full semantic check before display.
-                    if self.watch.answering && self.companion.event.is_none() {
+                    if self.watch.responding() && self.companion.event.is_none() {
                         self.watch.partial = text;
                     }
                 }
                 Event::Final(mut text) => {
+                    if self.watch.visual_reply(&text) {
+                        self.note_model_use(if self.watch.timed() {
+                            Capability::Timed
+                        } else {
+                            Capability::Stream
+                        });
+                    }
                     self.watch.partial.clear();
                     let moment = self.companion.event.take();
-                    let answer = std::mem::take(&mut self.watch.answering) && moment.is_none();
+                    let answer = self.watch.pending_reply.take().is_some() && moment.is_none();
                     if answer {
                         self.finish_question(true);
                         if let Some((question, binding)) = self.companion.live_question.take() {
@@ -403,7 +453,7 @@ impl App {
                     self.companion.live_question = None;
                     self.refresh_live_context();
                     if let Some(moment) = self.companion.event.take() {
-                        self.watch.answering = false;
+                        self.watch.pending_reply = None;
                         if matches!(
                             moment,
                             azeroth_companion::companion_state::Moment::MapChanged { .. }
@@ -415,12 +465,13 @@ impl App {
                         let text = self.moment_line(&moment);
                         self.remember_comment(&text, Some(&moment.key()));
                         self.commentary(context, "溪灯  /  旅途", text, false);
-                    } else if std::mem::take(&mut self.watch.answering) {
+                    } else if self.watch.pending_reply.take().is_some() {
                         self.finish_question(false);
                         self.notice = "没有得到明确回答。试试打开对应面板再问。".into();
                     }
                 }
                 Event::Failed(message) => {
+                    self.online_check_failed(self.watch.timed(), &message);
                     self.stop_live();
                     self.notice = format!("{message}。已停止上传，保留本地观察。");
                 }
@@ -453,10 +504,20 @@ impl App {
     }
 
     pub(super) fn model_preferences(&mut self, ui: &mut egui::Ui) {
-        if self.watch.live.is_none() {
-            self.model_controls(ui);
-        } else {
+        if let Some(live) = &self.watch.live {
             ui.colored_label(ACCENT, &self.watch.destination);
+            let (reports, tokens) = match live {
+                Connection::Realtime(session) => session.reported_usage(),
+                Connection::Timed(session) => session.reported_usage(),
+            };
+            let usage = if reports > 0 {
+                format!("服务已报告 {reports} 次用量，合计 {tokens} Token")
+            } else {
+                "服务尚未报告用量".into()
+            };
+            ui.label(format!("本次在线解说 · {usage}")).on_hover_text(
+                "仅统计本次连接中服务返回的用量，包含在线提问。未报告的请求和上传也可能计费。",
+            );
             if self.watch.timed() {
                 ui.label("新场景自动对比每小时最多 12 次，提问和升级换图另计。");
             } else if self.watch.bailian() {
@@ -464,7 +525,11 @@ impl App {
                     "{} · 正在发送窗口帧和合成静音，视频历史可能重复计费。",
                     self.watch.provider.label()
                 ));
+            } else {
+                ui.label("后台跳过相似画面，每轮最多引用 2 帧。画面提问时优先刷新清晰截图。");
             }
+        } else {
+            self.model_controls(ui);
         }
     }
 
@@ -473,5 +538,80 @@ impl App {
             self.speech,
             egui::Checkbox::new(&mut self.watch.read_aloud, "自动朗读解说和建议"),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_uploads_only_visible_new_frames_and_reuses_same_size_texture() {
+        let context = egui::Context::default();
+        let mut watch = Watch::default();
+        let frame = |seq| {
+            Arc::new(VideoFrame {
+                seq,
+                time: Instant::now(),
+                preview: image::RgbaImage::new(640, 360),
+            })
+        };
+        let size = egui::vec2(160., 120.);
+        let first = frame(1);
+        watch.update_picture(Some(&first));
+        watch.hide_preview();
+        assert!(watch.has_picture());
+        assert_eq!(Arc::strong_count(&first), 1);
+        assert!(watch.picture.as_ref().unwrap().texture.is_none());
+        watch.update_picture(Some(&first));
+        let texture = watch.preview(&context, size).unwrap();
+        assert_eq!(texture.size(), [160, 90]);
+        let id = texture.id();
+        let delta = || context.tex_manager().write().take_delta();
+        assert!(
+            delta()
+                .set
+                .iter()
+                .any(|(key, d)| *key == id && d.pos.is_none())
+        );
+        assert_eq!(Arc::strong_count(&first), 1);
+        watch.update_picture(Some(&first));
+        watch.preview(&context, size);
+        assert!(delta().set.is_empty());
+        watch.update_picture(Some(&frame(2)));
+        assert_eq!(watch.preview(&context, size).unwrap().id(), id);
+        assert_eq!(delta().set[0].1.pos, Some([0, 0]));
+        watch.update_picture(Some(&frame(3)));
+        assert_eq!(
+            watch.preview(&context, size * 2.).unwrap().size(),
+            [320, 180]
+        );
+        assert_eq!(delta().set[0].1.pos, None);
+        watch.hide_preview();
+        assert!(delta().free.contains(&id));
+        assert!(watch.has_picture());
+        watch.reset_picture();
+        assert!(!watch.has_picture());
+    }
+
+    #[test]
+    fn text_only_replies_cannot_verify_visual_capabilities_after_an_upload() {
+        let mut watch = Watch::default();
+        assert!(!watch.visual_reply("还没有画面"));
+        watch.sent = 1;
+        watch.pending_reply = Some(PendingReply::Visual);
+        watch.interrupt();
+        watch.pending_reply = Some(PendingReply::Dialogue);
+        assert!(watch.responding());
+        assert!(!watch.visual_reply("聊天回复"));
+        watch.sent += 1;
+        assert!(!watch.visual_reply("推流仍在继续，但这次只发了文字"));
+
+        watch.interrupt();
+        assert!(!watch.responding());
+        assert!(watch.visual_reply("主动解说"));
+        watch.pending_reply = Some(PendingReply::Visual);
+        assert!(!watch.visual_reply("  "));
+        assert!(watch.visual_reply("画面问答"));
     }
 }

@@ -150,6 +150,7 @@ impl Keys {
 struct Armed {
     window: GameWindow,
     model: Option<Model>,
+    decision_reported: bool,
     profile: Profile,
     id: usize,
     running: Option<Running>,
@@ -387,13 +388,10 @@ impl Click {
                 return Ok(None);
             };
             check.verify(frame, size, (x, y))?;
+            let dialog = frame.dialog.as_ref().context("缺少面板截图，未点击")?;
             let point = ((x * 1000 / size.0) as u16, (y * 1000 / size.1) as u16);
             ensure!(
-                pilot::difference(
-                    frame.preview.as_rgba8().context("面板截图格式无效")?,
-                    &video.preview,
-                    Some(point)
-                ) <= 22,
+                pilot::difference(&dialog.video.preview, &video.preview, Some(point)) <= 22,
                 "对话面板已变化，未点击"
             );
         }
@@ -504,6 +502,7 @@ impl App {
             window,
             profile,
             model,
+            decision_reported: false,
             id: choice.id,
             previous: String::new(),
             running: None,
@@ -708,12 +707,25 @@ impl App {
         if self.control.armed.is_none() {
             return;
         }
-        match self.control.tick(
+        let mut model_decision = false;
+        let tick = self.control.tick(
             self.session.as_ref(),
             self.snapshot.as_deref(),
             self.options.language,
             context,
-        ) {
+            &mut model_decision,
+        );
+        // The binding owns the exact model snapshot and is discarded on
+        // configuration changes. Keep persistence out of the input path.
+        if model_decision
+            && tick.is_ok()
+            && let Some(armed) = &mut self.control.armed
+            && !armed.decision_reported
+        {
+            armed.decision_reported = true;
+            self.note_model_use(crate::desktop::providers::Capability::Decision);
+        }
+        match tick {
             Ok(false) => (),
             Ok(true) => self.game_feedback(context, self.control.status.clone()),
             Err(error) => {
@@ -974,6 +986,7 @@ impl Control {
         frame: Option<&Snapshot>,
         language: &'static str,
         context: &egui::Context,
+        model_decision: &mut bool,
     ) -> Result<bool> {
         let Some(armed) = &mut self.armed else {
             return Ok(false);
@@ -1161,7 +1174,7 @@ impl Control {
             if now < until {
                 let next = run.last_dialog.as_ref().and_then(|(title, button)| {
                     let f = frame.filter(|f| f.frame_size == size && Some(f.time) > run.after)?;
-                    let visible = f.dialog.as_ref()?.action(title)?;
+                    let visible = f.dialog.as_ref()?.panel.action(title)?;
                     let button = next_hand_in(*button, visible)?;
                     Some(Decision {
                         action: Proposal::Dialog {
@@ -1180,10 +1193,13 @@ impl Control {
             }
             run.follow_until = None;
         }
+        let pending = ai.waiting_for_model();
         let mut decision = if let Some(d) = terminal.or(follow) {
             ai.validate(&d.action)?;
             d
         } else if let Some(d) = ai.propose(model, armed.id, &video, size, context)? {
+            // A local OCR failure or a rejected proposal can also yield Stop.
+            *model_decision = pending && !matches!(d.action, Proposal::Stop { .. });
             d
         } else {
             self.status = ai.status();
@@ -1328,6 +1344,7 @@ mod tests {
             self.armed = Some(Armed {
                 window: GameWindow::inert(),
                 model: None,
+                decision_reported: false,
                 retry: None,
                 profile: Profile::default(),
                 id: 0,

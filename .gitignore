@@ -15,4 +15,6 @@
 *.db
 *.db-*
 settings.json
+models.dat
+models.*.tmp
 *.log

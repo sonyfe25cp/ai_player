@@ -40,6 +40,9 @@ impl Skin {
 
 pub fn draw(ui: &mut egui::Ui, size: f32, skin: Skin, mood: Mood) {
     let (area, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+    if !ui.is_rect_visible(area) || ui.input(|i| i.viewport().minimized == Some(true)) {
+        return;
+    }
     let (accent, light, shadow) = skin.colors();
     let time = ui.input(|input| input.time) as f32;
     let unit = size / 128.0;
@@ -136,6 +139,9 @@ pub fn draw(ui: &mut egui::Ui, size: f32, skin: Skin, mood: Mood) {
         ],
         Stroke::new(unit, shadow),
     );
+    // The idle orbit is slow. Keep the tighter cadence for speech and
+    // listening; capture and controls schedule their own updates.
+    let interval = if mood == Mood::Idle { 120 } else { 50 };
     ui.ctx()
-        .request_repaint_after(std::time::Duration::from_millis(50));
+        .request_repaint_after(std::time::Duration::from_millis(interval));
 }

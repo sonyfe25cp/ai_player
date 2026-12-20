@@ -449,7 +449,7 @@ impl App {
                 ui.colored_label(MUTED, "千问 1.7B  ·  本机流式合成，无需联网");
                 if let Some(resident) = &n.resident {
                     ui.colored_label(MUTED, resident.status()).on_hover_text(
-                        "开启播报并选择千问时保留模型，关闭播报、换用其他引擎或退出溪灯即可释放。",
+                        "千问空闲 5 分钟后自动释放显存，下次播报时重新加载。关闭播报、切换引擎或退出溪灯也会释放。",
                     );
                 }
             }

@@ -119,7 +119,10 @@ impl App {
                     false
                 }
             };
-        ui.colored_label(MUTED, "单独填写，密钥仅本次运行有效。点击检测只发送合成测试图、静音和测试指令，可能消耗额度或产生费用。");
+        ui.colored_label(
+            MUTED,
+            "测试通过或实时连接成功后在本机加密保存。检测只发合成图、静音和测试指令，可能计费。",
+        );
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
@@ -140,7 +143,7 @@ impl App {
         ui.label("溪灯用本机合成静音和窗口画面主动触发解说，不向百炼传麦克风录音。视频历史可能重复计费。");
         ui.colored_label(
             MUTED,
-            "约每 60 帧重新连接，控制历史用量。推流期间暂停纯文字闲聊及后台归纳。",
+            "后台缓冲两帧后按需补图，约每 8 帧更换会话。推流期间暂停纯文字闲聊及后台归纳。",
         );
         valid && !self.models.stream_check.running()
     }

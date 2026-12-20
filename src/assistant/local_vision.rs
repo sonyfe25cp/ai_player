@@ -1,7 +1,6 @@
 //! LM Studio only. No provider settings, remote credentials or model-loading
 //! requests are used here. Inference always targets a live instance ID.
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{
     StatusCode,
     blocking::{Client, RequestBuilder, Response},
@@ -135,26 +134,26 @@ fn read_at(
     ensure!(ALLOWED_IDS.contains(&model), "未选择受支持的本机视觉模型");
     ensure!((1..=2).contains(&images.len()), "本机看图需要一至两张 JPEG");
     let mut remaining = 8 * 1024 * 1024;
-    let mut parts = vec![json!({"type":"text","text":question})];
     for bytes in images {
         ensure!(
             bytes.starts_with(&[0xff, 0xd8, 0xff]) && bytes.len() <= remaining,
             "本机看图需要有效 JPEG，合计最多 8 MiB"
         );
         remaining -= bytes.len();
-        let url = format!("data:image/jpeg;base64,{}", STANDARD.encode(bytes));
-        parts.push(json!({"type":"image_url","image_url":{"url":url}}));
     }
-    let body = json!({
-        "model":model, "stream":false, "temperature":0, "max_tokens":120,
-        "messages":[
-            {"role":"system","content":instructions},
-            {"role":"user","content":parts}
-        ]
-    });
+    let (body, _) = super::request::encode(
+        json!({"model":model, "stream":false, "temperature":0, "max_tokens":120}),
+        Default::default(),
+        instructions,
+        &[],
+        question,
+        images.iter().copied(),
+        Default::default(),
+    )?;
     let request = client()?
         .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
-        .json(&body);
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body);
     // Detection may have happened much earlier. Recheck the same instance
     // immediately before posting so we do not ask LM Studio to JIT-load a file.
     active(port, Some(model))?;

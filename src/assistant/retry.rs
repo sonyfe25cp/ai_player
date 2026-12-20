@@ -3,7 +3,7 @@ use super::{Delivery, QuestionEvent};
 use anyhow::{Context, Result, anyhow};
 use reqwest::{
     StatusCode,
-    blocking::{RequestBuilder, Response},
+    blocking::{Request, RequestBuilder, Response},
 };
 use std::{
     error::Error,
@@ -170,31 +170,43 @@ pub(super) fn send(
         .body()
         .and_then(|body| body.as_bytes())
         .map_or(0, <[u8]>::len);
-    let attempt = |number: u8, budget: Duration, delivery: &mut Delivery<'_>| {
-        let mut outgoing = request
+    // Only replayable questions need a copy of the frozen request while the
+    // server is generating. One-shot observations can release it after upload.
+    let clone_request = |request: &Request| {
+        request
             .try_clone()
-            .context("无法构建模型请求，请检查服务地址或密钥格式")?;
-        *outgoing.timeout_mut() = Some(budget.min(ATTEMPT));
-        let started = Instant::now();
-        let result = client
-            .execute(outgoing)
-            .map_err(send_error)
-            .and_then(|response| parse(response, delivery));
-        if let Err(error) = &result
-            && let Some(failure) = error.downcast_ref::<Transient>()
-        {
-            delivery.emit(QuestionEvent::Failure(failure.diagnostic(
-                number,
-                started.elapsed(),
-                bytes,
-            )))?;
-        }
-        result
+            .context("无法构建模型请求，请检查服务地址或密钥格式")
     };
+    let template = if !matches!(delivery, Delivery::Once | Delivery::Timed { .. })
+        && delivery.dialogue().is_none()
+    {
+        Some(clone_request(&request)?)
+    } else {
+        None
+    };
+    let attempt =
+        |mut outgoing: Request, number: u8, budget: Duration, delivery: &mut Delivery<'_>| {
+            *outgoing.timeout_mut() = Some(budget.min(ATTEMPT));
+            let started = Instant::now();
+            let result = client
+                .execute(outgoing)
+                .map_err(send_error)
+                .and_then(|response| parse(response, delivery));
+            if let Err(error) = &result
+                && let Some(failure) = error.downcast_ref::<Transient>()
+            {
+                delivery.emit(QuestionEvent::Failure(failure.diagnostic(
+                    number,
+                    started.elapsed(),
+                    bytes,
+                )))?;
+            }
+            result
+        };
     delivery.emit(QuestionEvent::Ready)?;
     let deadline = Instant::now() + Duration::from_secs(40);
-    let mut result = attempt(1, ATTEMPT, &mut delivery);
-    if !matches!(delivery, Delivery::Once) && delivery.dialogue().is_none() {
+    let mut result = attempt(request, 1, ATTEMPT, &mut delivery);
+    if let Some(template) = template {
         for (i, ms) in [250, 750].into_iter().enumerate() {
             let delay = Duration::from_millis(ms);
             if !result.as_ref().is_err_and(|e| e.is::<Transient>())
@@ -215,7 +227,12 @@ pub(super) fn send(
             if remaining < Duration::from_secs(1) {
                 break;
             }
-            result = attempt(i as u8 + 2, remaining, &mut delivery);
+            result = attempt(
+                clone_request(&template)?,
+                i as u8 + 2,
+                remaining,
+                &mut delivery,
+            );
         }
     }
     result

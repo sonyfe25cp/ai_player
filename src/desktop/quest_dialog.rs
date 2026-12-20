@@ -420,7 +420,10 @@ mod tests {
 
     #[test]
     fn flight_service_rechecks_stable_ocr_before_clicking() -> Result<()> {
-        use crate::desktop::{capture::Snapshot, quest::DialogCheck};
+        use crate::desktop::{
+            capture::{DialogSample, Snapshot},
+            quest::DialogCheck,
+        };
         use azeroth_companion::model;
         use std::{
             sync::Arc,
@@ -443,10 +446,17 @@ mod tests {
                 result: model::recognize(&observation),
                 observation,
                 server: false,
-                preview: image::DynamicImage::new_rgba8(size.0, size.1),
-                original: Arc::new(RgbaImage::new(size.0, size.1)),
                 frame_size: size,
-                dialog: QuestDialog::from_labels(vec![paper(text, y), button("再见")]),
+                dialog: QuestDialog::from_labels(vec![paper(text, y), button("再见")]).map(
+                    |panel| DialogSample {
+                        panel,
+                        video: Arc::new(azeroth_companion::realtime::VideoFrame {
+                            time: at(ms),
+                            seq: 1,
+                            preview: RgbaImage::new(size.0, size.1),
+                        }),
+                    },
+                ),
             }
         };
         let mut check = DialogCheck::flight_service(started);

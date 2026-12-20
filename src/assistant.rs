@@ -1,12 +1,11 @@
 use anyhow::{Context, Result, bail, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{StatusCode, Url, blocking::Client, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Read},
     net::IpAddr,
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
     time::Duration,
 };
 
@@ -23,6 +22,7 @@ pub mod preview;
 mod reflection;
 pub(crate) use reflection::BackgroundTask;
 pub use reflection::{reflect, smalltalk};
+mod request;
 mod retry;
 pub mod speech_diff;
 #[cfg(test)]
@@ -125,9 +125,44 @@ pub enum QuestionEvent {
     Partial(String),
 }
 
+// Only terminal reports count. A missing report is unknown, never an
+// estimate based on JPEG bytes, pixel count or a provider's pricing model.
+#[derive(Default)]
+pub(crate) struct Usage(Mutex<(u64, u64)>);
+
+fn reported_tokens(value: &Value) -> Option<u64> {
+    let input = value["input_tokens"]
+        .as_u64()
+        .or_else(|| value["prompt_tokens"].as_u64());
+    let output = value["output_tokens"]
+        .as_u64()
+        .or_else(|| value["completion_tokens"].as_u64());
+    value["total_tokens"]
+        .as_u64()
+        .or_else(|| input?.checked_add(output?))
+}
+
+impl Usage {
+    pub(crate) fn record(&self, value: &Value) {
+        if let Some(tokens) = reported_tokens(value) {
+            let mut totals = self.0.lock().unwrap();
+            totals.0 = totals.0.saturating_add(1);
+            totals.1 = totals.1.saturating_add(tokens);
+        }
+    }
+
+    pub(crate) fn totals(&self) -> (u64, u64) {
+        *self.0.lock().unwrap()
+    }
+}
+
 enum Delivery<'a> {
     Once,
-    TimedDialogue(crate::pi::Dialogue),
+    Timed {
+        usage: &'a Usage,
+        automatic: bool,
+        dialogue: Option<crate::pi::Dialogue>,
+    },
     Background(&'a mut Option<u64>, BackgroundTask),
     Probe(&'a mut dyn FnMut(u8) -> Result<()>),
     Question(&'a mut dyn FnMut(QuestionEvent) -> Result<()>),
@@ -143,8 +178,24 @@ impl Delivery<'_> {
     fn dialogue(&self) -> Option<crate::pi::Dialogue> {
         match self {
             Self::Agent { plan, .. } => plan.dialogue,
-            Self::TimedDialogue(d) => Some(*d),
+            Self::Timed { dialogue, .. } => *dialogue,
             _ => None,
+        }
+    }
+
+    fn automatic(&self) -> bool {
+        matches!(
+            self,
+            Self::Timed {
+                automatic: true,
+                ..
+            }
+        )
+    }
+
+    fn record_usage(&self, response: &Value) {
+        if let Self::Timed { usage, .. } = self {
+            usage.record(&response["usage"]);
         }
     }
 
@@ -400,7 +451,33 @@ pub fn ask_frames_with_pi(
     allow_remote_http: bool,
     plan: &crate::pi::Plan,
 ) -> Result<String> {
-    if let Some(dialogue) = plan.dialogue {
+    ask_frames_metered(
+        settings,
+        prompt,
+        frames,
+        previous,
+        allow_remote_http,
+        plan,
+        &Usage::default(),
+    )
+}
+
+pub(crate) fn ask_frames_metered(
+    settings: &Settings,
+    prompt: &str,
+    frames: &[(&[u8], u64)],
+    previous: &str,
+    allow_remote_http: bool,
+    plan: &crate::pi::Plan,
+    usage: &Usage,
+) -> Result<String> {
+    let automatic = prompt.trim().is_empty();
+    let delivery = Delivery::Timed {
+        usage,
+        automatic,
+        dialogue: plan.dialogue,
+    };
+    if plan.dialogue.is_some() {
         ensure!(
             frames.is_empty() && !prompt.trim().is_empty() && !prompt.starts_with("【溪灯事件】"),
             "闲聊上下文已失效"
@@ -412,7 +489,7 @@ pub fn ask_frames_with_pi(
             format!("{prompt}\n{}", plan.supplement),
             std::iter::empty(),
             allow_remote_http,
-            Delivery::TimedDialogue(dialogue),
+            delivery,
         );
     }
     ensure!(
@@ -423,7 +500,7 @@ pub fn ask_frames_with_pi(
         frames.windows(2).all(|pair| pair[0].1 <= pair[1].1),
         "画面时间顺序无效"
     );
-    let task = if prompt.trim().is_empty() {
+    let mut text = if automatic {
         "自动解说".to_owned()
     } else if let Some(event) = prompt.strip_prefix("【溪灯事件】") {
         format!("已确认的游戏事件：{event}")
@@ -433,22 +510,38 @@ pub fn ask_frames_with_pi(
             prompt.trim().chars().take(500).collect::<String>()
         )
     };
-    let times: Vec<_> = frames.iter().map(|(_, time)| *time).collect();
-    let last: String = previous.chars().take(1500).collect();
-    let text =
-        format!("{task}\n各图相对时间（毫秒，按顺序）：{times:?}\n上次解说（仅作比较）：{last}");
+    if frames.len() > 1 {
+        let times: Vec<_> = frames.iter().map(|(_, time)| *time).collect();
+        text.push_str(&format!("\n各图相对时间（毫秒）：{times:?}"));
+    }
+    if !previous.trim().is_empty() {
+        // Automatic observations need a short deduplication cue. A player
+        // asking a follow-up can refer to any part of the previous answer.
+        text.push_str("\n上次解说（仅作比较）：");
+        text.extend(
+            previous
+                .trim()
+                .chars()
+                .take(if automatic { 200 } else { 1500 }),
+        );
+    }
+    if !plan.supplement.is_empty() {
+        text.push('\n');
+        text.push_str(&plan.supplement);
+    }
     let instructions = if plan.policy.is_empty() {
         WATCH.to_owned()
     } else {
         format!("{WATCH}\n{}", plan.policy)
     };
-    complete(
+    send_completion(
         settings,
         &instructions,
         &[],
-        format!("{text}\n{}", plan.supplement),
+        text,
         frames.iter().map(|(bytes, _)| *bytes),
         allow_remote_http,
+        delivery,
     )
 }
 
@@ -493,6 +586,23 @@ fn complete_with_retries<'a>(
     )
 }
 
+// Reasoning tokens also count towards the output budget. Keep the original
+// settings for these families, which can exhaust 256 tokens before any text.
+fn reasoning_model(model: &str) -> bool {
+    let name = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    name.starts_with("gpt-5")
+        || name.starts_with("deepseek-r1")
+        || name.contains("reasoner")
+        || name.contains("thinking")
+        || name
+            .strip_prefix('o')
+            .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+}
+
 fn send_completion<'a>(
     settings: &Settings,
     instructions: &str,
@@ -506,57 +616,45 @@ fn send_completion<'a>(
     let responses = url.path().ends_with("/responses");
     let model = settings.model.trim();
     ensure!(!model.is_empty(), "请填写模型名称");
-    let mut messages = Vec::new();
-    if !responses {
-        messages.push(json!({"role":"system","content":instructions}));
-    }
-    for turn in history.iter().rev().take(3).rev() {
-        messages.push(json!({"role":"user","content":turn.question}));
-        messages.push(json!({"role":"assistant","content":turn.answer}));
-    }
-    let mut images = images.into_iter().peekable();
-    let has_image = images.peek().is_some();
-    let content = if !responses && !has_image {
-        Value::String(text)
+    let mut options = if responses {
+        json!({"model":model,"instructions":instructions,"store":false,"stream":true})
     } else {
-        let kind = if responses { "input_text" } else { "text" };
-        let mut parts = vec![json!({"type":kind,"text":text})];
-        let mut remaining = 8 * 1024 * 1024;
-        for bytes in images {
-            ensure!(
-                !bytes.is_empty() && bytes.len() <= remaining,
-                "画面为空或超过 8 MiB 总上限"
-            );
-            remaining -= bytes.len();
-            let data = format!("data:image/jpeg;base64,{}", STANDARD.encode(bytes));
-            parts.push(if responses {
-                json!({"type":"input_image","image_url":data})
-            } else {
-                json!({"type":"image_url","image_url":{"url":data}})
-            });
-        }
-        Value::Array(parts)
+        json!({"model":model,"stream":false})
     };
-    messages.push(json!({"role":"user","content":content}));
-    let mut body = if responses {
-        for message in &mut messages {
-            message["type"] = json!("message");
-        }
-        json!({"model":model,"instructions":instructions,"input":messages,"store":false,"stream":true})
+    let round = if let Delivery::Agent { plan, calls, .. } = &delivery {
+        pi_transport::prepare(responses, plan, calls)?
     } else {
-        json!({"model":model,"messages":messages,"stream":false})
+        pi_transport::Round::default()
     };
-    if let Delivery::Agent { plan, calls, .. } = &delivery {
-        pi_transport::apply(&mut body, responses, plan, calls)?;
-    }
-    if let Some(dialogue) = delivery.dialogue() {
-        body[if responses {
+    let limit = if delivery.automatic() && !reasoning_model(model) {
+        Some(256)
+    } else {
+        delivery.dialogue().map(crate::pi::Dialogue::max_tokens)
+    };
+    if let Some(tokens) = limit {
+        options[if responses {
             "max_output_tokens"
         } else {
             "max_tokens"
-        }] = json!(dialogue.max_tokens());
+        }] = json!(tokens);
     }
-    let mut request = model_client()?.post(url).json(&body);
+    let (body, has_image) = request::encode(
+        options,
+        request::Format {
+            responses,
+            // Some compatible gateways reject optional image fields.
+            low_detail: delivery.automatic() && url.host_str() == Some("api.openai.com"),
+        },
+        instructions,
+        history,
+        &text,
+        images,
+        round,
+    )?;
+    let mut request = model_client()?
+        .post(url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body);
     if responses {
         request = request.header(reqwest::header::ACCEPT, "text/event-stream");
     }
@@ -702,6 +800,19 @@ fn read_stream(
             if has_image && vision_probe::rejects_images(&value["error"]) {
                 return Err(vision_probe::unsupported());
             }
+            delivery.record_usage(&value);
+            // Do not speak, store or retry a truncated automatic observation.
+            if delivery.automatic()
+                && value["error"].is_null()
+                && if responses {
+                    value["status"] == "incomplete"
+                        && value["incomplete_details"]["reason"] == "max_output_tokens"
+                } else {
+                    value["choices"][0]["finish_reason"] == "length"
+                }
+            {
+                return Ok("略".into());
+            }
             if delivery.collect_tools(&value, responses)? {
                 return Ok(String::new());
             }
@@ -735,7 +846,19 @@ fn read_stream(
                 event["error"].is_null() && event["response"]["error"].is_null(),
                 terminal_reason(&event)
             );
-            match event["type"].as_str() {
+            let kind = event["type"].as_str();
+            if matches!(
+                kind,
+                Some(
+                    "response.completed"
+                        | "response.incomplete"
+                        | "response.cancelled"
+                        | "response.failed"
+                )
+            ) {
+                delivery.record_usage(&event["response"]);
+            }
+            match kind {
                 Some("response.output_text.delta") => {
                     let delta = event["delta"].as_str().unwrap_or_default();
                     deltas.push_str(delta);
@@ -771,6 +894,13 @@ fn read_stream(
                     } else {
                         finished_parts
                     });
+                }
+                Some("response.incomplete")
+                    if delivery.automatic()
+                        && event["response"]["incomplete_details"]["reason"]
+                            == "max_output_tokens" =>
+                {
+                    return Ok("略".into());
                 }
                 Some(
                     "error" | "response.failed" | "response.incomplete" | "response.cancelled",
@@ -816,6 +946,101 @@ fn blocks_replay(fragment: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_automatic_observations_shorten_context_and_limit_non_reasoning_models() {
+        use axum::{Json, Router, routing::post};
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                let text = body["messages"][1]["content"][0]["text"].as_str().unwrap();
+                assert!(!text.contains("各图相对时间"));
+                if text.starts_with("自动解说") {
+                    assert_eq!(text.matches('界').count(), 200);
+                    assert!(!text.contains("结尾"));
+                    if body["model"] == "demo" {
+                        assert_eq!(body["max_tokens"], 256);
+                    } else {
+                        assert!(body.get("max_tokens").is_none());
+                    }
+                } else {
+                    assert!(text.contains("结尾"));
+                    assert!(body.get("max_tokens").is_none());
+                }
+                Json(json!({"choices":[{"message":{"content":"好"}}]}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let service = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::task::spawn_blocking(move || {
+            let last = format!("{}结尾", "界".repeat(300));
+            for (model, prompt) in [
+                ("demo", ""),
+                ("demo", "刚才最后一句？"),
+                ("demo", "【溪灯事件】升级"),
+                ("openai/o3-mini", ""),
+                ("GPT-5.1", ""),
+                ("qwen-vl-thinking", ""),
+            ] {
+                let settings = Settings {
+                    endpoint: format!("http://{address}"),
+                    model: model.into(),
+                    ..Settings::default()
+                };
+                assert_eq!(
+                    ask_frames(&settings, prompt, &[(&[1], 0)], &last, false).unwrap(),
+                    "好"
+                );
+            }
+        })
+        .await
+        .unwrap();
+        service.abort();
+    }
+
+    #[test]
+    fn timed_stream_only_counts_terminal_usage_and_never_estimates_missing_tokens() {
+        let usage = Usage::default();
+        usage.record(&serde_json::json!({"input_tokens":123}));
+        assert_eq!(usage.totals(), (0, 0));
+        let mut delivery = Delivery::Timed {
+            usage: &usage,
+            automatic: true,
+            dialogue: None,
+        };
+        let body = concat!(
+            "data: {\"type\":\"response.created\",\"response\":{\"usage\":{\"total_tokens\":50}}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"output_text\":\"略\",\"usage\":{\"input_tokens\":100,\"output_tokens\":5}}}\n\n"
+        );
+        assert_eq!(
+            read_stream(body.as_bytes(), true, true, &mut delivery).unwrap(),
+            "略"
+        );
+        assert_eq!(usage.totals(), (1, 105));
+    }
+
+    #[test]
+    fn automatic_output_limits_never_commit_partial_answers_or_mask_provider_errors() {
+        let usage = Usage::default();
+        let mut delivery = Delivery::Timed {
+            usage: &usage,
+            automatic: true,
+            dialogue: None,
+        };
+        let chat = r#"{"choices":[{"finish_reason":"length","message":{"content":"partial"}}]}"#;
+        let response = r#"{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output_text":"partial"}"#;
+        let sse = format!("data: {{\"type\":\"response.incomplete\",\"response\":{response}}}\n\n");
+        for (responses, body) in [(false, chat), (true, response), (true, &sse)] {
+            assert_eq!(
+                read_stream(body.as_bytes(), responses, true, &mut delivery).unwrap(),
+                "略"
+            );
+        }
+        let failed = response.replace("max_output_tokens", "context_length_exceeded");
+        assert!(read_stream(failed.as_bytes(), true, true, &mut delivery).is_err());
+        assert!(read_stream(response.as_bytes(), true, true, &mut Delivery::Once).is_err());
+    }
 
     #[tokio::test]
     async fn sends_bearer_and_only_attaches_images_on_request() {
@@ -997,6 +1222,7 @@ mod tests {
                     ]})).into_response();
                 }
                 assert_eq!(body["instructions"], WATCH);
+                assert_eq!(body["max_output_tokens"], 256);
                 let text = content[0]["text"].as_str().unwrap();
                 assert!(text.contains("自动解说") && text.contains("之前的提示") && text.contains("[0, 1234]"));
                 assert_eq!(content[2]["image_url"], "data:image/jpeg;base64,BAUG");

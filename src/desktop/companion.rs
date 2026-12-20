@@ -1051,8 +1051,6 @@ mod tests {
     use super::super::{Event, PendingAnswer, Turn};
     use super::*;
     use azeroth_companion::companion_state::PlayerReading;
-    use image::{DynamicImage, RgbaImage};
-    use std::sync::Arc;
 
     #[test]
     fn pi_worker_reads_sqlite_and_uses_the_selected_game_pack() -> Result<()> {
@@ -1181,8 +1179,6 @@ mod tests {
             result: model::recognize(&observation),
             observation,
             server: false,
-            preview: DynamicImage::new_rgba8(1, 1),
-            original: Arc::new(RgbaImage::new(1, 1)),
             frame_size: (1, 1),
             dialog: None,
         }

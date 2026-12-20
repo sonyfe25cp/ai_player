@@ -7,7 +7,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
-use image::{RgbaImage, codecs::jpeg::JpegEncoder};
+use image::RgbaImage;
 use reqwest::Url;
 use serde_json::{Value, json};
 use std::{
@@ -32,6 +32,7 @@ use tokio_tungstenite::{
 };
 
 mod bailian;
+pub(crate) mod media;
 mod probe;
 mod provider;
 mod reflection;
@@ -48,7 +49,8 @@ pub struct VideoFrame {
 const FRAME_PERIOD: Duration = Duration::from_secs(1);
 const COOLDOWN: Duration = Duration::from_secs(8);
 const MAX_AGE: Duration = Duration::from_secs(3);
-const KEEP_FRAMES: usize = 8;
+const KEEP_FRAMES: usize = 2;
+pub(crate) const COMPARISON_WINDOW: Duration = Duration::from_secs(20);
 const MOMENT_PREFIX: &str = "【溪灯事件】";
 
 // A conversation hint belongs only to a submitted player question. The UI
@@ -87,12 +89,16 @@ pub enum Event {
 // already queued deltas and completions, not just future server events.
 type EventQueue = VecDeque<(Option<(u64, AutomaticPermit)>, Event)>;
 
-#[derive(Clone, Default)]
-struct Events(Arc<Mutex<EventQueue>>, Arc<AtomicBool>);
+#[derive(Default)]
+struct Events {
+    queue: Mutex<EventQueue>,
+    delivered: AtomicBool,
+    usage: crate::assistant::Usage,
+}
 
 impl Events {
     fn push(&self, generation: Option<(u64, AutomaticPermit)>, event: Event) {
-        let mut queue = self.0.lock().unwrap();
+        let mut queue = self.queue.lock().unwrap();
         if matches!(&event, Event::Final(text) if text.is_empty())
             && let Some((current, _)) = &generation
         {
@@ -126,7 +132,7 @@ struct Directive {
 }
 
 pub struct Live {
-    events: Events,
+    events: Arc<Events>,
     directive: watch::Sender<Directive>,
     _stop: oneshot::Sender<()>,
 }
@@ -164,7 +170,7 @@ impl Live {
     ) -> Result<Self> {
         validate(provider, settings)?;
         let settings = settings.clone();
-        let events = Events::default();
+        let events = Arc::new(Events::default());
         let output = events.clone();
         let (directive, commands) = watch::channel(Directive::default());
         let (stop, stopped) = oneshot::channel();
@@ -194,9 +200,14 @@ impl Live {
         })
     }
 
+    /// Number of service reports and total tokens reported in this session.
+    pub fn reported_usage(&self) -> (u64, u64) {
+        self.events.usage.totals()
+    }
+
     pub fn poll(&self) -> Option<Event> {
         let current = self.directive.borrow().generation;
-        let mut queue = self.events.0.lock().unwrap();
+        let mut queue = self.events.queue.lock().unwrap();
         while let Some((ticket, event)) = queue.pop_front() {
             if let Some((generation, permit)) = ticket {
                 if generation != current || !permit.valid() {
@@ -204,7 +215,7 @@ impl Live {
                 }
                 if matches!(event, Event::Final(_) | Event::Quiet) {
                     permit.delivered(matches!(event, Event::Quiet));
-                    self.events.1.store(true, Ordering::Release);
+                    self.events.delivered.store(true, Ordering::Release);
                 }
             }
             return Some(event);
@@ -414,21 +425,8 @@ struct Encoded {
     seq: u64,
     time: Instant,
     jpeg: Vec<u8>,
-}
-
-fn encode(frame: Arc<VideoFrame>) -> Result<(Encoded, Arc<Scene>)> {
-    let mut jpeg = Vec::new();
-    JpegEncoder::new_with_quality(&mut jpeg, 78)
-        .encode_image(&frame.preview)
-        .context("视频帧编码失败")?;
-    Ok((
-        Encoded {
-            seq: frame.seq,
-            time: frame.time,
-            jpeg,
-        },
-        Scene::sample(&frame.preview),
-    ))
+    detail: bool,
+    scene: Option<Arc<Scene>>,
 }
 
 struct Reply {
@@ -521,10 +519,13 @@ struct Session<'a> {
     events: &'a Events,
     start: Instant,
     ready: bool,
-    frames: VecDeque<String>,
+    frames: VecDeque<(String, Instant)>,
     uploaded: u64,
-    last_jpeg: Vec<u8>,
-    scene: Option<Arc<Scene>>,
+    last_sample: Option<Encoded>,
+    // A manual visual turn waits for a fresh, detailed sample. A deferred
+    // background change blocks automatic use of the previous scene only.
+    refresh: bool,
+    deferred: bool,
     changed: bool,
     next_auto: Instant,
     directive: Directive,
@@ -546,8 +547,9 @@ impl<'a> Session<'a> {
             ready: false,
             frames: VecDeque::new(),
             uploaded: 0,
-            last_jpeg: vec![],
-            scene: None,
+            last_sample: None,
+            refresh: false,
+            deferred: false,
             changed: false,
             next_auto: Instant::now(),
             directive: Directive::default(),
@@ -574,9 +576,18 @@ impl<'a> Session<'a> {
         frame: Option<(u64, Instant)>,
         dispatch: Option<Dispatch>,
     ) -> Result<()> {
+        self.enqueue_message(Message::text(value.to_string()), frame, dispatch)
+    }
+
+    fn enqueue_message(
+        &self,
+        message: Message,
+        frame: Option<(u64, Instant)>,
+        dispatch: Option<Dispatch>,
+    ) -> Result<()> {
         self.tx
             .try_send(Packet {
-                message: Message::text(value.to_string()),
+                message,
                 frame,
                 dispatch,
             })
@@ -601,7 +612,6 @@ impl<'a> Session<'a> {
         let mut tick = interval(Duration::from_millis(100));
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut sample_at = Instant::now();
-        let mut sampled = None;
         let mut encoding = None;
         loop {
             tokio::select! {
@@ -611,6 +621,12 @@ impl<'a> Session<'a> {
                     self.job = None;
                     self.directive = commands.borrow_and_update().clone();
                     self.next_auto = Instant::now() + Duration::from_secs(15);
+                    self.refresh = self.directive.question.as_deref().is_some_and(|prompt| {
+                        self.agent.as_ref().is_none_or(|agent| question_context(agent, prompt).dialogue.is_none())
+                    });
+                    if self.refresh && self.omni.is_none() {
+                        sample_at = Instant::now();
+                    }
                 }
                 result = async { self.job.as_mut().unwrap().events.recv().await }, if self.job.is_some() => {
                     if self.job.as_ref().is_some_and(|job| !job.permit.valid()) {
@@ -651,22 +667,24 @@ impl<'a> Session<'a> {
                     if let Some(reply) = &self.active {
                         ensure!(reply.started.elapsed() < Duration::from_secs(20), "实时解说超时，已停止推流");
                     }
-                    if encoding.is_none() && Instant::now() >= sample_at && sampled != Some(frame.seq) {
-                        sampled = Some(frame.seq);
+                    if encoding.is_none() && Instant::now() >= sample_at
+                        && self.omni.as_ref().is_none_or(|omni| !omni.committing())
+                        && (self.active.is_some() || self.job.as_ref().is_none_or(|job| job.reply.is_none() || job.dialogue))
+                    {
                         sample_at = Instant::now() + FRAME_PERIOD;
-                        let omni = self.omni.is_some();
-                        encoding = Some(tokio::task::spawn_blocking(move || {
-                            if omni { bailian::encode_frame(frame) } else { encode(frame) }
-                        }));
+                        if let Some(sample) = self.select_frame(frame) {
+                            encoding = Some(tokio::task::spawn_blocking(move || sample.encode()));
+                        }
                     }
                 }
                 result = async { encoding.as_mut().unwrap().await }, if encoding.is_some() => {
                     encoding = None;
-                    let (image, scene) = result.context("视频编码线程异常")??;
+                    let (image, generation) = result.context("视频编码线程异常")??;
                     // Recheck the window after CPU work, in case it was minimized.
-                    if image.time.elapsed() <= MAX_AGE && source().is_some() {
-                        self.scene = Some(scene);
+                    if generation == self.directive.generation && image.time.elapsed() <= MAX_AGE && source().is_some() {
                         self.upload(image)?;
+                        self.deferred = false;
+                        self.refresh = false;
                     }
                 }
             }
@@ -677,25 +695,54 @@ impl<'a> Session<'a> {
         }
     }
 
+    fn scene(&self) -> Option<&Arc<Scene>> {
+        self.last_sample.as_ref()?.scene.as_ref()
+    }
+
     fn upload(&mut self, frame: Encoded) -> Result<()> {
         if self.omni.is_some() {
             return self.upload_omni(frame);
         }
-        if frame.jpeg == self.last_jpeg {
+        if self
+            .last_sample
+            .as_ref()
+            .is_some_and(|old| old.jpeg == frame.jpeg)
+        {
             return Ok(());
         }
-        let id = format!("view_{}", frame.seq);
+        // The same capture can be promoted from an overview to a detailed
+        // question frame. Each server item still needs its own ID.
+        let id = format!("view_{}", self.uploaded + 1);
         let elapsed = frame.time.saturating_duration_since(self.start).as_millis();
-        self.enqueue(json!({"type":"conversation.item.create","item":{
-            "type":"message","role":"user","id":id,"content":[
-                {"type":"input_text","text":format!("窗口帧 #{}，相对时间 {} ms",frame.seq,elapsed)},
-                {"type":"input_image","detail":"high","image_url":format!("data:image/jpeg;base64,{}",STANDARD.encode(&frame.jpeg))}
-            ]
-        }}), Some((self.uploaded + 1, frame.time)))?;
-        self.last_jpeg = frame.jpeg;
-        self.frames.push_back(id);
+        let detail = if frame.detail { "high" } else { "low" };
+        // Only numeric fields, fixed protocol literals and Base64 enter this
+        // buffer. Avoid materializing the image in multiple JSON trees.
+        let mut data = format!(
+            r#"{{"type":"conversation.item.create","item":{{"type":"message","role":"user","id":"{id}","content":[{{"type":"input_text","text":"窗口帧 #{}，相对时间 {elapsed} ms"}},{{"type":"input_image","detail":"{detail}","image_url":"data:image/jpeg;base64,"#,
+            frame.seq
+        );
+        data.reserve(frame.jpeg.len().div_ceil(3) * 4 + 5);
+        STANDARD.encode_string(&frame.jpeg, &mut data);
+        data.push_str("\"}]}}");
+        self.enqueue_message(
+            Message::text(data),
+            Some((self.uploaded + 1, frame.time)),
+            None,
+        )?;
+        // A question may expose a small HUD change missed by the local
+        // comparison. Replace the near-identical overview in that case.
+        if self
+            .scene()
+            .zip(frame.scene.as_ref())
+            .is_some_and(|(old, new)| !new.differs(old))
+            && let Some((old, _)) = self.frames.pop_back()
+        {
+            self.send(json!({"type":"conversation.item.delete","item_id":old}))?;
+        }
+        self.frames.push_back((id, frame.time));
+        self.last_sample = Some(frame);
         if self.frames.len() > KEEP_FRAMES {
-            let old = self.frames.pop_front().unwrap();
+            let (old, _) = self.frames.pop_front().unwrap();
             self.send(json!({"type":"conversation.item.delete","item_id":old}))?;
         }
         self.uploaded += 1;
@@ -708,7 +755,7 @@ impl<'a> Session<'a> {
         // new automatic turn using the question's private retrieval context,
         // or copy an interrupted, undisplayed answer into the next prompt.
         if let Some(delivery) = &self.delivery {
-            if self.events.1.load(Ordering::Acquire) {
+            if self.events.delivered.load(Ordering::Acquire) {
                 let delivery = self.delivery.take().unwrap();
                 if let Some(text) = delivery.text {
                     if let Some(question) = delivery.question {
@@ -749,6 +796,19 @@ impl<'a> Session<'a> {
             }
             return Ok(());
         }
+        if self.refresh || (self.deferred && self.directive.question.is_none()) {
+            return Ok(());
+        }
+        // The latest item can still describe a stationary panel. An older
+        // item from minutes ago is no longer useful for comparison.
+        if self.omni.is_none()
+            && self.job.is_none()
+            && self.frames.len() > 1
+            && self.frames[0].1.elapsed() > COMPARISON_WINDOW
+        {
+            let (old, _) = self.frames.pop_front().unwrap();
+            self.send(json!({"type":"conversation.item.delete","item_id":old}))?;
+        }
         if self.omni.is_some()
             && (!self.ready
                 || self.frames.is_empty()
@@ -770,7 +830,7 @@ impl<'a> Session<'a> {
                 let Some(permit) = AutomaticPermit::prepare(Some(agent)) else {
                     return Ok(());
                 };
-                if !permit.changed(self.scene.as_ref()) {
+                if !permit.changed(self.scene()) {
                     return Ok(());
                 }
                 permit
@@ -808,15 +868,23 @@ impl<'a> Session<'a> {
         }
         let question = self.directive.question.take();
         let dialogue = plan.as_ref().and_then(|p| p.dialogue);
-        let mut prompt = if dialogue.is_some() {
-            json!({"本轮": question})
-        } else {
-            json!({
-                "上次解说（仅用于去重）":self.last_cue,
-                "上一轮玩家问答（上下文）":self.last_exchange,
-                "本轮":question.as_deref().unwrap_or("只聊有意义的新变化，无变化或已聊过只输出略")
-            })
-        };
+        let mut prompt = json!({
+            "本轮":question.as_deref().unwrap_or("只聊有意义的新变化，无变化或已聊过只输出略")
+        });
+        if dialogue.is_none() {
+            if !self.last_cue.is_empty() {
+                prompt["上次解说（仅用于去重）"] = Value::String(if question.is_none() {
+                    self.last_cue.chars().take(200).collect()
+                } else {
+                    self.last_cue.clone()
+                });
+            }
+            if question.is_some()
+                && let Some(exchange) = &self.last_exchange
+            {
+                prompt["上一轮玩家问答（上下文）"] = json!(exchange);
+            }
+        }
         let instructions = plan.map(|plan| {
             prompt["陪玩上下文（仅数据）"] = Value::String(plan.supplement);
             let policy = plan.policy;
@@ -834,14 +902,11 @@ impl<'a> Session<'a> {
             format!("{INSTRUCTIONS}\n{policy}\n{moment}")
         });
         let skipped = Arc::new(AtomicBool::new(false));
-        let dispatch = (self.omni.is_some()
-            || dialogue.is_some()
-            || (question.is_none() && self.agent.is_some()))
-        .then(|| Dispatch {
+        let dispatch = Some(Dispatch {
             generation: self.directive.generation,
             permit: permit.clone(),
             scene: if dialogue.is_none() {
-                self.scene.clone()
+                self.scene().cloned()
             } else {
                 None
             },
@@ -856,12 +921,12 @@ impl<'a> Session<'a> {
                 .frames
                 .iter()
                 .filter(|_| dialogue.is_none())
-                .map(|id| json!({"type":"item_reference","id":id}))
+                .map(|(id, _)| json!({"type":"item_reference","id":id}))
                 .collect();
             input.push(json!({"type":"message","role":"user","content":[{"type":"input_text","text":prompt.to_string()}]}));
             let mut response = json!({
                 "conversation":"none","input":input,"output_modalities":["text"],
-                "max_output_tokens":dialogue.map_or(512, Dialogue::max_tokens)
+                "max_output_tokens":dialogue.map_or(if question.is_none() { 256 } else { 512 }, Dialogue::max_tokens)
             });
             if let Some(instructions) = instructions {
                 response["instructions"] = Value::String(instructions);
@@ -906,7 +971,7 @@ impl<'a> Session<'a> {
             || (question.is_none() && self.last_cue == text);
         let text = (!quiet).then_some(text);
         let event = text.clone().map_or(Event::Quiet, Event::Final);
-        self.events.1.store(false, Ordering::Release);
+        self.events.delivered.store(false, Ordering::Release);
         self.delivery = Some(Delivery {
             generation,
             question,
@@ -999,8 +1064,20 @@ impl<'a> Session<'a> {
                     .is_some_and(|id| response["id"] == id)
                 {
                     let reply = self.active.take().unwrap();
+                    // A cancelled or suppressed turn may still incur usage.
+                    self.events.usage.record(&response["usage"]);
                     if reply.generation != self.directive.generation || !reply.permit.valid() {
                         self.job = None;
+                        return Ok(());
+                    }
+                    if reply.question.is_none()
+                        && response["status"] == "incomplete"
+                        && response["status_details"]["reason"] == "max_output_tokens"
+                    {
+                        // A truncated automatic cue must not be spoken, stored
+                        // or retried. Leave the session available for questions.
+                        self.job = None;
+                        self.publish(reply.generation, None, String::new(), reply.permit, false);
                         return Ok(());
                     }
                     ensure!(
@@ -1061,7 +1138,7 @@ mod tests {
 
     #[test]
     fn a_slow_reply_waits_for_delivery_and_interrupted_text_never_becomes_history() {
-        let events = Events::default();
+        let events = Arc::new(Events::default());
         let (tx, mut rx) = mpsc::channel(8);
         let mut session = Session::new(tx, &events);
         let (directive, _commands) = watch::channel(Directive::default());
@@ -1071,7 +1148,7 @@ mod tests {
             directive,
             _stop: stop,
         };
-        session.frames.push_back("view_1".into());
+        session.frames.push_back(("view_1".into(), Instant::now()));
         session.changed = true;
         session.publish(
             0,
@@ -1104,7 +1181,7 @@ mod tests {
 
     #[test]
     fn muted_queued_commentary_never_reaches_history_or_blocks_a_question() {
-        let events = Events::default();
+        let events = Arc::new(Events::default());
         let (tx, mut rx) = mpsc::channel(8);
         let mut session = Session::new(tx, &events);
         let (directive, _commands) = watch::channel(Directive::default());
@@ -1118,7 +1195,7 @@ mod tests {
         context.manage_automatic();
         context.set_automatic(true);
         let permit = AutomaticPermit::prepare(Some(&context)).unwrap();
-        session.frames.push_back("view_1".into());
+        session.frames.push_back(("view_1".into(), Instant::now()));
         session.publish(0, None, "刚刚被撤销".into(), permit, false);
         context.set_automatic(false);
         context.set_automatic(true);
@@ -1190,7 +1267,7 @@ mod tests {
         events.push(Some((0, permit.clone())), Event::Partial("临时字幕".into()));
         events.push(None, Event::Uploaded(5));
         session.publish(0, Some("嗯".into()), String::new(), permit.clone(), true);
-        let mut queue = events.0.lock().unwrap();
+        let mut queue = events.queue.lock().unwrap();
         assert!(matches!(queue.pop_front(), Some((_, Event::Uploaded(5)))));
         assert!(matches!(queue.pop_front(), Some((_, Event::Final(t))) if t.is_empty()));
         assert!(queue.is_empty());
@@ -1199,7 +1276,7 @@ mod tests {
         // A timed-out job doesn't have a completed player decision.
         session.publish(0, None, String::new(), permit.clone(), true);
         session.publish(0, None, "略".into(), permit, false);
-        let queue = events.0.lock().unwrap();
+        let queue = events.queue.lock().unwrap();
         assert_eq!(queue.len(), 2);
         assert!(queue.iter().all(|(_, event)| matches!(event, Event::Quiet)));
     }
@@ -1214,6 +1291,8 @@ mod tests {
                 seq: index as u64,
                 time: Instant::now(),
                 jpeg: vec![index as u8],
+                detail: true,
+                scene: None,
             };
             session.upload(image()).unwrap();
             let item = json_packet(rx.try_recv().unwrap());
@@ -1248,11 +1327,54 @@ mod tests {
             .receive(json!({"type":"response.done","response":{"id":"abc","status":"completed"}}))
             .unwrap();
         assert!(matches!(
-            events.0.lock().unwrap().pop_front(),
+            events.queue.lock().unwrap().pop_front(),
             Some((_, Event::Quiet))
         ));
         session.schedule().unwrap();
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn automatic_turns_bound_output_and_do_not_resend_long_player_exchanges() {
+        let events = Events::default();
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut session = Session::new(tx, &events);
+        session
+            .frames
+            .push_back(("stale".into(), Instant::now() - Duration::from_secs(21)));
+        session.frames.push_back(("view_1".into(), Instant::now()));
+        session.changed = true;
+        session.last_cue = "界".repeat(400);
+        session.last_exchange = Some(("旧问题".into(), "很长的回答".repeat(100)));
+        session.schedule().unwrap();
+        let deletion = json_packet(rx.try_recv().unwrap());
+        assert_eq!(
+            deletion,
+            json!({"type":"conversation.item.delete", "item_id":"stale"})
+        );
+        let body = json_packet(rx.try_recv().unwrap());
+        assert_eq!(body["response"]["max_output_tokens"], 256);
+        let prompt = body["response"]["input"][1]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert_eq!(prompt.matches('界').count(), 200);
+        assert!(!prompt.contains("旧问题"));
+        session
+            .receive(json!({"type":"response.created","response":{"id":"truncated"}}))
+            .unwrap();
+        let done = json!({"type":"response.done","response":{
+            "id":"truncated","status":"incomplete","status_details":{"reason":"max_output_tokens"},
+            "usage":{"total_tokens":797,"input_tokens":541,"output_tokens":256}
+        }});
+        session.receive(done.clone()).unwrap();
+        session.receive(done).unwrap();
+        assert_eq!(events.usage.totals(), (1, 797));
+        assert!(matches!(
+            events.queue.lock().unwrap().pop_front(),
+            Some((_, Event::Quiet))
+        ));
+        assert!(rx.try_recv().is_err());
+        assert!(session.active.is_none());
     }
 
     #[test]

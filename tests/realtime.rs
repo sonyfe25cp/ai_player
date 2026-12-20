@@ -135,6 +135,53 @@ async fn start() -> (Live, Socket, Arc<Mutex<Arc<VideoFrame>>>, Vec<u8>) {
 }
 
 #[tokio::test]
+async fn visual_question_upgrades_the_overview_and_references_only_the_detail() {
+    timeout(Duration::from_secs(8), async {
+        let context = SharedContext::new(TurnContext {
+            model: "demo".into(),
+            ..TurnContext::default()
+        });
+        context.manage_automatic();
+        let (live, mut ws, frames) = connect_with(Some(context.clone())).await;
+        *frames.lock().unwrap() = Arc::new(VideoFrame {
+            seq: 42,
+            time: Instant::now(),
+            preview: RgbaImage::from_pixel(960, 540, Rgba([45, 66, 10, 255])),
+        });
+        emit(&mut ws, json!({"type":"session.updated"})).await;
+        let overview = receive(&mut ws).await;
+        assert_eq!(overview["item"]["content"][1]["detail"], "low");
+        assert_eq!(
+            image::load_from_memory(&image_bytes(&overview))
+                .unwrap()
+                .width(),
+            768
+        );
+        live.ask("读一下任务列表".into()).unwrap();
+        let full = receive(&mut ws).await;
+        assert_eq!(full["item"]["content"][1]["detail"], "high");
+        assert_eq!(
+            image::load_from_memory(&image_bytes(&full))
+                .unwrap()
+                .width(),
+            960
+        );
+        let delete = receive(&mut ws).await;
+        assert_eq!(delete["type"], "conversation.item.delete");
+        assert_eq!(delete["item_id"], overview["item"]["id"]);
+        assert_ne!(delete["item_id"], full["item"]["id"]);
+        let request = receive(&mut ws).await;
+        let input = request["response"]["input"].as_array().unwrap();
+        assert_eq!(input.len(), 2);
+        assert_eq!(input[0]["id"], full["item"]["id"]);
+        assert_eq!(request["response"]["max_output_tokens"], 512);
+        assert_eq!(context.automatic_requests(), 0);
+    })
+    .await
+    .expect("question failed to refresh the overview");
+}
+
+#[tokio::test]
 async fn dialogue_uses_only_text_while_authorized_frames_and_normal_questions_continue() {
     timeout(Duration::from_secs(10), async {
         let normal = TurnContext {
@@ -327,6 +374,10 @@ async fn managed_updates_keep_streaming_and_revoke_only_unsolicited_inference() 
         complete(&mut ws, "automatic", "已撤销的自动解说").await;
         *frames.lock().unwrap() = frame(3, [0, 0, 255, 255]);
         image_bytes(&receive(&mut ws).await);
+        assert_eq!(
+            receive(&mut ws).await,
+            json!({"type":"conversation.item.delete","item_id":"view_1"})
+        );
         while let Some(event) = live.poll() {
             assert!(
                 matches!(event, Event::Ready | Event::Uploaded(_)),
