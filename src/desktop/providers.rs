@@ -1,9 +1,12 @@
 use super::{ACCENT, App, Event, MUTED, Settings, assistant, egui, save_settings};
 use anyhow::{Context, Result, ensure};
 use azeroth_companion::cc_switch::{self, Profile};
+use azeroth_companion::realtime::{self, Provider};
 use std::{path::PathBuf, sync::Arc, thread};
 
+mod bailian;
 mod capabilities;
+use bailian::Drafts;
 use capabilities::Check;
 
 pub(super) fn probe() -> Result<()> {
@@ -48,6 +51,10 @@ pub(super) struct Models {
     confirm_http: bool,
     realtime_model: String,
     custom_realtime: bool,
+    chat_provider: Provider,
+    chat_drafts: Drafts,
+    pub(super) provider: Provider,
+    stream_drafts: Drafts,
     image_check: Check,
     stream_check: Check,
 }
@@ -64,6 +71,10 @@ impl Models {
             confirm_http: false,
             realtime_model: String::new(),
             custom_realtime: false,
+            chat_provider: Provider::OpenAi,
+            chat_drafts: Drafts::default(),
+            provider: Provider::OpenAi,
+            stream_drafts: Drafts::default(),
             image_check: Check::Idle,
             stream_check: Check::Idle,
         };
@@ -94,9 +105,17 @@ impl Models {
         self.stream_check = Check::Idle;
     }
 
+    fn independent_probe(&self) -> bool {
+        self.provider.is_bailian()
+            || (self.source == Source::Manual && self.chat_provider.is_bailian())
+    }
+
     fn queue_checks(&mut self) {
         self.image_check = Check::Queued;
-        self.stream_check = Check::Queued;
+        // The independent Bailian probe costs money and is always opt-in.
+        if !self.independent_probe() {
+            self.stream_check = Check::Queued;
+        }
     }
 
     fn refresh(&mut self) {
@@ -169,6 +188,7 @@ impl App {
     // Do not copy CC Switch keys into editable text boxes or persisted settings.
     pub(super) fn model_settings(&self) -> Result<(Settings, bool)> {
         if self.models.source == Source::Manual {
+            self.models.chat_provider.validate_http(&self.settings)?;
             return Ok((self.settings.clone(), false));
         }
         let profile = self
@@ -284,9 +304,7 @@ impl App {
             }
             self.hybrid_controls(ui);
             if !self.has_model() {
-                if self.manual_models() {
-                    self.realtime_controls(ui);
-                }
+                self.realtime_controls(ui);
                 return;
             }
             ui.horizontal_wrapped(|ui| {
@@ -302,8 +320,8 @@ impl App {
                 };
                 self.models.stream_check.show(
                     ui,
-                    "视频流",
-                    &format!("{stream_model} · Realtime 连续帧"),
+                    if self.models.provider.is_bailian() { "百炼视频流" } else { "视频流" },
+                    &format!("{} · {stream_model} · 连续帧", self.models.provider.label()),
                 );
             });
             ui.horizontal_wrapped(|ui| {
@@ -314,13 +332,16 @@ impl App {
                 {
                     self.test_model(ui.ctx().clone());
                 }
-                let running =
-                    self.models.image_check.running() || self.models.stream_check.running();
+                let independent = self.models.independent_probe();
+                let running = self.models.image_check.running()
+                    || (!independent && self.models.stream_check.running());
                 if ui
-                    .add_enabled(!running, egui::Button::new("重新检测"))
-                    .on_hover_text(
-                        "分别检测图片和 Realtime 连续帧。只发送合成测试图，可能产生费用。",
-                    )
+                    .add_enabled(!running, egui::Button::new(if independent { "重新检测图片" } else { "重新检测" }))
+                    .on_hover_text(if independent {
+                        "向问答模型发送合成测试图，可能产生费用。实时视频流需单独检测。"
+                    } else {
+                        "分别检测图片和 Realtime 连续帧。只发送合成测试图，可能产生费用。"
+                    })
                     .clicked()
                 {
                     self.models.queue_checks();
@@ -347,10 +368,9 @@ impl App {
                 }
             });
             if self.models.bound.as_ref().is_some_and(|p| p.insecure) {
-                ui.colored_label(MUTED, "远程 HTTP 可附图问答，实时推流需 HTTPS。");
-            } else {
-                self.realtime_controls(ui);
+                ui.colored_label(MUTED, "远程 HTTP 网关仅可附图问答，不能复用到实时推流。");
             }
+            self.realtime_controls(ui);
         });
     }
 
@@ -428,7 +448,11 @@ impl App {
         }
         ui.colored_label(
             MUTED,
-            "接入后用合成图自动检测图片和视频流，可能计费。提问时是否附图由上方开关控制。",
+            if self.models.provider.is_bailian() {
+                "接入后用合成图自动检测图片问答，可能计费。百炼视频流需单独检测。"
+            } else {
+                "接入后用合成图自动检测图片和视频流，可能计费。提问时是否附图由上方开关控制。"
+            },
         );
         if ui
             .add_enabled(
@@ -457,9 +481,16 @@ impl App {
 
     fn finish_manual_edit(&mut self, focused: bool) {
         if matches!(self.models.image_check, Check::Editing) {
+            if self.models.chat_provider.is_bailian() {
+                self.models.image_check = Check::Idle;
+                return;
+            }
             let ready = !self.settings.model.trim().is_empty()
                 && assistant::endpoint(&self.settings.endpoint).is_ok();
-            if self.models.image_check.finish_edit(focused, ready) && !self.models.custom_realtime {
+            if self.models.image_check.finish_edit(focused, ready)
+                && !self.models.custom_realtime
+                && !self.models.provider.is_bailian()
+            {
                 self.models.stream_check = Check::Queued;
             }
         }
@@ -479,29 +510,60 @@ impl App {
     }
 
     fn manual_controls(&mut self, ui: &mut egui::Ui) {
-        ui.colored_label(
-            MUTED,
-            "Chat Completions 可填基础地址，Responses 请填完整的 /responses 路径。",
+        let switched = self.models.chat_drafts.picker(
+            ui,
+            false,
+            &mut self.models.chat_provider,
+            &mut self.settings,
         );
-        ui.colored_label(
-            MUTED,
-            "结束编辑后用合成图自动检测，可能计费。提问时是否附图由上方开关控制。",
-        );
-        let (changed, focused) = connection_fields(ui, &mut self.settings, false);
-        if changed {
+        let provider = self.models.chat_provider;
+        if provider.is_bailian() {
+            bailian::hints(ui, provider, false);
+            ui.colored_label(
+                MUTED,
+                "问答配置仅本次运行有效。填写后不会自动检测，实时解说需另选服务商并填写密钥。",
+            );
+        } else {
+            ui.colored_label(
+                MUTED,
+                "Chat Completions 可填基础地址，Responses 请填完整的 /responses 路径。",
+            );
+            ui.colored_label(
+                MUTED,
+                "结束编辑后用合成图自动检测，可能计费。提问时是否附图由上方开关控制。",
+            );
+        }
+        let (changed, focused) = ui
+            .push_id(("chat", provider.label()), |ui| {
+                connection_fields(ui, &mut self.settings, false)
+            })
+            .inner;
+        if provider.is_bailian()
+            && !self.settings.endpoint.trim().is_empty()
+            && !self.settings.model.trim().is_empty()
+            && !self.settings.key.trim().is_empty()
+            && let Err(error) = provider.validate_http(&self.settings)
+        {
+            ui.colored_label(ACCENT, error.to_string());
+        }
+        if switched || changed {
             self.stop_voice_input();
             self.companion.revoke_model();
             self.disable_control("模型设置已变化，请重新授权游戏操作。");
             self.history.clear();
             self.frozen = None;
             self.texture = None;
-            self.models.image_check = Check::Editing;
-            if !self.models.custom_realtime {
+            self.models.image_check = if switched || provider.is_bailian() {
+                Check::Idle
+            } else {
+                Check::Editing
+            };
+            if !self.models.custom_realtime && !self.models.provider.is_bailian() {
                 self.models.stream_check = Check::Idle;
             }
         }
         self.finish_manual_edit(focused);
-        if ui.button("保存地址和模型").clicked() {
+        if !provider.is_bailian() && ui.button("保存地址和模型").clicked() {
             self.notice = match save_settings(&self.settings) {
                 Ok(()) => "地址和模型已保存，密钥不落盘。".into(),
                 Err(error) => error.to_string(),
@@ -510,58 +572,26 @@ impl App {
     }
 
     fn realtime_controls(&mut self, ui: &mut egui::Ui) {
-        ui.collapsing("全双工视频解说  /  Realtime", |ui| {
-            if self.manual_models()
-                && self.has_model()
-                && ui
-                    .checkbox(&mut self.models.custom_realtime, "单独填写实时地址和密钥")
-                    .changed()
-            {
-                self.models.stream_check = Check::Queued;
+        let insecure = self.models.bound.as_ref().is_some_and(|p| p.insecure);
+        let heading = if insecure {
+            "独立实时解说  /  Realtime"
+        } else {
+            "全双工视频解说  /  Realtime"
+        };
+        ui.collapsing(heading, |ui| {
+            if self.models.stream_drafts.picker(ui, true, &mut self.models.provider, &mut self.watch.settings) {
+                self.models.stream_check = Check::Idle;
             }
-            if self.separate_stream() {
-                ui.label("独立的实时连接。结束编辑后用合成图检测，可能计费。");
-                let config = &mut self.watch.settings;
-                let (changed, focused) = connection_fields(ui, config, true);
-                if changed {
-                    self.models.stream_check = Check::Editing;
-                }
-                self.models.stream_check.finish_edit(
-                    focused,
-                    !config.endpoint.trim().is_empty() && !config.model.trim().is_empty(),
-                );
-                if !self.has_model() {
-                    self.models
-                        .stream_check
-                        .show(ui, "视频流", "Realtime 连续帧");
-                    if ui
-                        .add_enabled(
-                            !self.models.stream_check.running(),
-                            egui::Button::new("检测视频流"),
-                        )
-                        .clicked()
-                    {
-                        self.models.stream_check = Check::Queued;
-                    }
-                }
+            let provider = self.models.provider;
+            let ready = if provider.is_bailian() {
+                ui.push_id(("realtime", provider.label()), |ui| self.bailian_controls(ui)).inner
+            } else if self.manual_models() || (self.cc_bound() && !insecure) {
+                self.openai_controls(ui);
+                true
             } else {
-                ui.label("使用同一网关和密钥，实时模型留空时沿用问答模型。");
-                if let Some(endpoint) = cc_switch::realtime_endpoint(self.vision_destination().1) {
-                    ui.colored_label(ACCENT, endpoint);
-                }
-                let hint = self.vision_destination().0.to_owned();
-                let model = ui.add(
-                    egui::TextEdit::singleline(&mut self.models.realtime_model)
-                        .desired_width(265.0)
-                        .hint_text(hint),
-                );
-                if model.changed() {
-                    self.models.stream_check = Check::Editing;
-                }
-                self.models
-                    .stream_check
-                    .finish_edit(model.has_focus(), true);
-            }
+                ui.colored_label(MUTED, "OpenAI 实时连接请先接入安全网关或选「手动填写」。也可在上方选择百炼，单独使用实时解说。");
+                return;
+            };
             ui.colored_label(
                 ACCENT,
                 "将持续发送完整窗口，含聊天、角色名等。最多约每秒 1 帧，可能持续计费。",
@@ -571,7 +601,7 @@ impl App {
             }
             if ui
                 .add_enabled(
-                    self.watch.has_picture(),
+                    ready && self.watch.has_picture(),
                     egui::Button::new("同意并开始实时推流"),
                 )
                 .clicked()
@@ -583,6 +613,61 @@ impl App {
             }
         });
     }
+
+    fn openai_controls(&mut self, ui: &mut egui::Ui) {
+        if self.manual_models()
+            && self.has_model()
+            && !self.models.chat_provider.is_bailian()
+            && ui
+                .checkbox(&mut self.models.custom_realtime, "单独填写实时地址和密钥")
+                .changed()
+        {
+            self.models.stream_check = Check::Queued;
+        }
+        if self.separate_stream() {
+            ui.label("独立的实时连接。结束编辑后用合成图检测，可能计费。");
+            let config = &mut self.watch.settings;
+            let (changed, focused) = connection_fields(ui, config, true);
+            if changed {
+                self.models.stream_check = Check::Editing;
+            }
+            self.models.stream_check.finish_edit(
+                focused,
+                !config.endpoint.trim().is_empty() && !config.model.trim().is_empty(),
+            );
+            if !self.has_model() || self.models.independent_probe() {
+                self.models
+                    .stream_check
+                    .show(ui, "视频流", "Realtime 连续帧");
+                if ui
+                    .add_enabled(
+                        !self.models.stream_check.running(),
+                        egui::Button::new("检测视频流"),
+                    )
+                    .clicked()
+                {
+                    self.models.stream_check = Check::Queued;
+                }
+            }
+        } else {
+            ui.label("使用同一网关和密钥，实时模型留空时沿用问答模型。");
+            if let Some(endpoint) = cc_switch::realtime_endpoint(self.vision_destination().1) {
+                ui.colored_label(ACCENT, endpoint);
+            }
+            let hint = self.vision_destination().0.to_owned();
+            let model = ui.add(
+                egui::TextEdit::singleline(&mut self.models.realtime_model)
+                    .desired_width(265.0)
+                    .hint_text(hint),
+            );
+            if model.changed() {
+                self.models.stream_check = Check::Editing;
+            }
+            self.models
+                .stream_check
+                .finish_edit(model.has_focus(), true);
+        }
+    }
 }
 
 // Commit edits only when leaving the group. Never probe a partially typed key.
@@ -592,9 +677,9 @@ fn connection_fields(ui: &mut egui::Ui, config: &mut Settings, realtime: bool) -
             .desired_width(f32::INFINITY)
             .margin(egui::Margin::symmetric(10, 8))
             .hint_text(if realtime {
-                "wss://主机/v1/realtime"
+                "endpoint · wss://主机/实时路径"
             } else {
-                "接口地址，例如 https://host/v1"
+                "endpoint · https://主机/接口路径"
             }),
     );
     if endpoint.changed() {
@@ -605,9 +690,9 @@ fn connection_fields(ui: &mut egui::Ui, config: &mut Settings, realtime: bool) -
             .desired_width(f32::INFINITY)
             .margin(egui::Margin::symmetric(10, 8))
             .hint_text(if realtime {
-                "实时模型名"
+                "model_name · 实时模型名"
             } else {
-                "模型名称"
+                "model_name · 问答模型名"
             }),
     );
     let key = ui.add(
@@ -615,7 +700,7 @@ fn connection_fields(ui: &mut egui::Ui, config: &mut Settings, realtime: bool) -
             .password(true)
             .desired_width(f32::INFINITY)
             .margin(egui::Margin::symmetric(10, 8))
-            .hint_text("API Key（仅本次运行）"),
+            .hint_text("api_key · 密钥仅本次运行有效"),
     );
     (
         endpoint.changed() || model.changed() || key.changed(),
@@ -633,7 +718,7 @@ mod tests {
     fn draw(app: &mut App, ctx: &Context, events: Vec<egui::Event>) -> HashMap<String, Pos2> {
         let output = ctx.run(
             RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(332., 800.))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(332., 1600.))),
                 events,
                 ..Default::default()
             },
@@ -673,6 +758,90 @@ mod tests {
                 ],
             );
         }
+    }
+
+    #[test]
+    fn standalone_bailian_picker_separates_billing_routes_and_never_auto_probes() -> Result<()> {
+        let mut app = App::new();
+        app.models = Models::new(false);
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        click(&mut app, &ctx, "全双工视频解说  /  Realtime");
+        assert!(!app.has_model());
+        assert_eq!(app.models.provider, Provider::OpenAi);
+        click(&mut app, &ctx, "OpenAI Realtime");
+        click(&mut app, &ctx, "百炼 Token Plan");
+        assert_eq!(app.models.provider, Provider::BailianTokenPlan);
+        assert!(app.watch.settings.endpoint.is_empty() && app.watch.settings.key.is_empty());
+        assert!(app.watch.settings.model.is_empty() && app.stream_settings().is_err());
+        app.watch.settings = Settings {
+            endpoint: Provider::BailianTokenPlan.endpoint_hint().into(),
+            model: "custom-realtime".into(),
+            key: "sk-sp-hidden-test-key".into(),
+        };
+        let labels = draw(&mut app, &ctx, vec![]);
+        assert!(labels.contains_key("检测百炼视频流"));
+        app.finish_hidden_model_edits();
+        assert!(matches!(app.models.stream_check, Check::Idle));
+        assert_eq!(app.stream_settings()?.model, "custom-realtime");
+        click(&mut app, &ctx, "检测百炼视频流");
+        assert!(matches!(app.models.stream_check, Check::Queued));
+        // Never poll the queue. A provider change must invalidate it.
+        click(&mut app, &ctx, "百炼 Token Plan");
+        click(&mut app, &ctx, "百炼按量计费");
+        assert_eq!(app.models.provider, Provider::BailianPayAsYouGo);
+        assert!(matches!(app.models.stream_check, Check::Idle));
+        assert!(app.watch.settings.endpoint.is_empty() && app.watch.settings.key.is_empty());
+        assert!(app.watch.settings.model.is_empty());
+        app.watch.settings.endpoint = "wss://example.invalid/realtime".into();
+        app.watch.settings.key = "sk-hidden-test-key".into();
+        app.watch.settings.model = "another-model".into();
+        assert_eq!(app.stream_settings()?.model, "another-model");
+        click(&mut app, &ctx, "百炼按量计费");
+        click(&mut app, &ctx, "百炼 Token Plan");
+        assert_eq!(app.watch.settings.model, "custom-realtime");
+        assert!(app.watch.settings.key.is_empty());
+        assert!(app.watch.live.is_none() && !app.watch.bailian());
+        Ok(())
+    }
+
+    #[test]
+    fn manual_bailian_chat_never_supplies_a_realtime_key() -> Result<()> {
+        let mut app = App::new();
+        app.models = Models::new(true);
+        app.settings = Settings {
+            endpoint: "https://example.invalid/v1".into(),
+            model: "chat".into(),
+            key: "hidden-test-key".into(),
+        };
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        click(&mut app, &ctx, "OpenAI 兼容");
+        click(&mut app, &ctx, "百炼按量计费");
+        assert!(app.settings.endpoint.is_empty() && app.settings.key.is_empty());
+        app.settings = Settings {
+            endpoint: "https://dashscope.aliyuncs.com/compatible-mode/v1".into(),
+            model: "qwen3.8-plus".into(),
+            key: "sk-hidden-test-key".into(),
+        };
+        app.finish_hidden_model_edits();
+        let labels = draw(&mut app, &ctx, vec![]);
+        assert!(labels.contains_key("重新检测图片") && !labels.contains_key("保存地址和模型"));
+        assert!(!app.models.image_check.running() && !app.models.stream_check.running());
+        assert_eq!(app.model_settings()?.0.key, "sk-hidden-test-key");
+        assert!(app.stream_settings()?.key.is_empty());
+        assert_eq!(
+            app.stream_settings()?.endpoint,
+            "wss://api.openai.com/v1/realtime"
+        );
+        app.settings.key = "sk-sp-hidden-test-key".into();
+        assert!(app.model_settings().is_err());
+        click(&mut app, &ctx, "百炼按量计费");
+        click(&mut app, &ctx, "OpenAI 兼容");
+        assert_eq!(app.settings.model, "chat");
+        assert!(app.settings.key.is_empty());
+        assert!(!app.models.image_check.running() && !app.models.stream_check.running());
+        Ok(())
     }
 
     #[test]
@@ -735,6 +904,17 @@ mod tests {
         click(&mut app, &ctx, consent);
         click(&mut app, &ctx, "一键接入");
         assert!(app.cc_bound());
+        app.models.provider = Provider::BailianPayAsYouGo;
+        app.watch.settings = Settings {
+            endpoint: "wss://example.invalid/independent".into(),
+            model: "independent-realtime".into(),
+            key: "sk-hidden-test-key".into(),
+        };
+        app.models.stream_check = Check::Idle;
+        app.models.queue_checks();
+        assert!(app.models.image_check.running() && !app.models.stream_check.running());
+        assert_eq!(app.stream_settings()?.key, "sk-hidden-test-key");
+        assert_eq!(app.model_settings()?.0.key, "hidden-test-key");
         click(&mut app, &ctx, "仅本地");
         assert!(!app.has_model() && !app.models.confirm_http && app.models.bound.is_none());
         std::fs::remove_file(file)?;

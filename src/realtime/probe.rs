@@ -1,5 +1,4 @@
-//! Exercise the same session, image item, item reference and reply protocol as
-//! Live, but without access to the capture feed, history or microphone.
+//! Exercise the selected live transport with synthetic frames only.
 use super::*;
 use crate::assistant::vision_probe::{
     PROMPT as COLORS, challenge, matches, rejects_images, unsupported,
@@ -21,13 +20,17 @@ fn challenges() -> Result<[Challenge; 2]> {
 
 /// Blocking entry point for a dedicated worker. Only synthetic JPEGs are sent.
 pub fn probe_frames(settings: &Settings) -> Result<()> {
-    let request = request(settings)?;
+    probe_frames_with_provider(Provider::OpenAi, settings)
+}
+
+pub fn probe_frames_with_provider(provider: Provider, settings: &Settings) -> Result<()> {
+    let request = provider.request(settings)?;
     let frames = challenges()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     let result = runtime.block_on(async {
-        timeout(PROBE_TIMEOUT, verify(request, frames))
+        timeout(PROBE_TIMEOUT, verify(provider, request, frames))
             .await
             .context("实时看图测试超时")?
     });
@@ -58,22 +61,35 @@ fn rejects_realtime(error: &Value) -> bool {
     .any(|phrase| text.contains(phrase))
 }
 
-async fn verify(request: Request<()>, [first, second]: [Challenge; 2]) -> Result<()> {
+async fn verify(
+    provider: Provider,
+    request: Request<()>,
+    [first, second]: [Challenge; 2],
+) -> Result<()> {
     let mut socket = open_socket(request).await?;
     let expected = format!("{}{}", first.1, second.1);
     let mut frames = [first.0, second.0];
     let events = Events::default();
     let (tx, mut rx) = mpsc::channel(8);
     let mut session = Session::new(tx, &events);
-    session.configure(&format!(
+    let instructions = format!(
         "你在做两帧图片识别测试。每张{COLORS}按图片顺序连续写出两组字母，合计十二个大写字母。只输出答案，缺图请回复 NONE。"
-    ))?;
+    );
+    if provider.is_bailian() {
+        session.omni = Some(bailian::Omni::new(provider, &instructions));
+    } else {
+        session.configure(&instructions)?;
+    }
     loop {
         while let Ok(packet) = rx.try_recv() {
+            let first_image = provider.is_bailian() && matches!(packet.frame, Some((1, _)));
             timeout(Duration::from_secs(3), socket.send(packet.message))
                 .await
                 .context("实时测试上行超时")?
                 .map_err(|_| anyhow::anyhow!("实时测试写入失败"))?;
+            if first_image {
+                tokio::time::sleep(FRAME_PERIOD).await;
+            }
         }
         let data: Value = match socket.next().await {
             Some(Ok(Message::Text(text))) => {
@@ -211,6 +227,62 @@ mod tests {
         let wrong_order = round_trip(true).await.unwrap_err();
         assert!(!is_unsupported(&wrong_order));
         assert!(wrong_order.to_string().contains("未按顺序"));
+    }
+
+    #[tokio::test]
+    async fn token_plan_probe_checks_order_and_never_sends_the_answer() {
+        for reverse in [false, true] {
+            let (listener, settings) = gateway().await;
+            let client = tokio::task::spawn_blocking(move || {
+                probe_frames_with_provider(Provider::BailianTokenPlan, &settings)
+            });
+            let server = async {
+                let mut ws = accept_async(listener.accept().await.unwrap().0)
+                    .await
+                    .unwrap();
+                send(&mut ws, json!({"type":"session.created"})).await;
+                let setup = read(&mut ws).await;
+                assert_eq!(setup["type"], "session.update");
+                assert!(!setup.to_string().contains("溪灯"));
+                send(
+                    &mut ws,
+                    json!({"type":"session.updated","session":setup["session"]}),
+                )
+                .await;
+                let mut answers = vec![];
+                for _ in 0..2 {
+                    assert_eq!(read(&mut ws).await["type"], "input_audio_buffer.append");
+                    let image = read(&mut ws).await;
+                    let bytes = STANDARD.decode(image["image"].as_str().unwrap()).unwrap();
+                    answers.push(read_challenge(&bytes));
+                }
+                assert_eq!(read(&mut ws).await["type"], "input_audio_buffer.commit");
+                send(&mut ws, json!({"type":"input_audio_buffer.committed"})).await;
+                let create = read(&mut ws).await;
+                assert_eq!(create["type"], "response.create");
+                assert!(!create.to_string().contains(&answers.join("")));
+                if reverse {
+                    answers.reverse();
+                }
+                send(
+                    &mut ws,
+                    json!({"type":"response.created","response":{"id":"test"}}),
+                )
+                .await;
+                send(&mut ws, json!({"type":"response.text.done","response_id":"test","text":answers.join("")})).await;
+                send(
+                    &mut ws,
+                    json!({"type":"response.done","response":{"id":"test","status":"completed"}}),
+                )
+                .await;
+            };
+            let (result, _) = timeout(Duration::from_secs(8), async {
+                tokio::join!(client, server)
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.unwrap().is_ok(), !reverse);
+        }
     }
 
     #[tokio::test]

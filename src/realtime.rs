@@ -1,4 +1,4 @@
-//! Full-duplex window frames and text over an OpenAI Realtime WebSocket.
+//! Full-duplex window frames and text over OpenAI Realtime or Bailian Omni.
 //! The GUI owns the handle. A dropped handle cancels even the connection handshake.
 use crate::{
     assistant::Settings,
@@ -31,9 +31,12 @@ use tokio_tungstenite::{
     },
 };
 
+mod bailian;
 mod probe;
+mod provider;
 mod reflection;
-pub use probe::probe_frames;
+pub use probe::{probe_frames, probe_frames_with_provider};
+pub use provider::{BAILIAN_MODEL, Provider, validate};
 pub use reflection::{reflect, smalltalk};
 
 pub struct VideoFrame {
@@ -133,7 +136,7 @@ impl Live {
         settings: &Settings,
         source: impl Fn() -> Option<Arc<VideoFrame>> + Send + 'static,
     ) -> Result<Self> {
-        Self::open(settings, source, None)
+        Self::open(Provider::OpenAi, settings, source, None)
     }
 
     pub fn start_with_agent(
@@ -141,15 +144,26 @@ impl Live {
         source: impl Fn() -> Option<Arc<VideoFrame>> + Send + 'static,
         context: SharedContext,
     ) -> Result<Self> {
-        Self::open(settings, source, Some(context))
+        Self::start_with_provider(Provider::OpenAi, settings, source, context)
+    }
+
+    pub fn start_with_provider(
+        provider: Provider,
+        settings: &Settings,
+        source: impl Fn() -> Option<Arc<VideoFrame>> + Send + 'static,
+        context: SharedContext,
+    ) -> Result<Self> {
+        Self::open(provider, settings, source, Some(context))
     }
 
     fn open(
+        provider: Provider,
         settings: &Settings,
         source: impl Fn() -> Option<Arc<VideoFrame>> + Send + 'static,
         agent: Option<SharedContext>,
     ) -> Result<Self> {
-        let request = request(settings)?;
+        validate(provider, settings)?;
+        let settings = settings.clone();
         let events = Events::default();
         let output = events.clone();
         let (directive, commands) = watch::channel(Directive::default());
@@ -165,7 +179,7 @@ impl Live {
                         tokio::select! {
                             biased;
                             _ = stopped => Ok(()),
-                            result = connect(request, source, commands, &output, agent) => result,
+                            result = connect(provider, &settings, source, commands, &output, agent) => result,
                         }
                     })
                 };
@@ -286,17 +300,42 @@ async fn open_socket(request: Request<()>) -> Result<Socket> {
 }
 
 async fn connect(
-    request: Request<()>,
+    provider: Provider,
+    settings: &Settings,
     source: impl Fn() -> Option<Arc<VideoFrame>>,
-    commands: watch::Receiver<Directive>,
+    mut commands: watch::Receiver<Directive>,
     events: &Events,
     agent: Option<SharedContext>,
 ) -> Result<()> {
-    let socket = open_socket(request).await?;
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut session = Session::new(tx, events);
+    session.agent = agent;
+    if provider.is_bailian() {
+        session.omni = Some(bailian::Omni::new(provider, INSTRUCTIONS));
+    }
+    loop {
+        let socket = open_socket(provider.request(settings)?).await?;
+        session.start = Instant::now();
+        run_socket(socket, &source, &mut commands, &mut session, &mut rx).await?;
+        // A completed, bounded Bailian window starts a clean media buffer.
+        // No retry on a network/authorization error, and no replay of frames.
+        if !session.renew_omni() {
+            return Ok(());
+        }
+    }
+}
+
+async fn run_socket(
+    socket: Socket,
+    source: &impl Fn() -> Option<Arc<VideoFrame>>,
+    commands: &mut watch::Receiver<Directive>,
+    session: &mut Session<'_>,
+    rx: &mut mpsc::Receiver<Packet>,
+) -> Result<()> {
     let (mut sink, stream) = socket.split();
     // The reader remains pollable even during a slow socket write. Fail closed
     // instead of building up old frames if the network cannot keep up.
-    let (tx, mut rx) = mpsc::channel::<Packet>(8);
+    let events = session.events;
     let writer_commands = commands.clone();
     let writer = async {
         while let Some(Packet {
@@ -311,11 +350,15 @@ async fn connect(
                     "窗口无新画面，实时连接已停止"
                 );
             }
-            if let Some(dispatch) = dispatch
-                && !dispatch.start(writer_commands.borrow().generation)
-            {
-                continue;
+            if let Some(dispatch) = dispatch {
+                if source().is_none_or(|f| f.time.elapsed() > MAX_AGE) {
+                    bail!("窗口无新画面，实时连接已停止");
+                }
+                if !dispatch.start(writer_commands.borrow().generation) {
+                    continue;
+                }
             }
+            let close = message.is_close();
             timeout(Duration::from_secs(3), sink.send(message))
                 .await
                 .context("实时模型上行超时")?
@@ -323,14 +366,22 @@ async fn connect(
             if let Some((count, _)) = frame {
                 events.push(None, Event::Uploaded(count));
             }
+            if close {
+                break;
+            }
         }
         Ok(())
     };
-    let mut session = Session::new(tx, events);
-    session.agent = agent;
+    tokio::pin!(writer);
     tokio::select! {
-        result = writer => result,
-        result = session.drive(stream, &source, commands) => result,
+        result = &mut writer => result,
+        result = session.drive(stream, source, commands) => {
+            result?;
+            // Finish all queued frame writes before rotating the media window.
+            session.tx.try_send(Packet { message: Message::Close(None), frame: None, dispatch: None })
+                .map_err(|_| anyhow::anyhow!("实时连接拥堵，已停止推流"))?;
+            writer.await
+        },
     }
 }
 
@@ -465,6 +516,7 @@ struct Delivery {
 }
 
 struct Session<'a> {
+    omni: Option<bailian::Omni>,
     tx: mpsc::Sender<Packet>,
     events: &'a Events,
     start: Instant,
@@ -487,6 +539,7 @@ struct Session<'a> {
 impl<'a> Session<'a> {
     fn new(tx: mpsc::Sender<Packet>, events: &'a Events) -> Self {
         Self {
+            omni: None,
             tx,
             events,
             start: Instant::now(),
@@ -540,9 +593,11 @@ impl<'a> Session<'a> {
         &mut self,
         mut stream: impl futures_util::Stream<Item = Result<Message, Error>> + Unpin,
         source: impl Fn() -> Option<Arc<VideoFrame>>,
-        mut commands: watch::Receiver<Directive>,
+        commands: &mut watch::Receiver<Directive>,
     ) -> Result<()> {
-        self.configure(INSTRUCTIONS)?;
+        if self.omni.is_none() {
+            self.configure(INSTRUCTIONS)?;
+        }
         let mut tick = interval(Duration::from_millis(100));
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut sample_at = Instant::now();
@@ -599,7 +654,10 @@ impl<'a> Session<'a> {
                     if encoding.is_none() && Instant::now() >= sample_at && sampled != Some(frame.seq) {
                         sampled = Some(frame.seq);
                         sample_at = Instant::now() + FRAME_PERIOD;
-                        encoding = Some(tokio::task::spawn_blocking(move || encode(frame)));
+                        let omni = self.omni.is_some();
+                        encoding = Some(tokio::task::spawn_blocking(move || {
+                            if omni { bailian::encode_frame(frame) } else { encode(frame) }
+                        }));
                     }
                 }
                 result = async { encoding.as_mut().unwrap().await }, if encoding.is_some() => {
@@ -613,10 +671,16 @@ impl<'a> Session<'a> {
                 }
             }
             self.schedule()?;
+            if self.omni_window_complete() {
+                return Ok(());
+            }
         }
     }
 
     fn upload(&mut self, frame: Encoded) -> Result<()> {
+        if self.omni.is_some() {
+            return self.upload_omni(frame);
+        }
         if frame.jpeg == self.last_jpeg {
             return Ok(());
         }
@@ -677,8 +741,19 @@ impl<'a> Session<'a> {
                 && let Some(id) = reply.id.clone()
             {
                 reply.cancelling = true;
-                self.send(json!({"type":"response.cancel","response_id":id}))?;
+                if self.omni.is_some() {
+                    self.send(json!({"type":"response.cancel"}))?;
+                } else {
+                    self.send(json!({"type":"response.cancel","response_id":id}))?;
+                }
             }
+            return Ok(());
+        }
+        if self.omni.is_some()
+            && (!self.ready
+                || self.frames.is_empty()
+                || (self.directive.question.is_none() && self.frames.len() < 2))
+        {
             return Ok(());
         }
         if self.job.is_some()
@@ -733,12 +808,6 @@ impl<'a> Session<'a> {
         }
         let question = self.directive.question.take();
         let dialogue = plan.as_ref().and_then(|p| p.dialogue);
-        let mut input: Vec<_> = self
-            .frames
-            .iter()
-            .filter(|_| dialogue.is_none())
-            .map(|id| json!({"type":"item_reference","id":id}))
-            .collect();
         let mut prompt = if dialogue.is_some() {
             json!({"本轮": question})
         } else {
@@ -764,35 +833,45 @@ impl<'a> Session<'a> {
             };
             format!("{INSTRUCTIONS}\n{policy}\n{moment}")
         });
-        input.push(json!({"type":"message","role":"user","content":[{"type":"input_text","text":prompt.to_string()}]}));
-        // Explicit references snapshot the current window for this reply. New
-        // frames can continue arriving without growing a transcript of answers.
-        let mut response = json!({
-            "conversation":"none","input":input,"output_modalities":["text"],
-            "max_output_tokens":dialogue.map_or(512, Dialogue::max_tokens)
-        });
-        if let Some(instructions) = instructions {
-            response["instructions"] = Value::String(instructions);
-        }
         let skipped = Arc::new(AtomicBool::new(false));
-        let dispatch =
-            (dialogue.is_some() || (question.is_none() && self.agent.is_some())).then(|| {
-                Dispatch {
-                    generation: self.directive.generation,
-                    permit: permit.clone(),
-                    scene: if dialogue.is_none() {
-                        self.scene.clone()
-                    } else {
-                        None
-                    },
-                    skipped: skipped.clone(),
-                }
+        let dispatch = (self.omni.is_some()
+            || dialogue.is_some()
+            || (question.is_none() && self.agent.is_some()))
+        .then(|| Dispatch {
+            generation: self.directive.generation,
+            permit: permit.clone(),
+            scene: if dialogue.is_none() {
+                self.scene.clone()
+            } else {
+                None
+            },
+            skipped: skipped.clone(),
+        });
+        if self.omni.is_some() {
+            ensure!(dialogue.is_none(), "百炼实时暂不支持隔离的纯文字闲聊");
+            self.commit_omni(instructions, &prompt, dispatch)?;
+        } else {
+            // Explicit references snapshot the current window for this reply.
+            let mut input: Vec<_> = self
+                .frames
+                .iter()
+                .filter(|_| dialogue.is_none())
+                .map(|id| json!({"type":"item_reference","id":id}))
+                .collect();
+            input.push(json!({"type":"message","role":"user","content":[{"type":"input_text","text":prompt.to_string()}]}));
+            let mut response = json!({
+                "conversation":"none","input":input,"output_modalities":["text"],
+                "max_output_tokens":dialogue.map_or(512, Dialogue::max_tokens)
             });
-        self.enqueue_with_dispatch(
-            json!({"type":"response.create","response":response}),
-            None,
-            dispatch,
-        )?;
+            if let Some(instructions) = instructions {
+                response["instructions"] = Value::String(instructions);
+            }
+            self.enqueue_with_dispatch(
+                json!({"type":"response.create","response":response}),
+                None,
+                dispatch,
+            )?;
+        }
         self.active = Some(Reply {
             id: None,
             generation: self.directive.generation,
@@ -839,11 +918,16 @@ impl<'a> Session<'a> {
         self.events.push(Some((generation, permit)), event);
     }
 
-    fn receive(&mut self, data: Value) -> Result<()> {
+    fn receive(&mut self, mut data: Value) -> Result<()> {
+        if self.omni.is_some() && self.receive_omni(&mut data)? {
+            return Ok(());
+        }
         match data["type"].as_str().unwrap_or_default() {
             "session.updated" if !self.ready => {
                 self.ready = true;
-                self.events.push(None, Event::Ready);
+                if self.uploaded == 0 {
+                    self.events.push(None, Event::Ready);
+                }
             }
             "error" => match data["error"]["code"].as_str().unwrap_or_default() {
                 "response_cancel_not_active" => {

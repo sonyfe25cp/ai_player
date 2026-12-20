@@ -1,7 +1,7 @@
 use super::{ACCENT, App, Mood, Options, Settings, Snapshot, egui, vitals::Vitals};
 use azeroth_companion::{
     coach::Coach,
-    realtime::{Event, Live, VideoFrame},
+    realtime::{Event, Live, Provider, VideoFrame},
     vision::Vision,
 };
 use std::time::{Duration, Instant};
@@ -49,6 +49,7 @@ pub(super) struct Watch {
     pub(super) settings: Settings,
     picture: Option<Picture>,
     pub live: Option<Connection>,
+    provider: Provider,
     destination: String,
     ready: bool,
     sent: u64,
@@ -72,6 +73,7 @@ impl Default for Watch {
             },
             picture: None,
             live: None,
+            provider: Provider::OpenAi,
             destination: String::new(),
             ready: false,
             sent: 0,
@@ -98,11 +100,17 @@ impl Watch {
         self.answering
     }
 
+    pub(super) fn bailian(&self) -> bool {
+        matches!(self.live, Some(Connection::Realtime(_))) && self.provider.is_bailian()
+    }
+
     pub fn status(&self) -> String {
         if self.timed() {
             format!("定时看图  ·  已提交 {} 帧", self.sent)
         } else if !self.ready {
             "正在连接实时模型…".into()
+        } else if self.bailian() {
+            format!("{}  ·  已发送 {} 帧", self.provider.label(), self.sent)
         } else {
             format!("实时推流中  ·  已发送 {} 帧", self.sent)
         }
@@ -127,7 +135,11 @@ impl Watch {
 
     pub(super) fn frame_info(&self) -> Option<String> {
         self.picture.as_ref().map(|p| {
-            format!("窗口帧 #{}  ·  距采集 {} ms", p.seq, p.time.elapsed().as_millis())
+            format!(
+                "窗口帧 #{}  ·  距采集 {} ms",
+                p.seq,
+                p.time.elapsed().as_millis()
+            )
         })
     }
 
@@ -200,7 +212,8 @@ impl App {
             Vision::start_with_agent(&settings, allow_http, source, shared.clone())
                 .map(Connection::Timed)
         } else {
-            Live::start_with_agent(&settings, source, shared.clone()).map(Connection::Realtime)
+            Live::start_with_provider(self.models.provider, &settings, source, shared.clone())
+                .map(Connection::Realtime)
         };
         match result {
             Ok(live) => {
@@ -212,6 +225,7 @@ impl App {
                 self.texture = None;
                 self.watch.last = None;
                 self.companion.live = Some(shared);
+                self.watch.provider = self.models.provider;
                 self.watch.live = Some(live);
                 self.notice = if timed {
                     "已开始观察，等场景稳定且有新变化再解说。"
@@ -264,6 +278,13 @@ impl App {
         let Some(live) = &self.watch.live else { return };
         let event = self.companion.event.is_some();
         let (binding, turn) = self.live_context(&question, voice);
+        if self.watch.bailian() && turn.dialogue.is_some() {
+            // Omni commits all buffered images. A private, text-only turn
+            // must not inherit them or be added to the visual conversation.
+            self.finish_question(false);
+            self.notice = "百炼推流期间仅支持画面问答。纯文字闲聊请先停止推流。".into();
+            return;
+        }
         if let Some(shared) = &self.companion.live {
             shared.set_automatic(false);
             shared.replace(turn);
@@ -438,6 +459,11 @@ impl App {
             ui.colored_label(ACCENT, &self.watch.destination);
             if self.watch.timed() {
                 ui.label("新场景自动对比每小时最多 12 次，提问和升级换图另计。");
+            } else if self.watch.bailian() {
+                ui.label(format!(
+                    "{} · 正在发送窗口帧和合成静音，视频历史可能重复计费。",
+                    self.watch.provider.label()
+                ));
             }
         }
     }

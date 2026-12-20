@@ -954,6 +954,12 @@ impl App {
             }
             return;
         }
+        // Keep the visual comparison gate above active. The separate text-only
+        // social session uses OpenAI events that Omni doesn't implement.
+        if self.watch.bailian() {
+            d.status = "百炼实时解说期间暂停自主闲聊";
+            return;
+        }
         if !d.enabled {
             return;
         }

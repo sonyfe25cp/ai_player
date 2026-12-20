@@ -72,7 +72,7 @@ impl Check {
 
     pub(super) fn show(&self, ui: &mut egui::Ui, name: &str, detail: &str) {
         let (label, hint) = match self {
-            Self::Idle => ("未检测", "填写配置后自动检测"),
+            Self::Idle => ("未检测", "当前配置尚未检测"),
             Self::Editing => ("待检测", "结束编辑后自动检测"),
             Self::Queued | Self::Running { .. } => ("检测中…", "正在核对合成色块图的识别结果"),
             Self::Verified => ("已验证", "已正确读出测试图"),
@@ -100,11 +100,18 @@ impl App {
     }
 
     pub(super) fn separate_stream(&self) -> bool {
-        self.manual_models() && (self.models.custom_realtime || !self.has_model())
+        self.models.provider.is_bailian()
+            || (self.manual_models()
+                && (self.models.custom_realtime
+                    || !self.has_model()
+                    || self.models.chat_provider.is_bailian()))
     }
 
     pub(super) fn stream_settings(&self) -> Result<Settings> {
         if self.separate_stream() {
+            if self.models.provider.is_bailian() {
+                realtime::validate(self.models.provider, &self.watch.settings)?;
+            }
             return Ok(self.watch.settings.clone());
         }
         let (mut settings, _) = self.model_settings()?;
@@ -131,11 +138,16 @@ impl App {
             };
         }
         if matches!(self.models.stream_check, Check::Queued) {
-            self.models.stream_check = if self.models.bound.as_ref().is_some_and(|p| p.insecure) {
+            let provider = self.models.provider;
+            self.models.stream_check = if !provider.is_bailian()
+                && self.models.bound.as_ref().is_some_and(|p| p.insecure)
+            {
                 Check::Unavailable
             } else {
                 match self.stream_settings() {
-                    Ok(settings) => Check::run(ctx, move |_| realtime::probe_frames(&settings)),
+                    Ok(settings) => Check::run(ctx, move |_| {
+                        realtime::probe_frames_with_provider(provider, &settings)
+                    }),
                     Err(e) => Check::Unknown(e.to_string()),
                 }
             };

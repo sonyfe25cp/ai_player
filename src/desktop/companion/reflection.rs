@@ -407,6 +407,12 @@ impl Companion {
 
 impl App {
     pub(in crate::desktop) fn poll_reflection(&mut self, ctx: &egui::Context) {
+        if self.watch.bailian() {
+            self.companion.discard_reflection();
+            // Drain a cancelled job from the previous model once it exits.
+            let _ = self.companion.reflection.poll();
+            return;
+        }
         let now = Instant::now();
         let r = &mut self.companion.reflection;
         r.starts
