@@ -2,7 +2,7 @@
 
 面向游戏的实时多模态陪伴与协作 Agent。Windows 原生 Rust 应用，使用游戏窗口画面、语音和明确授权的上下文帮助玩家理解当前场景。
 
-现有版本：**0.16**。M1 工程回归基线已通过，M2 正在开发，未发布新版本。[公开项目文档站](https://sonyfe25cp.github.io/ai_player/)。M2 第六批：Linux 302/302、95.10%；Windows 600/600、84.18%（8 真实环境用例未执行）；Pi 47/47、95.55%。纯文字隔离及定时图文声画关联已通过 CI；第七批 OpenAI 实时声画关联待 CI。实机游戏性能待验证。新功能、测试状态以 [CHANGELOG](CHANGELOG.md)、[路线图](docs/roadmap.md) 和 [质量报告](docs/quality.md) 为准。
+现有版本：**0.16**。M1、M2 工程回归基线已通过，M3 正在开发，未发布新版本。[公开项目文档站](https://sonyfe25cp.github.io/ai_player/)。M2 第七批：Linux 304/304、95.07%；Windows 602/602、84.19%（8 真实环境用例未执行）；Pi 47/47、95.55%。OpenAI 实时声画关联及纯文字隔离已通过 CI；百炼沿用当前帧策略。M3 首批版本化查询与来源待 CI。实机游戏性能待验证。新功能、测试状态以 [CHANGELOG](CHANGELOG.md)、[路线图](docs/roadmap.md) 和 [质量报告](docs/quality.md) 为准。
 
 ## 已有能力（0.16）
 
@@ -27,6 +27,7 @@ cargo run --locked --bin xideng-arena -- capture-provenance
 
 正式 Windows 打包见 `scripts/package.ps1`；构建与源码推送分离，未经验证的分支不可作为正式发布。
 
+- [游戏知识查询 API（M3 开发中）](docs/knowledge-api.md) · 版本、修订、来源与同名歧义。
 - [WoW Forever 场景与 CLI](games/wow-forever/README.md)
 - [迭代路线图](docs/roadmap.md) · [质量门槛](docs/quality.md) · [提交日志](docs/commit-log.md)
 - [GitHub Pages](https://sonyfe25cp.github.io/ai_player/) ([文档站源码](docs/index.html))：公开开发进度，不代表新版本已经发布。

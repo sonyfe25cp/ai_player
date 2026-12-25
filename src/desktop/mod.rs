@@ -894,19 +894,32 @@ impl App {
                 .take(3)
                 .map(|item| format!("{}：{}", item.name, item.hint))
                 .collect();
-            let references = azeroth_companion::knowledge::search(&layout.game, &question, 2);
+            let report = azeroth_companion::knowledge::scope(&layout.game).search(&question, 2);
+            let references = &report.matches;
             let binding = self.comment_binding();
             let notes = self.companion.notebook(&binding);
             let local = notes.local_reply(&question);
             let learn = local.is_some() || !references.is_empty();
+            let cite_references = local.is_none() && !references.is_empty();
             let answer = if let Some(remembered) = local {
                 remembered
             } else if !references.is_empty() {
-                references
-                    .iter()
-                    .map(|r| format!("{} · {}", r.name, r.hint))
-                    .collect::<Vec<_>>()
-                    .join("\n")
+                if report.status == azeroth_companion::knowledge::SearchStatus::Ambiguous {
+                    format!(
+                        "找到同名资料，请核对任务 ID 或详情。\n{}",
+                        references
+                            .iter()
+                            .map(|r| format!("{} · {}", r.name, r.id))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    )
+                } else {
+                    references
+                        .iter()
+                        .map(|r| format!("{} · {}", r.name, r.hint))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
             } else if let Some(recent) = self.watch.subtitle() {
                 format!("刚才的本地观察\n{recent}")
             } else if clues.is_empty() {
@@ -922,7 +935,17 @@ impl App {
                 self.companion.record(&binding, &question, &answer);
                 self.companion.remember(&answer);
             }
-            self.caption("溪灯 · 本地", answer.clone());
+            let mut caption = answer.clone();
+            if cite_references && let Some(info) = report.pack {
+                caption.push_str(&format!(
+                    "\n知识包声明：{} / {}",
+                    info.version, info.revision
+                ));
+                for item in references {
+                    caption.push_str(&format!("\n{}：{}", item.id, item.source));
+                }
+            }
+            self.caption("溪灯 · 本地", caption);
             self.say_answer(context, answer, voice_end);
             return;
         }

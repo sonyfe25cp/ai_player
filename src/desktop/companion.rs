@@ -187,13 +187,7 @@ impl Companion {
         self.games
             .iter()
             .find(|g| g.game == game)
-            .map(|g| {
-                if g.source == "https://wuxianwow.com/" {
-                    "资料参考 · 无限图鉴 wuxianwow.com、魔兽世界国服官网".into()
-                } else {
-                    format!("资料参考 · {}", g.source)
-                }
-            })
+            .map(|g| format!("知识包声明 · {} / {} · {}", g.version, g.revision, g.source))
             .unwrap_or_default()
     }
 
@@ -482,19 +476,33 @@ impl App {
         );
         let query = agent.search.trim();
         if !query.is_empty() {
-            let items = knowledge::search(&self.options.game, query, 4);
-            if items.is_empty() {
-                ui.colored_label(MUTED, "当前知识包里没有匹配的资料。");
+            let report = knowledge::scope(&self.options.game).search(query, 4);
+            match report.status {
+                knowledge::SearchStatus::Ambiguous => {
+                    ui.colored_label(MUTED, "发现同名资料，请核对 ID 或任务详情。");
+                }
+                knowledge::SearchStatus::Matched => {}
+                knowledge::SearchStatus::UnknownGame => {
+                    ui.colored_label(MUTED, "未载入此游戏的知识包。");
+                }
+                _ => {
+                    ui.colored_label(MUTED, "当前知识包里没有匹配的资料。");
+                }
             }
-            for item in items {
-                ui.hyperlink_to(format!("{}  ↗", item.name), item.source);
+            for item in report.matches {
+                ui.hyperlink_to(format!("{} · {}  ↗", item.name, item.id), item.source);
                 ui.label(item.hint);
             }
-            ui.label(
-                egui::RichText::new(agent.source(&self.options.game))
+            if let Some(info) = report.pack {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "知识包声明 · {} / {}",
+                        info.version, info.revision
+                    ))
                     .color(MUTED)
                     .size(12.),
-            );
+                );
+            }
         }
     }
 

@@ -9,7 +9,7 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
-    sync::{LazyLock, RwLock, RwLockReadGuard},
+    sync::{Arc, LazyLock, RwLock, RwLockReadGuard},
 };
 
 #[derive(Clone, Debug, Serialize)]
@@ -20,6 +20,106 @@ pub struct GameInfo {
     pub version: String,
     pub revision: String,
     pub source: String,
+}
+
+/// Knowledge matching never asserts that a pack is the installed game build.
+/// These are the pack's own declared edition and revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchStatus {
+    Matched,
+    Ambiguous,
+    NoMatch,
+    UnknownGame,
+    VersionMismatch,
+    RevisionMismatch,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SearchReport {
+    pub game: String,
+    pub expected_version: Option<String>,
+    pub expected_revision: Option<String>,
+    pub pack: Option<GameInfo>,
+    pub status: SearchStatus,
+    pub matches: Vec<Evidence>,
+}
+
+/// A turn keeps its own immutable pack reference. Reloading the registry
+/// cannot silently combine a different edition/revision with an old result.
+#[derive(Clone)]
+pub struct KnowledgeScope {
+    game: String,
+    pack: Option<Arc<Pack>>,
+}
+
+impl KnowledgeScope {
+    pub fn info(&self) -> Option<&GameInfo> {
+        self.pack.as_ref().map(|p| &p.info)
+    }
+
+    pub fn search(&self, query: &str, limit: usize) -> SearchReport {
+        self.search_expected(query, limit, None, None)
+    }
+
+    pub fn search_expected(
+        &self,
+        query: &str,
+        limit: usize,
+        expected_version: Option<&str>,
+        expected_revision: Option<&str>,
+    ) -> SearchReport {
+        let mut report = SearchReport {
+            game: self.game.clone(),
+            expected_version: expected_version.map(str::to_owned),
+            expected_revision: expected_revision.map(str::to_owned),
+            pack: self.info().cloned(),
+            status: SearchStatus::UnknownGame,
+            matches: Vec::new(),
+        };
+        let Some(pack) = self.pack.as_ref() else {
+            return report;
+        };
+        if expected_version.is_some_and(|v| v != pack.info.version) {
+            report.status = SearchStatus::VersionMismatch;
+            return report;
+        }
+        if expected_revision.is_some_and(|r| r != pack.info.revision) {
+            report.status = SearchStatus::RevisionMismatch;
+            return report;
+        }
+        if limit == 0 {
+            report.status = SearchStatus::NoMatch;
+            return report;
+        }
+        // Inspect the first two even with limit=1 so a same-name tie cannot
+        // masquerade as a uniquely identified quest or NPC. Explicit IDs win.
+        let mut matches = pack.search(query, limit.max(2));
+        let ambiguous = pack.record(query.trim()).is_none()
+            && matches.first().is_some_and(|first| {
+                let normalized = normalize(query);
+                let exact_alias_count = pack
+                    .records
+                    .iter()
+                    .filter(|r| r.labels.contains(&normalized))
+                    .take(2)
+                    .count();
+                exact_alias_count > 1
+                    || matches
+                        .get(1)
+                        .is_some_and(|second| normalize(&first.name) == normalize(&second.name))
+            });
+        report.status = if ambiguous {
+            SearchStatus::Ambiguous
+        } else if matches.is_empty() {
+            SearchStatus::NoMatch
+        } else {
+            SearchStatus::Matched
+        };
+        matches.truncate(limit.min(16));
+        report.matches = matches;
+        report
+    }
 }
 
 #[derive(Deserialize)]
@@ -325,10 +425,10 @@ impl Pack {
             }
         }
         ranked.sort_by_key(|(score, _)| Reverse(*score));
-        let mut unique = std::collections::HashSet::new();
+        // IDs are unique in a pack. Do not collapse different same-name
+        // entries merely because they share a source URL.
         ranked
             .into_iter()
-            .filter(|(_, item)| unique.insert((&item.evidence.name, &item.evidence.source)))
             .take(limit.min(16))
             .map(|(_, item)| {
                 let mut found = item.evidence.clone();
@@ -346,7 +446,7 @@ impl Pack {
 
 #[derive(Default)]
 struct Catalog {
-    packs: BTreeMap<String, Pack>,
+    packs: BTreeMap<String, Arc<Pack>>,
     diagnostics: Vec<String>,
 }
 
@@ -363,7 +463,7 @@ impl Catalog {
                 .expect("valid embedded game entries"),
         })
         .expect("valid embedded game pack");
-        catalog.packs.insert(GAME.into(), builtin);
+        catalog.packs.insert(GAME.into(), Arc::new(builtin));
         for dir in dirs {
             if let Err(error) = catalog.add_directory(&dir) {
                 catalog
@@ -387,7 +487,7 @@ impl Catalog {
             }
             match Pack::from_file(&path) {
                 Ok(pack) => {
-                    self.packs.insert(pack.info.game.clone(), pack);
+                    self.packs.insert(pack.info.game.clone(), Arc::new(pack));
                 }
                 Err(err) => self.diagnostics.push(format!("{}：{err}", path.display())),
             }
@@ -519,6 +619,14 @@ pub fn related_place(game: &str, text: &str, zone: &str) -> Option<String> {
         .collect::<Vec<_>>();
     matches.sort_by_key(|record| Reverse(record.evidence.name.len()));
     Some(matches.first()?.evidence.name.clone())
+}
+
+/// Capture the current catalog entry once for a full request/turn.
+pub fn scope(game: &str) -> KnowledgeScope {
+    KnowledgeScope {
+        game: game.to_owned(),
+        pack: catalog().packs.get(game).cloned(),
+    }
 }
 
 /// Return up to 16 ranked results. Unknown games never fall back to WoW.
@@ -733,6 +841,75 @@ mod tests {
         fs::remove_file(portable).unwrap();
         fs::remove_dir(user).unwrap();
         fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn scoped_search_never_mixes_editions_and_reports_same_name_ids() {
+        let mut doc = example();
+        let mut duplicate: Entry = serde_json::from_value(serde_json::json!({
+            "id":"quest:lantern-2", "kind":"quest", "name":"点亮灯塔",
+            "hint":"第二段只需要核对旧灯塔。", "source":"https://example.org/cloud-harbor/lantern"
+        }))
+        .unwrap();
+        duplicate.aliases.push("Lantern".into());
+        doc.entries.push(duplicate);
+        let mut catalog = Catalog::default();
+        let first = Arc::new(Pack::compile(doc).unwrap());
+        catalog.packs.insert("cloud-harbor".into(), first.clone());
+        let scope = KnowledgeScope {
+            game: "cloud-harbor".into(),
+            pack: Some(first),
+        };
+        let report =
+            scope.search_expected("点亮灯塔", 2, Some("demo-1.0"), Some("cloud-harbor-v1"));
+        assert_eq!(report.status, SearchStatus::Ambiguous);
+        assert_eq!(scope.search("点亮灯塔", 1).status, SearchStatus::Ambiguous);
+        assert_eq!(report.matches.len(), 2);
+        assert_ne!(report.matches[0].id, report.matches[1].id);
+        assert_eq!(report.matches[0].source, report.matches[1].source);
+        assert_eq!(
+            scope.search("quest:lantern-2", 1).status,
+            SearchStatus::Matched
+        );
+        assert_eq!(
+            scope.search("quest:lantern-2", 1).matches[0].id,
+            "quest:lantern-2"
+        );
+        assert_eq!(scope.search("赤脊山", 2).status, SearchStatus::NoMatch);
+        let mismatch = scope.search_expected("点亮灯塔", 2, Some("demo-2.0"), None);
+        assert_eq!(mismatch.status, SearchStatus::VersionMismatch);
+        assert!(mismatch.matches.is_empty());
+        assert_eq!(
+            scope
+                .search_expected("点亮灯塔", 2, None, Some("wrong-revision"))
+                .status,
+            SearchStatus::RevisionMismatch
+        );
+
+        let mut changed = example();
+        changed.version = "demo-2.0".into();
+        changed.revision = "cloud-harbor-v2".into();
+        changed.entries[2].hint = "新版本内容".into();
+        catalog.packs.insert(
+            "cloud-harbor".into(),
+            Arc::new(Pack::compile(changed).unwrap()),
+        );
+        let after = KnowledgeScope {
+            game: "cloud-harbor".into(),
+            pack: catalog.packs.get("cloud-harbor").cloned(),
+        };
+        assert_eq!(
+            after.search("点亮灯塔", 2).pack.unwrap().revision,
+            "cloud-harbor-v2"
+        );
+        assert_eq!(after.search("点亮灯塔", 2).matches[0].hint, "新版本内容");
+        let pinned = scope.search("点亮灯塔", 2);
+        assert_eq!(pinned.pack.unwrap().revision, "cloud-harbor-v1");
+        assert_eq!(pinned.matches[0].hint, "守塔人收集三瓶灯油。");
+        assert_eq!(pinned.status, SearchStatus::Ambiguous);
+        let missing = super::scope("missing-game").search("点亮灯塔", 2);
+        assert_eq!(missing.status, SearchStatus::UnknownGame);
+        assert!(missing.pack.is_none() && missing.matches.is_empty());
     }
 
     #[test]

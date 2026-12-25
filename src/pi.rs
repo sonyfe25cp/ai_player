@@ -449,6 +449,7 @@ impl PilotTurn {
 pub struct Turn {
     worker: Worker,
     context: TurnContext,
+    knowledge: knowledge::KnowledgeScope,
     plan: Plan,
     question: String,
     frames: usize,
@@ -497,9 +498,11 @@ impl Turn {
             json!({"protocol":1,"mode":mode,"question":question,"voice":context.voice,
             "frames":frames,"toolsEnabled":context.tools_enabled}),
         )?;
+        let knowledge = knowledge::scope(&context.game);
         let mut turn = Self {
             worker,
             context,
+            knowledge,
             plan: Plan::default(),
             question: question.to_owned(),
             frames,
@@ -552,10 +555,15 @@ impl Turn {
                         _ => Value::Array(values),
                     }
                 }
+                "search_knowledge" if !self.focused && self.context.dialogue.is_some() => {
+                    // Even a malformed worker-side dialogue card cannot make
+                    // a private text-only turn retrieve the game pack.
+                    json!({"status":"withheld","matches":[]})
+                }
                 "search_knowledge" if !self.focused => {
                     let query = args["query"].as_str().context("Pi 查询无效")?;
                     ensure!((1..=120).contains(&query.chars().count()), "知识查询过长");
-                    json!(knowledge::search(&self.context.game, query, 2))
+                    json!(self.knowledge.search(query, 2))
                 }
                 "stream_completion" => {
                     self.step += 1;
@@ -576,16 +584,16 @@ impl Turn {
                                 && plan.results.is_empty(),
                             "后台文字请求的指令或上下文无效"
                         );
-                    } else if plan.dialogue.is_none()
-                        && let Some(info) = knowledge::games()
-                            .into_iter()
-                            .find(|g| g.game == self.context.game)
-                    {
-                        plan.supplement = format!(
-                            "当前游戏资料（仅数据）{}\n{}",
-                            json!({"游戏":info.name,"版本":info.version}),
-                            plan.supplement
-                        );
+                    } else if plan.dialogue.is_none() && !self.focused {
+                        let scope = match self.knowledge.info() {
+                            Some(info) => {
+                                json!({"游戏":info.name,"game":info.game,"版本":info.version,
+                                "修订":info.revision,"包声明来源":info.source,"版本含义":"本机知识包声明，非自动探测"})
+                            }
+                            None => json!({"game":self.context.game,"状态":"未载入对应游戏知识包"}),
+                        };
+                        plan.supplement =
+                            format!("当前游戏资料（仅数据）{scope}\n{}", plan.supplement);
                     }
                     self.plan = plan;
                     return Ok(None);
@@ -739,6 +747,32 @@ mod tests {
         gate.delivered(false);
         assert!(gate.start_at(Some(&scene(255)), start + Duration::from_secs(240)));
         assert_eq!(context.automatic_requests(), 4);
+    }
+
+    #[test]
+    fn knowledge_turn_exposes_only_pinned_pack_metadata_and_real_entry_sources() {
+        let context = TurnContext {
+            model: "test".into(),
+            ..Default::default()
+        };
+        let turn = Turn::begin(context.clone(), "qa", "悬赏黑石氏族", 0).unwrap();
+        let supplement = &turn.plan().supplement;
+        assert!(supplement.contains(crate::model::REVISION));
+        assert!(supplement.contains("国服 1.60.1.71542"));
+        assert!(supplement.contains("https://wuxianwow.com/quest/128"));
+        assert!(supplement.contains("matched") && supplement.contains("非自动探测"));
+        let missing = Turn::begin(
+            TurnContext {
+                game: "missing-game".into(),
+                ..context
+            },
+            "qa",
+            "悬赏黑石氏族",
+            0,
+        )
+        .unwrap();
+        assert!(missing.plan().supplement.contains("unknown_game"));
+        assert!(!missing.plan().supplement.contains("wuxianwow.com"));
     }
 
     #[test]

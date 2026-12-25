@@ -30,7 +30,10 @@ const fixtures = {
   read_transcript: question,
   read_ocr: { level: 19 },
   recall_memory: memory,
-  search_knowledge: [{ id: "quest:128" }],
+  search_knowledge: {
+    game: "wow-forever", pack: { game: "wow-forever", version: "demo-1.0", revision: "test-r1" },
+    status: "matched", matches: [{ id: "quest:128", source: "https://example.org/quest/128" }],
+  },
 };
 
 async function exchange(entry, request, respond, expectedCode = 0, expectedText = "收到。", host = fixtures) {
@@ -628,6 +631,26 @@ for (const [name, entry] of entries) {
       }, 0, "收到。", host);
       assert.equal(actions.filter(action => action === "search_knowledge").length, 2);
       assert.equal(actions.includes("inspect_frame"), frames > 0);
+    }
+  });
+
+  test(name + " | no-match and same-name reports keep the declared pack scope", async () => {
+    for (const status of ["no_match", "ambiguous", "version_mismatch"]) {
+      const host = {...fixtures, search_knowledge: {
+        game:"wow-forever", status, pack:{version:"demo-1", revision:"revision-7"},
+        matches: status === "ambiguous" ? [{id:"quest:1", source:"https://example.org/one"}, {id:"quest:2", source:"https://example.org/two"}] : []
+      }};
+      await exchange(entry, {question:"灯塔任务怎么做？", toolsEnabled:false}, plan => {
+        assert.ok(plan.supplement.includes(status));
+        assert.match(plan.supplement, /revision-7/);
+        assert.match(plan.policy, /版本或修订不匹配/);
+        if (status === "ambiguous") {
+          assert.match(plan.supplement, /quest:1/);
+          assert.match(plan.supplement, /quest:2/);
+          assert.match(plan.supplement, /https:\/\/example.org\/two/);
+        }
+        return {text:"收到。"};
+      }, 0, "收到。", host);
     }
   });
 
