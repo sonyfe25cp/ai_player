@@ -2,17 +2,17 @@
 
 面向游戏的实时多模态陪伴与协作 Agent。Windows 原生 Rust 应用，使用游戏窗口画面、语音和明确授权的上下文帮助玩家理解当前场景。
 
-现有正式版本：**0.16**。开发分支 `xideng/m1-m6` 中 M1–M5 工程回归基线已通过，M6 收尾中，未发布新版本。[公开项目文档站](https://sonyfe25cp.github.io/ai_player/) · [迭代路线图](docs/roadmap.md) · [CHANGELOG](CHANGELOG.md)。
+现有正式版本：**0.16**。开发分支 `xideng/m1-m6` 中 M1–M6 工程回归基线均已通过，未发布新版本、未合并主分支。[公开项目文档站](https://sonyfe25cp.github.io/ai_player/) · [迭代路线图](docs/roadmap.md) · [CHANGELOG](CHANGELOG.md)。
 
-最新通过的 M6 第二批 [CI](https://github.com/sonyfe25cp/ai_player/actions/runs/51790779333)：
+最终代码基线 [bef6b08](https://github.com/sonyfe25cp/ai_player/commit/bef6b08a009c5d0e47d54ca16110e5e383695779) · [双平台 CI](https://github.com/sonyfe25cp/ai_player/actions/runs/51793315602)：
 
 | 平台 | 已执行测试 | 行覆盖率 |
 |---|---:|---:|
-| Linux Rust | 339/339 | 95.61% |
-| Windows Rust | 643/643 | 85.15% |
+| Linux Rust | 342/342 | 95.67% |
+| Windows Rust | 646/646 | 85.21% |
 | Pi / JS | 49/49 | 95.53% |
 
-另 8 项真实环境用例未执行；真实游戏、音频设备和上线性能待验证。M6 两小时虚拟连续观测 15/15 探针通过；第三批本机识别服务断连降级和证据复核待 CI。完整各轮结果见 [质量报告](docs/quality.md) 与 [发布前验证清单](docs/release-readiness.md)。
+另 8 项真实环境用例未执行；真实游戏、音频设备和上线性能待验证。M6 两小时虚拟连续观测 15/15 探针、本机识别服务断连降级和证据复核均通过 CI；M5 授权操作新增实现只在独立离线沙盒验证（28/28 探针）。合成数据和 CI 不代表真实客户端操作或硬件时延。完整各轮结果见 [质量报告](docs/quality.md) 与 [发布前验证清单](docs/release-readiness.md)。
 
 ## 已有能力（0.16）
 
@@ -41,7 +41,7 @@ cargo run --locked --bin xideng-arena -- long-session
 
 - [本机近期观测时间线（M4 工程基线通过）](docs/timeline.md) · 连续观测与事件复盘。
 - [授权协作沙盒（M5 工程基线通过）](docs/authorized-sandbox.md) · 离线模拟授权、撤销与独立结果核验。
-- [只读游戏适配器（M6 开发中）](docs/game-adapters.md) · 版本固定、能力查询和隔离沙盒读回。
+- [只读游戏适配器（M6 工程基线通过）](docs/game-adapters.md) · 版本固定、能力查询和隔离沙盒读回。
 - [长会话基线](docs/continuity-benchmark.md) · 7200 个虚拟时钟采样及真实占用上限。
 - [发布前验证清单](docs/release-readiness.md) · 工程门槛与真实 Windows / 游戏设备验收。
 - [游戏知识查询 API（M3 工程基线）](docs/knowledge-api.md) · 版本、修订、来源与同名歧义。
