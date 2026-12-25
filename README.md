@@ -2,7 +2,7 @@
 
 面向游戏的实时多模态陪伴与协作 Agent。Windows 原生 Rust 应用，使用游戏窗口画面、语音和明确授权的上下文帮助玩家理解当前场景。
 
-现有版本：**0.16**。M1、M2 工程回归基线已通过，M3 正在开发，未发布新版本。[公开项目文档站](https://sonyfe25cp.github.io/ai_player/)。M3 第二批：Linux 309/309、95.14%；Windows 608/608、84.28%（8 真实环境用例未执行）；Pi 49/49、95.53%。版本化查询与本机剧透控制已通过 CI；第三批确定性检索来源 Linux 通过，Windows 终态交付回归失败后已修正，待复验。M2 OpenAI 实时声画关联已通过 CI，百炼沿用当前帧策略。实机游戏性能待验证。新功能、测试状态以 [CHANGELOG](CHANGELOG.md)、[路线图](docs/roadmap.md) 和 [质量报告](docs/quality.md) 为准。
+现有版本：**0.16**。M1、M2、M3 工程回归基线已通过，M4 正在开发，未发布新版本。[公开项目文档站](https://sonyfe25cp.github.io/ai_player/)。M3 最终：Linux 313/313、95.19%；Windows 613/613、84.37%（8 真实环境用例未执行）；Pi 49/49、95.53%。版本化查询、本机剧透控制与确定性来源卡双平台通过。M4 首批本机连续观测时间线待 CI。M2 OpenAI 实时声画关联已通过 CI，百炼沿用当前帧策略。实机游戏性能待验证。新功能、测试状态以 [CHANGELOG](CHANGELOG.md)、[路线图](docs/roadmap.md) 和 [质量报告](docs/quality.md) 为准。
 
 ## 已有能力（0.16）
 
@@ -27,7 +27,8 @@ cargo run --locked --bin xideng-arena -- capture-provenance
 
 正式 Windows 打包见 `scripts/package.ps1`；构建与源码推送分离，未经验证的分支不可作为正式发布。
 
-- [游戏知识查询 API（M3 开发中）](docs/knowledge-api.md) · 版本、修订、来源与同名歧义。
+- [本机近期观测时间线（M4 开发中）](docs/timeline.md) · 连续观测与事件复盘。
+- [游戏知识查询 API（M3 工程基线）](docs/knowledge-api.md) · 版本、修订、来源与同名歧义。
 - [WoW Forever 场景与 CLI](games/wow-forever/README.md)
 - [迭代路线图](docs/roadmap.md) · [质量门槛](docs/quality.md) · [提交日志](docs/commit-log.md)
 - [GitHub Pages](https://sonyfe25cp.github.io/ai_player/) ([文档站源码](docs/index.html))：公开开发进度，不代表新版本已经发布。

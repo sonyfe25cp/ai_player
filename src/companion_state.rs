@@ -108,7 +108,7 @@ impl<T: Eq> Stable<T> {
 
 // Only catalogued places can create events. A parent and a child on the same
 // label agree, but two distinct parent maps are ambiguous.
-fn map_name(game: &str, result: &Recognition) -> Option<String> {
+pub(crate) fn map_name(game: &str, result: &Recognition) -> Option<String> {
     let mut map = None;
     for entry in result
         .matches

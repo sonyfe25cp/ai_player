@@ -11,5 +11,6 @@ pub mod orders;
 pub mod pi;
 pub mod realtime;
 pub mod session_state;
+pub mod timeline;
 pub mod vision;
 pub mod voice_timing;

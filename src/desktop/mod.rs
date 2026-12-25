@@ -588,6 +588,7 @@ impl App {
             .as_ref()
             .is_some_and(|frame| !fresh(frame) || !session.valid_snapshot(frame));
         if minimized || (video.is_none() && self.watch.has_picture()) {
+            self.companion.timeline.reset();
             if self.watch.live.is_some() {
                 self.stop_live();
                 self.notice =
@@ -604,6 +605,7 @@ impl App {
             self.gate.reset_candidate();
         }
         if snapshot_expired {
+            self.companion.timeline.reset();
             self.snapshot = None;
             self.refresh_live_context();
             self.gate.reset_candidate();
@@ -652,6 +654,7 @@ impl App {
                 }
                 Err(error) => {
                     self.capture_error = Some(error);
+                    self.companion.timeline.reset();
                     self.snapshot = None;
                     self.refresh_live_context();
                     self.gate.reset_candidate();

@@ -23,5 +23,6 @@
 | M3 | [`e13f39a`](https://github.com/sonyfe25cp/ai_player/commit/e13f39a2c8ac702c0404c8d418533de09cfca04e) `M3 WIP: pin knowledge scope and expose versioned provenance`：每轮版本固定、来源证据、同名歧义、端点 | Linux 307/307、95.1054%；Windows 605/605、84.2344%、8 真实环境用例未执行；Pi 49/49、95.53% |
 | M3 | [`e16df2b`](https://github.com/sonyfe25cp/ai_player/commit/e16df2b5450768220b80967f5a228b63a670e339) `M3 WIP: default to spoiler-safe retrieval and local disclosure`：标记剧透、默认安全检索、明确本机查看 | Linux 309/309、95.1377%；Windows 608/608、84.2807%、8 真实环境用例未执行；Pi 49/49、95.53% |
 | M3 | [`2867310`](https://github.com/sonyfe25cp/ai_player/commit/2867310986d6361177b2514aa5b863684a39e8c3) `M3 WIP: bind deterministic source cards to completed replies`：宿主检索来源与同一问答交付 | Linux 313/313、95.1922%；Windows lib 251/251，桌面 299 通过/1 失败/8 环境用例未执行，覆盖率未生成；Pi 49/49、95.53% |
-| M3 | `M3 WIP: deliver ordinary answer sources atomically`：普通问答引用与唯一终态同一事件；既有语音夹具断言仍保留 | 待全平台 CI |
-| M4–M6 | 尚未实现 | 待开发 |
+| M3 | [`c5e9b34`](https://github.com/sonyfe25cp/ai_player/commit/c5e9b341639c02f79309264dfe033752ae02624e) `M3 WIP: deliver ordinary answer sources atomically`：普通问答引用与唯一终态同一事件；既有语音夹具断言仍保留 | M3 工程基线通过：Linux 313/313、95.1922%；Windows 613/613、84.3699%、8 真实环境用例未执行；Pi 49/49、95.53% |
+| M4 | `M4 WIP: retain bounded confirmed scene transitions`：本机连续观测时间线、作用域和未知边界 | 待全平台 CI |
+| M5–M6 | 尚未实现 | 待开发 |

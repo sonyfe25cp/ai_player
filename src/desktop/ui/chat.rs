@@ -205,6 +205,9 @@ impl App {
             );
         }
         divider(ui);
+        ui.horizontal(|ui| heading(ui, "\u{e81d}", "近期观测"));
+        self.timeline_view(ui);
+        divider(ui);
         ui.horizontal(|ui| heading(ui, "\u{e8f1}", "游戏资料"));
         self.knowledge_search(ui);
     }

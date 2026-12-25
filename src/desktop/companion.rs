@@ -8,6 +8,8 @@ use azeroth_companion::{
     memory::{Insight, Memory, Notebook, Scope, Trace},
     model::{self, Recognition},
     pi::{SharedContext, TurnContext},
+    session_state::FrameStamp,
+    timeline::{Change, Timeline},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -127,6 +129,7 @@ fn trace_controls(ui: &mut egui::Ui, traces: &[(Trace, u32)], saved: bool) -> Op
 
 pub(super) struct Companion {
     pub state: CompanionState,
+    pub(super) timeline: Timeline,
     session: Memory,
     reflection: Reflection,
     initiative: Initiative,
@@ -162,6 +165,7 @@ impl Companion {
     pub fn new() -> Self {
         Self {
             state: CompanionState::default(),
+            timeline: Timeline::default(),
             session: Memory::in_memory().expect("SQLite memory"),
             reflection: Reflection::default(),
             initiative: Initiative::default(),
@@ -325,6 +329,7 @@ impl Companion {
     }
 
     pub fn clear_session(&mut self) {
+        self.timeline.reset();
         self.show_spoilers = false;
         self.spoiler_result = None;
         self.initiative.reset();
@@ -344,6 +349,7 @@ impl Companion {
     }
 
     pub fn reset_capture(&mut self) {
+        self.timeline.reset();
         self.show_spoilers = false;
         self.spoiler_result = None;
         self.initiative.reset();
@@ -471,6 +477,55 @@ impl App {
             .iter()
             .find(|game| game.game == self.options.game)
             .map_or("未载入", |game| game.name.as_str())
+    }
+
+    pub(super) fn timeline_view(&self, ui: &mut egui::Ui) {
+        let now = Instant::now();
+        if super::current_snapshot(self.session.as_ref(), self.snapshot.as_deref()).is_none() {
+            ui.colored_label(MUTED, "暂无有效连续观测。");
+            return;
+        }
+        let view = self.companion.timeline.view(now, 8);
+        if view.game.is_none() {
+            ui.colored_label(MUTED, "暂无跨帧确认记录。");
+            return;
+        }
+        if !view.identified {
+            ui.colored_label(MUTED, "角色未确认 · 仅显示当前观测区间的地点。");
+        }
+        let age = |at: Instant| now.saturating_duration_since(at).as_secs();
+        if let Some(zone) = view.last_zone {
+            ui.label(format!(
+                "上次确认地点 · {}（{} 秒前）",
+                zone.value,
+                age(zone.stamp.observed_at)
+            ));
+        } else {
+            ui.colored_label(MUTED, "地点 · 未确认");
+        }
+        if let Some(level) = view.last_level {
+            ui.label(format!(
+                "上次确认等级 · {}（{} 秒前）",
+                level.value,
+                age(level.stamp.observed_at)
+            ));
+        } else {
+            ui.colored_label(MUTED, "等级 · 未确认");
+        }
+        if view.events.is_empty() {
+            ui.colored_label(MUTED, "最近没有确认到地点或等级变化。");
+        }
+        for event in view.events {
+            let summary = match event.change {
+                Change::Map { from, to } => format!("地图：{from} → {to}"),
+                Change::Level { from, to } => format!("等级读数：{from} → {to}"),
+            };
+            ui.label(format!("{} 秒前 · {summary}", age(event.after.observed_at)));
+        }
+        ui.colored_label(
+            MUTED,
+            "本机最近 120 秒 · 同一连续观测区间 · 不代表当前战斗结果",
+        );
     }
 
     pub(super) fn knowledge_search(&mut self, ui: &mut egui::Ui) {
@@ -1044,6 +1099,7 @@ impl App {
             frame.player.as_ref(),
         );
         if matches!(moment, Some(Moment::CharacterChanged)) {
+            self.companion.timeline.reset();
             self.companion.initiative.reset();
             self.companion.discard_reflection();
             self.companion.anonymous_session = self.companion.anonymous_session.wrapping_add(1);
@@ -1060,6 +1116,23 @@ impl App {
             self.notice = "已切换角色，已重置本轮上下文和在线解说。".into();
             return true;
         }
+        // Called only for a current, independently validated capture snapshot
+        // in the production polling path. Do not use commentary cooldowns as
+        // observation history; the timeline records verified field changes.
+        self.companion.timeline.observe(
+            Instant::now(),
+            FrameStamp {
+                capture_id: frame.capture_id,
+                seq: frame.seq,
+                observed_at: frame.time,
+                size: frame.frame_size,
+            },
+            self.companion.anonymous_session,
+            &self.companion.state,
+            &frame.observation,
+            &frame.result,
+            frame.player.as_ref(),
+        );
         self.observe_attention(frame);
         if !self.companion.milestones || self.companion.initiative.silent {
             self.companion.queued = None;
@@ -1308,6 +1381,50 @@ mod tests {
             frame_size: (1, 1),
             dialog: None,
         }
+    }
+
+    #[test]
+    fn desktop_records_confirmed_timeline_even_when_commentary_is_disabled() {
+        let mut app = App::new();
+        let ui = egui::Context::default();
+        app.speech = false;
+        app.companion.milestones = false;
+        let ledger = azeroth_companion::session_state::FrameLedger::default();
+        let base = Instant::now() - Duration::from_secs(5);
+        for (index, (seconds, map, level)) in [
+            (0, "艾尔文森林", 10),
+            (2, "艾尔文森林", 10),
+            (3, "西部荒野", 11),
+            (5, "西部荒野", 11),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut sample = frame(
+                base + Duration::from_secs(seconds),
+                "fixture-only",
+                level,
+                map,
+            );
+            sample.capture_id = ledger.capture_id();
+            sample.seq = index as u64 + 1;
+            app.observe_game(&ui, &sample);
+        }
+        let view = app.companion.timeline.view(Instant::now(), 8);
+        assert_eq!(view.events.len(), 2);
+        assert!(matches!(
+            view.events[0].change,
+            Change::Level { from: 10, to: 11 }
+        ));
+        assert!(app.captions.is_empty());
+        app.companion.reset_capture();
+        assert!(
+            app.companion
+                .timeline
+                .view(Instant::now(), 8)
+                .events
+                .is_empty()
+        );
     }
 
     #[test]
