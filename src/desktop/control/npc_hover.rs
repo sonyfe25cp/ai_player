@@ -310,6 +310,7 @@ mod tests {
                 pixels.put_pixel(10, 14, Rgba([240; 4]));
             }
             QuestionFrame {
+                capture_id: azeroth_companion::session_state::FrameLedger::default().capture_id(),
                 original: Arc::new(pixels.clone()),
                 video: Arc::new(VideoFrame {
                     seq,

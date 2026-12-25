@@ -157,7 +157,13 @@ mod tests {
         let now = Instant::now();
         let image = RgbaImage::new(192, 108);
         let first = QuestionFrame::new(1, now, image.clone());
-        let second = QuestionFrame::sampled(2, now + VIDEO_INTERVAL, image.clone(), Some(&first));
+        let second = QuestionFrame::sampled(
+            first.capture_id,
+            2,
+            now + VIDEO_INTERVAL,
+            image.clone(),
+            Some(&first),
+        );
         assert!(Arc::ptr_eq(&first.original, &second.original));
         assert!(!Arc::ptr_eq(&first.video, &second.video));
         assert_eq!(first.video.time, now);
@@ -165,7 +171,13 @@ mod tests {
         assert_eq!(second.video.seq, 2);
         let mut changed = image;
         changed[(191, 107)][0] = 1;
-        let third = QuestionFrame::sampled(3, now + VIDEO_INTERVAL * 2, changed, Some(&second));
+        let third = QuestionFrame::sampled(
+            first.capture_id,
+            3,
+            now + VIDEO_INTERVAL * 2,
+            changed,
+            Some(&second),
+        );
         assert!(!Arc::ptr_eq(&second.original, &third.original));
         assert_eq!(third.video.preview[(191, 107)][0], 1);
     }

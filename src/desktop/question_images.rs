@@ -2,7 +2,7 @@
 //! even when the full window exceeds the overview's 1280 x 800 limit.
 use super::capture::{Options, QuestionFrame};
 use anyhow::Result;
-use azeroth_companion::realtime::VideoFrame;
+use azeroth_companion::{realtime::VideoFrame, session_state::FrameStamp};
 use image::{Rgba, RgbaImage, codecs::jpeg::JpegEncoder, imageops};
 use std::sync::Arc;
 
@@ -17,6 +17,7 @@ fn jpeg(image: &RgbaImage, quality: u8) -> Result<Vec<u8>> {
 // Keep exactly what the user reviewed. Building the sheet on demand releases
 // the native frame even if the consent prompt stays open for a long time.
 pub(super) struct Frozen {
+    pub(super) stamp: FrameStamp,
     pub(super) video: Arc<VideoFrame>,
     pub(super) details: RgbaImage,
 }
@@ -24,6 +25,7 @@ pub(super) struct Frozen {
 impl Frozen {
     pub(super) fn new(frame: QuestionFrame, layout: &Options) -> Self {
         Self {
+            stamp: frame.stamp(),
             video: frame.video,
             details: details(&frame.original, layout),
         }

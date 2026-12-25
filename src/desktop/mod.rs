@@ -938,12 +938,12 @@ impl App {
             && automatic
                 .as_ref()
                 .is_some_and(|frame| question_images::energy_bar(&frame.original, &layout));
-        let frame_time = attachment
+        let frame_stamp = attachment
             .as_ref()
-            .map(|s| s.video.time)
-            .or_else(|| automatic.as_ref().map(|frame| frame.video.time));
-        let capture =
-            frame_time.and_then(|time| self.session.as_ref().map(|s| (s.question_guard(), time)));
+            .map(|s| s.stamp)
+            .or_else(|| automatic.as_ref().map(|frame| frame.stamp()));
+        let capture = frame_stamp
+            .and_then(|stamp| self.session.as_ref().map(|s| (s.question_guard(), stamp)));
         let mode = if attachment.is_some() {
             "预览附图 · 全景＋原图局部".to_owned()
         } else if let Some(frame) = &automatic {
@@ -987,7 +987,7 @@ impl App {
             agent_context.tools_enabled = false;
         }
         let mut pending = PendingAnswer::new();
-        pending.remote_capability = remote.then_some(if frame_time.is_some() {
+        pending.remote_capability = remote.then_some(if frame_stamp.is_some() {
             providers::Capability::Image
         } else {
             providers::Capability::Text
@@ -1068,7 +1068,7 @@ impl App {
                 };
                 let valid = || -> Result<()> {
                     anyhow::ensure!(scope.upgrade().is_some(), "提问已取消。");
-                    if frame_time.is_some() {
+                    if frame_stamp.is_some() {
                         anyhow::ensure!(
                             capture
                                 .as_ref()

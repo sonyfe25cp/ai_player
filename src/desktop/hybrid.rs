@@ -188,7 +188,7 @@ impl Early {
                     focus,
                 )
                 .ok()?;
-                if !valid(sample.video.time) || ended.elapsed() > Duration::from_millis(1300) {
+                if !valid(sample.stamp()) || ended.elapsed() > Duration::from_millis(1300) {
                     return None;
                 }
                 let energy = preview
@@ -234,7 +234,7 @@ impl Early {
             || Some(self.focus) != focus
             || self.ended.elapsed() > Duration::from_millis(1550)
             || self.frame.video.time >= frame.as_ref()?.video.time
-            || !app.session.as_ref()?.question_guard()(self.frame.video.time)
+            || !app.session.as_ref()?.question_guard()(self.frame.stamp())
             || !same_hud(&self.frame.original, &frame.as_ref()?.original, self.focus)
             || question_images::energy_bar(&self.frame.original, &app.options)
                 != question_images::energy_bar(&frame.as_ref()?.original, &app.options)

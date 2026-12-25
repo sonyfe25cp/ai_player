@@ -184,6 +184,7 @@ mod tests {
         let ctx = egui::Context::default();
         let (pixels, hit) = test_plate();
         let photo = |seq| QuestionFrame {
+            capture_id: azeroth_companion::session_state::FrameLedger::default().capture_id(),
             original: Arc::new(pixels.clone()),
             video: Arc::new(VideoFrame {
                 seq,

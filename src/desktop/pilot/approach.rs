@@ -119,6 +119,7 @@ mod tests {
 
     fn photo(pixels: &RgbaImage, seq: u64) -> QuestionFrame {
         QuestionFrame {
+            capture_id: azeroth_companion::session_state::FrameLedger::default().capture_id(),
             video: Arc::new(VideoFrame {
                 time: Instant::now(),
                 seq,

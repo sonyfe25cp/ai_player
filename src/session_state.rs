@@ -174,7 +174,7 @@ impl FrameLedger {
     }
 
     pub fn status(&self, stamp: FrameStamp, now: Instant, max_age: Duration) -> EvidenceAge {
-        if !self.recent.contains(&stamp) {
+        if !self.contains(stamp) {
             return EvidenceAge::Unknown;
         }
         match now.checked_duration_since(stamp.observed_at) {
@@ -184,13 +184,10 @@ impl FrameLedger {
         }
     }
 
-    /// Timestamps are strictly increasing within a capture. For retained
-    /// frozen previews, require membership in the current geometry epoch.
-    /// The caller separately decides the maximum age of automatic pictures.
-    pub fn contains_time(&self, observed_at: Instant) -> bool {
-        self.recent
-            .iter()
-            .any(|stamp| stamp.observed_at == observed_at)
+    /// Retained frozen previews must belong to the current capture and
+    /// geometry epoch. Automatic pictures also have a separate time limit.
+    pub fn contains(&self, stamp: FrameStamp) -> bool {
+        self.recent.contains(&stamp)
     }
 
     pub fn latest(&self) -> Option<FrameStamp> {
@@ -248,15 +245,15 @@ mod tests {
         assert!(store.record(b));
         assert!(store.record(c));
         for old in [a, b] {
-            assert!(!store.contains_time(old.observed_at));
+            assert!(!store.contains(old));
             assert_eq!(
                 store.status(old, c.observed_at, max_age),
                 EvidenceAge::Unknown
             );
         }
-        assert!(store.contains_time(c.observed_at));
+        assert!(store.contains(c));
         store.invalidate();
-        assert!(!store.contains_time(c.observed_at));
+        assert!(!store.contains(c));
         assert_eq!(store.latest(), None);
         assert_eq!(
             store.status(c, c.observed_at, max_age),
@@ -280,6 +277,7 @@ mod tests {
         let mut other = FrameLedger::default();
         assert!(other.record(other.stamp(d.seq, d.observed_at, d.size)));
         assert!(!other.record(d));
+        assert!(!other.contains(d)); // Identical sequence, time and size are not identity.
         assert_eq!(
             other.status(d, d.observed_at, max_age),
             EvidenceAge::Unknown
@@ -347,8 +345,8 @@ mod tests {
             assert!(store.record(stamp(&store, start, seq, (800, 600))));
         }
         assert_eq!(store.recent.len(), LIMIT);
-        assert!(!store.contains_time(stamp(&store, start, 1, (800, 600)).observed_at));
-        assert!(store.contains_time(stamp(&store, start, 2, (800, 600)).observed_at));
+        assert!(!store.contains(stamp(&store, start, 1, (800, 600))));
+        assert!(store.contains(stamp(&store, start, 2, (800, 600))));
         let now = store.latest().unwrap().observed_at;
         assert_eq!(
             store.status(

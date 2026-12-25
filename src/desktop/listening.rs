@@ -1663,7 +1663,7 @@ mod tests {
 
         // The first tile starts at (444,764). One-pixel vertical stripes let us
         // detect scaling the preview back up instead of using native pixels.
-        let window = |channel: usize, hud: bool| {
+        let pixels = |channel: usize, hud: bool| {
             let mut color = Rgba([72, 72, 72, 255]);
             color[channel] = 255;
             let mut pixels = RgbaImage::from_pixel(1922, 1112, color);
@@ -1680,8 +1680,9 @@ mod tests {
                     }
                 }
             }
-            Session::synthetic_image(pixels, Duration::ZERO)
+            pixels
         };
+        let window = |channel, hud| Session::synthetic_image(pixels(channel, hud), Duration::ZERO);
         let check_pair = |images: Vec<RgbImage>, channel: usize, focused: bool| {
             assert_eq!(images.len(), 2);
             let (view, detail) = (&images[0], &images[1]);
@@ -1801,16 +1802,30 @@ mod tests {
 
         // Both images must come from the approved blue frame, not the live red one.
         let mut app = listener(Duration::ZERO);
-        app.session = Some(window(0, true));
-        let frame = window(2, true).question_frame().unwrap();
+        app.session = Some(window(2, true));
+        let session = app.session.as_ref().unwrap();
+        let frame = session.question_frame().unwrap();
         let original = Arc::downgrade(&frame.original);
         let frozen = Frozen::new(frame, &app.options);
+        session.publish_synthetic_image(pixels(0, true));
         assert!(original.upgrade().is_none());
         // Layout changes after preview must not alter the approved crops.
         app.options.player = [0., 0., 0.2, 0.2];
         app.ask(&ctx, question.into(), Some(frozen));
         assert!(app.captions[0].0.contains("预览附图 · 全景＋原图局部"));
         check_pair(sent_images(app), 2, false);
+
+        // An attachment from a different capture must not leave the process,
+        // even if its timestamps are close and the native dimensions match.
+        let mut app = listener(Duration::ZERO);
+        app.session = Some(window(0, true));
+        let old = window(2, true).question_frame().unwrap();
+        let frozen = Frozen::new(old, &app.options);
+        app.ask(&ctx, question.into(), Some(frozen));
+        let response = app.rx.recv_timeout(Duration::from_secs(12)).unwrap();
+        assert!(
+            matches!(response, Event::Answer(_, _, Err(ref e)) if e.to_string().contains("画面已失效"))
+        );
         assert!(rx.try_recv().is_err());
         server.abort();
     }

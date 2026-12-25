@@ -148,13 +148,20 @@ pub struct DialogSample {
 // this pair shares the pixel buffers with OCR and the single latest-frame slot.
 #[derive(Clone)]
 pub struct QuestionFrame {
+    pub capture_id: CaptureId,
     pub video: Arc<VideoFrame>,
     pub original: Arc<RgbaImage>,
 }
 
 impl QuestionFrame {
+    #[cfg(test)]
     fn new(seq: u64, time: Instant, frame: RgbaImage) -> Self {
+        Self::from_capture(FrameLedger::default().capture_id(), seq, time, frame)
+    }
+
+    fn from_capture(capture_id: CaptureId, seq: u64, time: Instant, frame: RgbaImage) -> Self {
         Self {
+            capture_id,
             video: Arc::new(VideoFrame {
                 seq,
                 time,
@@ -164,14 +171,31 @@ impl QuestionFrame {
         }
     }
 
-    fn sampled(seq: u64, time: Instant, pixels: RgbaImage, previous: Option<&Self>) -> Self {
+    pub fn stamp(&self) -> FrameStamp {
+        FrameStamp {
+            capture_id: self.capture_id,
+            seq: self.video.seq,
+            observed_at: self.video.time,
+            size: self.original.dimensions(),
+        }
+    }
+
+    fn sampled(
+        capture_id: CaptureId,
+        seq: u64,
+        time: Instant,
+        pixels: RgbaImage,
+        previous: Option<&Self>,
+    ) -> Self {
         if let Some(old) = previous
+            && old.capture_id == capture_id
             && old.original.dimensions() == pixels.dimensions()
             && old.original.as_raw() == pixels.as_raw()
         {
             // Equality is checked on every native byte of this *new* readback.
             // Keep the immutable original and avoid recomputing the thumbnail.
             return Self {
+                capture_id,
                 original: old.original.clone(),
                 video: Arc::new(VideoFrame {
                     seq,
@@ -180,7 +204,7 @@ impl QuestionFrame {
                 }),
             };
         }
-        Self::new(seq, time, pixels)
+        Self::from_capture(capture_id, seq, time, pixels)
     }
 }
 
@@ -425,7 +449,13 @@ impl Session {
                 else {
                     continue;
                 };
-                let frame = QuestionFrame::sampled(index as u64 + 1, time, frame, old.as_ref());
+                let frame = QuestionFrame::sampled(
+                    stream.capture_id,
+                    index as u64 + 1,
+                    time,
+                    frame,
+                    old.as_ref(),
+                );
                 // Pixel comparisons must stay off the WGC callback and outside
                 // the lock used by the UI, controller and network workers.
                 let change = match old.as_ref() {
@@ -437,12 +467,7 @@ impl Session {
                     let Some(mut state) = stream.live().filter(|s| time >= s.visible_since) else {
                         continue;
                     };
-                    let stamp = state.frames.stamp(
-                        frame.video.seq,
-                        frame.video.time,
-                        frame.original.dimensions(),
-                    );
-                    if !state.frames.record(stamp) {
+                    if !state.frames.record(frame.stamp()) {
                         continue;
                     }
                     state.activity.observe(time, change);
@@ -623,12 +648,12 @@ impl Session {
 
     // Check again after encoding. A stopped/hidden capture, geometry change
     // or retired frame invalidates earlier work, even after A -> B -> A.
-    pub fn question_guard(&self) -> impl Fn(Instant) -> bool + Send + 'static + use<> {
+    pub fn question_guard(&self) -> impl Fn(FrameStamp) -> bool + Send + 'static + use<> {
         let feed = Arc::downgrade(&self.feed);
-        move |time| {
+        move |stamp| {
             feed.upgrade().is_some_and(|feed| {
                 feed.live().is_some_and(|state| {
-                    time >= state.visible_since && state.frames.contains_time(time)
+                    stamp.observed_at >= state.visible_since && state.frames.contains(stamp)
                 })
             })
         }
@@ -815,6 +840,7 @@ fn analyze(
     let QuestionFrame {
         video,
         original: frame,
+        ..
     } = sample;
     let time = video.time;
     let seq = video.seq;
@@ -1292,14 +1318,23 @@ mod tests {
             let hwnd = unsafe { windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow() };
             mock_session(hwnd.0 as usize, image, age)
         }
+
+        pub(in crate::desktop) fn publish_synthetic_image(&self, image: RgbaImage) {
+            let mut state = self.feed.state.lock().unwrap();
+            let previous = state.frames.latest().unwrap();
+            let time = Instant::now().max(previous.observed_at + Duration::from_nanos(1));
+            let frame =
+                QuestionFrame::from_capture(self.feed.capture_id, previous.seq + 1, time, image);
+            assert!(state.frames.record(frame.stamp()));
+            state.frame = Some(frame);
+        }
     }
 
     fn mock_session(hwnd: usize, image: RgbaImage, age: Duration) -> Session {
-        let mut frame = QuestionFrame::new(1, Instant::now(), image);
         let now = Instant::now() - age;
-        Arc::get_mut(&mut frame.video).unwrap().time = now;
         let mut frames = FrameLedger::default();
-        assert!(frames.record(frames.stamp(frame.video.seq, now, frame.original.dimensions())));
+        let frame = QuestionFrame::from_capture(frames.capture_id(), 1, now, image);
+        assert!(frames.record(frame.stamp()));
         Session {
             control: None,
             feed: Arc::new(Feed {
@@ -1397,22 +1432,31 @@ mod tests {
         let session = Session::synthetic_video(Duration::from_secs(1));
         let guard = session.question_guard();
         let frame = session.question_frame().unwrap();
-        assert!(guard(frame.video.time));
+        assert!(guard(frame.stamp()));
         let resumed = frame.video.time + Duration::from_millis(100);
         {
             let mut state = session.feed.state.lock().unwrap();
             state.visible_since = resumed;
             state.frames.invalidate();
         }
-        assert!(!guard(frame.video.time));
-        assert!(!guard(resumed));
+        assert!(!guard(frame.stamp()));
+        assert!(!guard(FrameStamp {
+            seq: 2,
+            observed_at: resumed,
+            ..frame.stamp()
+        }));
         {
             let mut state = session.feed.state.lock().unwrap();
             let stamp = state.frames.stamp(2, resumed, (1, 1));
             assert!(state.frames.record(stamp));
-            state.frame = Some(QuestionFrame::new(2, resumed, RgbaImage::new(1, 1)));
+            state.frame = Some(QuestionFrame::from_capture(
+                session.feed.capture_id,
+                2,
+                resumed,
+                RgbaImage::new(1, 1),
+            ));
         }
-        assert!(guard(resumed));
+        assert!(guard(session.question_frame().unwrap().stamp()));
         let resized = resumed + Duration::from_millis(100);
         let restored = resized + Duration::from_millis(100);
         {
@@ -1421,15 +1465,34 @@ mod tests {
             let a = state.frames.stamp(4, restored, (1, 1));
             assert!(state.frames.record(b));
             assert!(state.frames.record(a));
-            state.frame = Some(QuestionFrame::new(4, restored, RgbaImage::new(1, 1)));
+            state.frame = Some(QuestionFrame::from_capture(
+                session.feed.capture_id,
+                4,
+                restored,
+                RgbaImage::new(1, 1),
+            ));
         }
-        assert!(!guard(resumed));
-        assert!(!guard(resized));
-        assert!(guard(restored));
+        assert!(!guard(FrameStamp {
+            seq: 2,
+            observed_at: resumed,
+            ..frame.stamp()
+        }));
+        assert!(!guard(FrameStamp {
+            seq: 3,
+            observed_at: resized,
+            size: (8, 4),
+            ..frame.stamp()
+        }));
+        let stamp = session.question_frame().unwrap().stamp();
+        assert!(guard(stamp));
+        assert!(!guard(FrameStamp {
+            capture_id: FrameLedger::default().capture_id(),
+            ..stamp
+        }));
         let weak = Arc::downgrade(&session.feed);
         drop(session);
         assert!(weak.upgrade().is_none());
-        assert!(!guard(Instant::now()));
+        assert!(!guard(stamp));
     }
 
     #[test]
@@ -1459,7 +1522,12 @@ mod tests {
             let mut state = session.feed.state.lock().unwrap();
             let stamp = state.frames.stamp(2, now, (8, 4));
             assert!(state.frames.record(stamp));
-            state.frame = Some(QuestionFrame::new(2, now, RgbaImage::new(8, 4)));
+            state.frame = Some(QuestionFrame::from_capture(
+                session.feed.capture_id,
+                2,
+                now,
+                RgbaImage::new(8, 4),
+            ));
         }
         let sample = GameObservation {
             seq: 2,
@@ -1502,7 +1570,12 @@ mod tests {
             let mut state = session.feed.state.lock().unwrap();
             let stamp = state.frames.stamp(seq, time, (1, 1));
             assert!(state.frames.record(stamp));
-            state.frame = Some(QuestionFrame::new(seq, time, RgbaImage::new(1, 1)));
+            state.frame = Some(QuestionFrame::from_capture(
+                session.feed.capture_id,
+                seq,
+                time,
+                RgbaImage::new(1, 1),
+            ));
         };
         let publish = |seq, time| {
             session.feed.publish_game(
@@ -1541,10 +1614,19 @@ mod tests {
         let session = mock_session(0, RgbaImage::new(1, 1), Duration::ZERO);
         let reader = session.video_source();
         let guard = session.question_guard();
+        let stamp = session
+            .feed
+            .state
+            .lock()
+            .unwrap()
+            .frame
+            .as_ref()
+            .unwrap()
+            .stamp();
         let weak = Arc::downgrade(&session.feed);
         assert!(session.video().is_none());
         assert!(session.question_frame().is_none());
-        assert!(!guard(Instant::now()));
+        assert!(!guard(stamp));
         assert!(session.feed.state.lock().unwrap().frame.is_none());
         drop(session);
         assert!(weak.upgrade().is_none());
