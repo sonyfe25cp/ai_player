@@ -19,6 +19,42 @@ fn reports_full_deterministic_provenance_fixture_as_json() {
 }
 
 #[test]
+fn authorized_sandbox_exercises_the_actual_offline_entry() {
+    let result = Command::new(env!("CARGO_BIN_EXE_xideng-arena"))
+        .arg("authorized-sandbox")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["schema"], "xideng-arena/1");
+    assert_eq!(report["scenario"], "authorized-sandbox");
+    assert_eq!(report["synthetic"], true);
+    assert_eq!(report["total"], 28);
+    assert_eq!(report["passed"], report["total"]);
+    let probes = report["probes"].as_array().unwrap();
+    assert_eq!(probes.len(), 28);
+    for state in [
+        "submitted",
+        "verified",
+        "unknown",
+        "cancelled",
+        "rejected",
+        "expired",
+        "failed",
+        "blocked",
+    ] {
+        assert!(
+            probes.iter().any(|p| p["observed"] == state),
+            "missing {state}"
+        );
+    }
+}
+
+#[test]
 fn rejects_unknown_scenario_and_supports_help() {
     let result = Command::new(env!("CARGO_BIN_EXE_xideng-arena"))
         .arg("unsupported")

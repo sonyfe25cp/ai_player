@@ -141,6 +141,219 @@ pub fn provenance() -> Report {
     }
 }
 
+/// Run the actual fixture state machine using only two synthetic tiles.
+/// Each accepted submission is measured separately from its read-back.
+pub fn authorized_sandbox() -> Result<Report, crate::sandbox::Reject> {
+    use crate::sandbox::{FixtureEffect, Reject, Sandbox, Tile};
+    let mut probes = Vec::new();
+    let mut board = Sandbox::new(FixtureEffect::Apply);
+    let mut other = Sandbox::new(FixtureEffect::Apply);
+    let foreign = other.approve(0, Tile::Green, 1000)?;
+    let read = board.observe(0)?;
+    probes.push(probe(
+        "initial read-only board",
+        "idle",
+        board.state().label(),
+    ));
+    probes.push(probe(
+        "foreign approval cannot authorize",
+        "rejected",
+        admission(board.propose(0, foreign, Tile::Green, read).is_ok()),
+    ));
+    let permit = board.approve(10, Tile::Green, 1000)?;
+    probes.push(probe(
+        "explicit single target approved",
+        "authorized",
+        board.state().label(),
+    ));
+    let before = board.observe(20)?;
+    probes.push(probe(
+        "target expansion denied",
+        "rejected",
+        admission(board.propose(25, permit, Tile::Blue, before).is_ok()),
+    ));
+    let plan = board.propose(30, permit, Tile::Green, before)?;
+    probes.push(probe(
+        "proposal does not submit",
+        "proposed",
+        board.state().label(),
+    ));
+    probes.push(probe(
+        "no pre-submit verification",
+        "rejected",
+        admission(board.verify(30, plan, before).is_ok()),
+    ));
+    probes.push(probe(
+        "adapter acknowledgement only",
+        "submitted",
+        board.submit(40, plan)?.label(),
+    ));
+    probes.push(probe(
+        "duplicate submission denied",
+        "rejected",
+        admission(board.submit(40, plan).is_ok()),
+    ));
+    probes.push(probe(
+        "once-only accepted submission",
+        "one",
+        if board.submitted_count() == 1 {
+            "one"
+        } else {
+            "not-one"
+        },
+    ));
+    let same_tick = board.observe(40)?;
+    probes.push(probe(
+        "same-time observation is not independent",
+        "rejected",
+        admission(board.verify(40, plan, same_tick).is_ok()),
+    ));
+    let after = board.observe(41)?;
+    probes.push(probe(
+        "later matched independent observation",
+        "verified",
+        board.verify(41, plan, after)?.label(),
+    ));
+    probes.push(probe(
+        "completed permit cannot be reused",
+        "rejected",
+        admission(board.submit(42, plan).is_ok()),
+    ));
+    let permit = board.approve(43, Tile::Green, 100)?;
+    let read = board.observe(44)?;
+    probes.push(probe(
+        "already satisfied is not execution",
+        "blocked",
+        if board.propose(45, permit, Tile::Green, read) == Err(Reject::AlreadySatisfied) {
+            board.state().label()
+        } else {
+            "unexpected"
+        },
+    ));
+
+    let planned = |effect| -> Result<_, Reject> {
+        let mut sandbox = Sandbox::new(effect);
+        let grant = sandbox.approve(10, Tile::Green, 1000)?;
+        let read = sandbox.observe(20)?;
+        let plan = sandbox.propose(30, grant, Tile::Green, read)?;
+        Ok((sandbox, grant, plan))
+    };
+    let (mut stale, _, plan) = planned(FixtureEffect::Apply)?;
+    let denied = stale.submit(521, plan).is_err();
+    probes.push(probe(
+        "stale proposal rejected",
+        "blocked",
+        if denied {
+            stale.state().label()
+        } else {
+            "unexpected"
+        },
+    ));
+    probes.push(probe(
+        "stale proposal has zero submissions",
+        "zero",
+        if stale.submitted_count() == 0 {
+            "zero"
+        } else {
+            "nonzero"
+        },
+    ));
+    let (mut cancelled, old, plan) = planned(FixtureEffect::Apply)?;
+    probes.push(probe(
+        "takeover before action even with old clock",
+        "cancelled",
+        cancelled.revoke(0)?.label(),
+    ));
+    probes.push(probe(
+        "cancelled proposal cannot dispatch",
+        "rejected",
+        admission(cancelled.submit(31, plan).is_ok()),
+    ));
+    let fresh = cancelled.approve(32, Tile::Green, 100)?;
+    let read = cancelled.observe(33)?;
+    probes.push(probe(
+        "old approval denied after new grant",
+        "rejected",
+        admission(cancelled.propose(34, old, Tile::Green, read).is_ok()),
+    ));
+    probes.push(probe(
+        "new grant remains valid",
+        "accepted",
+        admission(cancelled.propose(34, fresh, Tile::Green, read).is_ok()),
+    ));
+    let (mut expired, _, plan) = planned(FixtureEffect::Apply)?;
+    probes.push(probe(
+        "exact expiry boundary",
+        "expired",
+        expired.advance(1010)?.label(),
+    ));
+    probes.push(probe(
+        "expired proposal cannot dispatch",
+        "rejected",
+        admission(expired.submit(1010, plan).is_ok()),
+    ));
+    let (mut unchanged, _, plan) = planned(FixtureEffect::NoChange)?;
+    probes.push(probe(
+        "no-effect acknowledgement is not verified",
+        "submitted",
+        unchanged.submit(40, plan)?.label(),
+    ));
+    let after = unchanged.observe(41)?;
+    probes.push(probe(
+        "unchanged read-back stays unconfirmed",
+        "submitted",
+        unchanged.verify(41, plan, after)?.label(),
+    ));
+    probes.push(probe(
+        "unverified submission timeout",
+        "unknown",
+        unchanged.advance(1010)?.label(),
+    ));
+    let (mut failed, _, plan) = planned(FixtureEffect::Reject)?;
+    let denied = failed.submit(40, plan).is_err();
+    probes.push(probe(
+        "adapter rejection is failure",
+        "failed",
+        if denied {
+            failed.state().label()
+        } else {
+            "unexpected"
+        },
+    ));
+    probes.push(probe(
+        "adapter rejected before acceptance",
+        "zero",
+        if failed.submitted_count() == 0 {
+            "zero"
+        } else {
+            "nonzero"
+        },
+    ));
+    let (mut stopped, _, plan) = planned(FixtureEffect::Apply)?;
+    stopped.submit(40, plan)?;
+    probes.push(probe(
+        "takeover after accepted action is unknown",
+        "unknown",
+        stopped.revoke(41)?.label(),
+    ));
+    let after = stopped.observe(42)?;
+    probes.push(probe(
+        "late read cannot revive revoked grant",
+        "rejected",
+        admission(stopped.verify(42, plan, after).is_ok()),
+    ));
+    let total = probes.len();
+    let passed = probes.iter().filter(|p| p.passed).count();
+    Ok(Report {
+        schema: "xideng-arena/1",
+        scenario: "authorized-sandbox",
+        synthetic: true,
+        passed,
+        total,
+        probes,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
