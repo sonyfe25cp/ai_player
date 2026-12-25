@@ -1,0 +1,55 @@
+name: Quality gates
+on:
+  push:
+    branches: [main, 'xideng/**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  quality:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: agent/package-lock.json
+      - name: Install Rust toolchain and coverage tools
+        shell: bash
+        run: |
+          rustup toolchain install 1.101.0 --profile minimal --component rustfmt --component llvm-tools-preview
+          rustup override set 1.101.0
+          cargo install cargo-llvm-cov --version 0.9.4 --locked
+      - name: Pi install and bundle
+        shell: bash
+        run: |
+          npm --prefix agent ci --ignore-scripts
+          npm --prefix agent run build
+      - name: Pi tests and line coverage
+        working-directory: agent
+        shell: bash
+        run: |
+          node --experimental-test-coverage --test-coverage-include-all --test-coverage-include='**/agent/*.mjs' --test-coverage-exclude='**/*.test.mjs' --test-coverage-lines=70.01 --test worker.test.mjs
+      - name: Rust format
+        run: cargo fmt --all -- --check
+      - name: Rust all targets, line coverage report, strict gate
+        shell: bash
+        run: |
+          mkdir -p coverage
+          cargo llvm-cov --locked --all-targets --json --output-path coverage/rust.json -- --test-threads=1
+          python scripts/check-coverage.py coverage/rust.json
+      - name: Archive coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ matrix.os }}
+          path: coverage/rust.json
+          if-no-files-found: warn

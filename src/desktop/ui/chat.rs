@@ -500,7 +500,11 @@ impl App {
         let frozen = question_images::Frozen::new(frame, &self.options);
         let bounds = vec2(context.content_rect().width(), 152.) * context.pixels_per_point();
         let load = |name, rgba: &image::RgbaImage| {
-            context.load_texture(name, display_image(rgba, bounds), egui::TextureOptions::LINEAR)
+            context.load_texture(
+                name,
+                display_image(rgba, bounds),
+                egui::TextureOptions::LINEAR,
+            )
         };
         self.texture = Some([
             load("frozen-game-preview", &frozen.video.preview),

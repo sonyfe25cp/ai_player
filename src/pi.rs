@@ -280,6 +280,32 @@ struct Worker {
     events: mpsc::Receiver<Value>,
 }
 
+// Resolve the executable in the caller's trusted PATH before clearing the
+// worker environment. On Unix an env-cleared Command may otherwise search
+// only /bin:/usr/bin, which breaks non-system Node installations.
+fn development_node() -> Result<PathBuf> {
+    let name = if cfg!(windows) { "node.exe" } else { "node" };
+    let path = std::env::var_os("PATH").context("无法定位 Node：缺少 PATH")?;
+    for dir in std::env::split_paths(&path).filter(|dir| dir.is_absolute()) {
+        let candidate = dir.join(name);
+        let Ok(metadata) = candidate.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o111 == 0 {
+                continue;
+            }
+        }
+        return candidate.canonicalize().context("无法解析 Node 路径");
+    }
+    bail!("未在绝对 PATH 目录中找到 Node.js，请检查 Node.js 22.19+")
+}
+
 fn command() -> Result<Command> {
     let mut cmd;
     if let Some(version) = option_env!("XIDENG_VERSION").filter(|s| !s.is_empty()) {
@@ -300,7 +326,7 @@ fn command() -> Result<Command> {
                 .is_dir(),
             "Pi 尚未安装，请运行 npm --prefix agent ci --ignore-scripts。"
         );
-        cmd = Command::new("node");
+        cmd = Command::new(development_node()?);
         cmd.arg(root.join("main.mjs"));
     }
     // No NODE_OPTIONS preloads or provider environment variables in the worker.

@@ -490,7 +490,11 @@ impl App {
                 ui.hyperlink_to(format!("{}  ↗", item.name), item.source);
                 ui.label(item.hint);
             }
-            ui.label(egui::RichText::new(agent.source(&self.options.game)).color(MUTED).size(12.));
+            ui.label(
+                egui::RichText::new(agent.source(&self.options.game))
+                    .color(MUTED)
+                    .size(12.),
+            );
         }
     }
 
@@ -1171,6 +1175,7 @@ mod tests {
             target: String::new(),
         };
         Snapshot {
+            seq: 1,
             time,
             player: Some(PlayerReading {
                 name: name.into(),

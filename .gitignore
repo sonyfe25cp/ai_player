@@ -2,8 +2,6 @@
 /dist/
 /agent/node_modules/
 /agent/build/
-/README.md
-/docs/
 .env
 .env.*
 *.exe
@@ -18,3 +16,9 @@ settings.json
 models.dat
 models.*.tmp
 *.log
+
+# Local quality reports; never publish raw captures or test logs.
+/coverage/
+/benchmarks/results/
+
+__pycache__/

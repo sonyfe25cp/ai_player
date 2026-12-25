@@ -1,0 +1,35 @@
+# 溪灯 · Xideng
+
+面向游戏的实时多模态陪伴与协作 Agent。Windows 原生 Rust 应用，使用游戏窗口画面、语音和明确授权的上下文帮助玩家理解当前场景。
+
+现有版本：**0.16**。M1–M6 正在开发，未发布新版本。新功能、测试状态以 [CHANGELOG](CHANGELOG.md)、[路线图](docs/roadmap.md) 和 [质量报告](docs/quality.md) 为准。
+
+## 已有能力（0.16）
+
+- 窗口捕捉、Windows OCR、局部视觉识别与 HUD 分析。
+- 本地语音识别与可选在线视觉模型、语音播报。
+- 游戏知识包、剧情解读、任务提示、对话与用户控制的记忆。
+- 已有 WoW Forever 场景协议、离线回放及明确授权的交互边界；只在游戏规则允许的环境使用。联机环境优先采用观察、讨论和玩家自行操作。
+- 输入不由模型直接持有；权限撤销、用户接管、画面失效和独立核验不可绕过。
+
+## 开发
+
+需要 Rust stable（edition 2024）和 Node.js 22.19+。Windows 实机桌面端需要 Windows SDK、OCR 语言能力及相关本地模型。
+
+```sh
+npm --prefix agent ci --ignore-scripts
+npm --prefix agent run build
+npm --prefix agent test
+cargo fmt --all -- --check
+cargo test --locked --all-targets
+```
+
+正式 Windows 打包见 `scripts/package.ps1`；构建与源码推送分离，未经验证的分支不可作为正式发布。
+
+- [WoW Forever 场景与 CLI](games/wow-forever/README.md)
+- [迭代路线图](docs/roadmap.md) · [质量门槛](docs/quality.md) · [提交日志](docs/commit-log.md)
+- [文档站源码](docs/index.html)。GitHub Pages 需在仓库启用并验证，未启用前不宣称已上线。
+
+## 隐私与范围
+
+默认以玩家选择的窗口为边界。只读观察不授予操作权限；在线模式可能向所选模型服务发送必要窗口画面或语音。记录、凭据及私人游戏会话不得提交 Git。项目不提供规避反作弊、伪装真人、未经授权输入或联机自动战斗功能的新增实现。

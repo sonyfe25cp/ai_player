@@ -441,6 +441,7 @@ mod tests {
                 target: String::new(),
             };
             Snapshot {
+                seq: 1,
                 time: at(ms),
                 player: None,
                 result: model::recognize(&observation),

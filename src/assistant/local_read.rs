@@ -265,7 +265,10 @@ mod tests {
     fn remote_level_must_match_a_local_read_of_the_same_frame() {
         let verify = |raw, ocr| LevelCheck::for_question("我现在几级？", raw, ocr).unwrap();
         let check = verify(Some(READ), Some(OCR));
-        assert_eq!(check.review("本人头像显示 **27 级**。"), "本人头像显示 **27 级**。");
+        assert_eq!(
+            check.review("本人头像显示 **27 级**。"),
+            "本人头像显示 **27 级**。"
+        );
         for reply in [
             "你是52级。",
             "显示为7级。",

@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="溪灯 Xideng 游戏原生多模态 Agent：产品文档、开发路线和真实质量门槛。">
+<title>溪灯 Xideng · 游戏实时伙伴</title>
+<style>
+:root {color-scheme: dark;--ink:#eeeae2;--muted:#a7b5bc;--bg:#111c20;--surface:#1c2e34;--line:#36515b;--accent:#f3c580}
+*{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 system-ui,-apple-system,sans-serif}
+main{max-width:1080px;padding:32px 24px 72px;margin:auto} header{padding:48px 0 36px;border-bottom:1px solid var(--line)}
+.eyebrow{letter-spacing:.1em;color:var(--accent);font-size:13px;font-weight:700} h1{font-size:clamp(2.6rem,9vw,5.4rem);line-height:1;margin:.4em 0 .3em}
+h2{font-size:clamp(1.4rem,4vw,2.2rem);margin-top:44px} p{color:var(--muted);max-width:68ch} a{color:var(--accent);text-underline-offset:4px} a:focus-visible{outline:2px solid var(--accent);outline-offset:5px}
+.badge{display:inline-block;border:1px solid var(--line);border-radius:99px;padding:6px 12px;margin:4px 8px 4px 0;color:var(--ink);font-size:14px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr));gap:12px}
+.card{padding:20px;background:var(--surface);border:1px solid var(--line);border-radius:12px}.card h3{margin:0;color:var(--ink)}
+.steps{list-style:none;padding:0}.steps li{display:grid;grid-template-columns:minmax(64px,auto) 1fr;gap:16px;border-bottom:1px solid var(--line);padding:14px 0}
+.steps b{color:var(--accent)}nav{display:flex;flex-wrap:wrap;gap:16px;margin-top:24px}
+footer{margin-top:44px;color:var(--muted);font-size:14px}.status{color:var(--accent);font-weight:600}
+</style>
+</head>
+<body><main><header>
+<div class="eyebrow">XIDENG / GAME-NATIVE MULTIMODAL AGENT</div>
+<h1>溪灯</h1>
+<p>理解玩家正在经历的游戏世界，持续看、听、交流与协作。玩家始终可以选择静默、停止或接管。</p>
+<span class="badge">当前基线 0.16</span><span class="badge status">M1 开发中</span><span class="badge">Windows · Rust</span>
+<nav aria-label="项目文档"><a href="https://github.com/sonyfe25cp/ai_player">代码仓库</a><a href="https://github.com/sonyfe25cp/ai_player/blob/xideng/m1-m6/docs/roadmap.md">路线图</a><a href="https://github.com/sonyfe25cp/ai_player/blob/xideng/m1-m6/docs/quality.md">质量门槛</a><a href="https://github.com/sonyfe25cp/ai_player/blob/xideng/m1-m6/docs/commit-log.md">迭代记录</a></nav>
+</header>
+<section><h2>游戏原生的四种能力</h2><div class="grid">
+<div class="card"><h3>剧情解读</h3><p>围绕当前人物、地点、任务和剧情上下文交流；版本化知识及剧透控制持续完善。</p></div>
+<div class="card"><h3>攻略提示</h3><p>结合当前画面和来自知识包的证据，提供可核实的玩法建议。</p></div>
+<div class="card"><h3>战术讨论</h3><p>结合玩家语音与观测进行讨论；跨帧事件复盘是路线图中的迭代目标。</p></div>
+<div class="card"><h3>授权协作</h3><p>仅用于规则允许的受控交互，明确许可、独立确认、随时停止。</p></div>
+</div></section>
+<section><h2>开发进度</h2><p>以下是规划，不是发布声明。里程碑必须通过全量测试和严格大于 70% 的代码覆盖率门槛才算完成。</p>
+<ol class="steps"><li><b>M1</b><span>感知与统一状态 <span class="status">· 开发中</span></span></li><li><b>M2</b><span>全双工语音 · 待开发</span></li><li><b>M3</b><span>版本化知识与剧情 · 待开发</span></li><li><b>M4</b><span>时序记忆与快慢推理 · 待开发</span></li><li><b>M5</b><span>授权协作 · 待开发</span></li><li><b>M6</b><span>适配器及发布质量 · 待开发</span></li></ol></section>
+<footer>项目文档不包含私人游戏会话、窗口截图、录音或访问凭据。 <a href="https://github.com/sonyfe25cp/ai_player/commits/xideng/m1-m6/">开发分支 Git 记录</a></footer>
+</main></body></html>

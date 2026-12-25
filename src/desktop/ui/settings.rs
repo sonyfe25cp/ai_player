@@ -140,7 +140,15 @@ impl App {
                         },
                     );
                 });
-                section(ui, if self.watch.live.is_some() { "当前在线解说" } else { "模型配置" }, |ui| self.model_preferences(ui));
+                section(
+                    ui,
+                    if self.watch.live.is_some() {
+                        "当前在线解说"
+                    } else {
+                        "模型配置"
+                    },
+                    |ui| self.model_preferences(ui),
+                );
                 if (self.auto_attach, self.local_model_preferences()) != before {
                     self.save_model_preferences();
                 }

@@ -12,6 +12,7 @@ use azeroth_companion::{
     knowledge,
     model::{GAME, Observation, Recognition, recognize},
     realtime::VideoFrame,
+    session_state::{EvidenceAge, FrameLedger, FrameStamp},
 };
 use image::{GenericImageView, RgbaImage, imageops};
 use std::{
@@ -123,6 +124,7 @@ impl Options {
 }
 
 pub struct Snapshot {
+    pub seq: u64,
     pub time: Instant,
     // This is a sample from this exact frame. No cached reads are re-counted
     // as independent observations or included in the recognition protocol.
@@ -224,6 +226,7 @@ struct Feed {
 
 struct FeedState {
     stopped: bool,
+    frames: FrameLedger,
     visible_since: Instant,
     dialog_since: Option<Instant>,
     game: Option<GameOcr>,
@@ -256,6 +259,7 @@ impl Feed {
             // Invalidate both the displayed frame and in-flight work so a
             // restore cannot re-publish images from before minimization.
             state.frame = None;
+            state.frames.invalidate();
             state.activity = Activity::default();
             if let Some(game) = &mut state.game {
                 game.samples.clear();
@@ -327,6 +331,7 @@ impl Feed {
     fn stop(&self) {
         let mut state = self.state.lock().unwrap();
         state.stopped = true;
+        state.frames.invalidate();
         state.frame = None;
     }
 }
@@ -346,6 +351,7 @@ impl Session {
             hwnd: choice.id,
             state: Mutex::new(FeedState {
                 stopped: false,
+                frames: FrameLedger::default(),
                 visible_since: Instant::now(),
                 dialog_since: None,
                 game: None,
@@ -401,6 +407,14 @@ impl Session {
                     let Some(mut state) = stream.live().filter(|s| time >= s.visible_since) else {
                         continue;
                     };
+                    let stamp = FrameStamp {
+                        seq: frame.video.seq,
+                        observed_at: frame.video.time,
+                        size: frame.original.dimensions(),
+                    };
+                    if !state.frames.record(stamp) {
+                        continue;
+                    }
                     state.activity.observe(time, change);
                     state.frame.replace(frame)
                 };
@@ -516,6 +530,23 @@ impl Session {
                     .then_some((time, reading))
             })
             .collect()
+    }
+
+    /// A late recognition result from before hiding or resizing must not
+    /// reach companion dialogue, even if it has the same dimensions again.
+    pub fn valid_snapshot(&self, snapshot: &Snapshot) -> bool {
+        self.feed.live().is_some_and(|state| {
+            snapshot.time >= state.visible_since
+                && state.frames.status(
+                    FrameStamp {
+                        seq: snapshot.seq,
+                        observed_at: snapshot.time,
+                        size: snapshot.frame_size,
+                    },
+                    Instant::now(),
+                    Duration::from_secs(6),
+                ) == EvidenceAge::Fresh
+        })
     }
 
     pub fn minimized(&self) -> bool {
@@ -708,6 +739,7 @@ fn analyze(
         original: frame,
     } = sample;
     let time = video.time;
+    let seq = video.seq;
     let forever = options.game == GAME;
     let mut observation = Observation {
         game: options.game.clone(),
@@ -798,6 +830,7 @@ fn analyze(
     let server = remote.is_some();
     let result = remote.unwrap_or_else(|| recognize(&observation));
     Ok(Snapshot {
+        seq,
         time,
         player,
         observation,
@@ -1186,12 +1219,19 @@ mod tests {
         let mut frame = QuestionFrame::new(1, Instant::now(), image);
         let now = Instant::now() - age;
         Arc::get_mut(&mut frame.video).unwrap().time = now;
+        let mut frames = FrameLedger::default();
+        assert!(frames.record(FrameStamp {
+            seq: frame.video.seq,
+            observed_at: now,
+            size: frame.original.dimensions(),
+        }));
         Session {
             control: None,
             feed: Arc::new(Feed {
                 hwnd,
                 state: Mutex::new(FeedState {
                     stopped: false,
+                    frames,
                     visible_since: now,
                     dialog_since: None,
                     game: None,
@@ -1201,6 +1241,52 @@ mod tests {
             }),
             latest: Arc::new(Mutex::new(None)),
         }
+    }
+
+    #[test]
+    fn companion_snapshot_requires_published_provenance_after_resize() {
+        let session = Session::synthetic_image(RgbaImage::new(8, 4), Duration::from_secs(1));
+        let initial = session.question_frame().unwrap();
+        let observation = Observation {
+            game: GAME.into(),
+            minimap: String::new(),
+            tracker: String::new(),
+            target: String::new(),
+        };
+        let snapshot = Snapshot {
+            seq: initial.video.seq,
+            time: initial.video.time,
+            frame_size: initial.original.dimensions(),
+            result: recognize(&observation),
+            observation,
+            player: None,
+            server: false,
+            dialog: None,
+        };
+        assert!(session.valid_snapshot(&snapshot));
+        {
+            let mut state = session.feed.state.lock().unwrap();
+            let changed = snapshot.time + Duration::from_millis(100);
+            assert!(state.frames.record(FrameStamp {
+                seq: 2,
+                observed_at: changed,
+                size: (12, 9),
+            }));
+            assert!(state.frames.record(FrameStamp {
+                seq: 3,
+                observed_at: changed + Duration::from_millis(100),
+                size: snapshot.frame_size,
+            }));
+        }
+        assert!(!session.valid_snapshot(&snapshot));
+        let restored = Snapshot {
+            seq: 3,
+            time: snapshot.time + Duration::from_millis(200),
+            ..snapshot
+        };
+        assert!(session.valid_snapshot(&restored));
+        session.feed.state.lock().unwrap().frames.invalidate();
+        assert!(!session.valid_snapshot(&restored));
     }
 
     #[test]

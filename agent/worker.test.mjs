@@ -35,7 +35,7 @@ const fixtures = {
 
 async function exchange(entry, request, respond, expectedCode = 0, expectedText = "收到。", host = fixtures) {
   const env = {};
-  for (const key of ["SystemRoot", "WINDIR", "TEMP", "TMP"]) {
+  for (const key of ["SystemRoot", "WINDIR", "TEMP", "TMP", "NODE_V8_COVERAGE"]) {
     if (process.env[key]) env[key] = process.env[key];
   }
   const child = spawn(process.execPath, [entry], {

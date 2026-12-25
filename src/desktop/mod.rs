@@ -48,7 +48,6 @@ use capture::{Choice, Options, Session, Snapshot};
 use eframe::egui::{self, Color32, pos2};
 use fixture::{fixture, probe};
 use review_voice::{DraftVoice, Review};
-use ui::theme;
 use std::{
     path::PathBuf,
     sync::{
@@ -59,6 +58,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use ui::theme;
 
 const ACCENT: Color32 = Color32::from_rgb(235, 194, 121);
 const TEXT: Color32 = Color32::from_rgb(233, 235, 232);
@@ -480,7 +480,8 @@ impl App {
                     match result {
                         Ok(mut answer) => {
                             if !answer.trim().is_empty()
-                                && let Some(which) = pending.as_ref().and_then(|p| p.remote_capability)
+                                && let Some(which) =
+                                    pending.as_ref().and_then(|p| p.remote_capability)
                             {
                                 self.note_model_use(which);
                             }
@@ -568,6 +569,10 @@ impl App {
         let minimized = session.minimized();
         let next = session.latest.lock().unwrap().take();
         let video = session.video().filter(|f| f.time.elapsed() < FRAME_MAX_AGE);
+        let snapshot_expired = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|frame| !fresh(frame) || !session.valid_snapshot(frame));
         if minimized || (video.is_none() && self.watch.has_picture()) {
             if self.watch.live.is_some() {
                 self.stop_live();
@@ -584,7 +589,7 @@ impl App {
             self.texture = None;
             self.gate.reset_candidate();
         }
-        if self.snapshot.as_ref().is_some_and(|frame| !fresh(frame)) {
+        if snapshot_expired {
             self.snapshot = None;
             self.refresh_live_context();
             self.gate.reset_candidate();
@@ -597,7 +602,14 @@ impl App {
         self.poll_master_query(context);
         if let Some(next) = next {
             match next {
-                Ok(frame) if video.is_some() && fresh(&frame) => {
+                Ok(frame)
+                    if video.is_some()
+                        && fresh(&frame)
+                        && self
+                            .session
+                            .as_ref()
+                            .is_some_and(|session| session.valid_snapshot(&frame)) =>
+                {
                     self.capture_error = None;
                     let frame = Arc::new(frame);
                     self.snapshot = Some(frame.clone());
@@ -1376,7 +1388,10 @@ mod tests {
                 key: String::new(),
             };
             app.models = providers::Models::new(true);
-            app.session = Some(Session::synthetic_image(image::RgbaImage::new(320, 180), Duration::ZERO));
+            app.session = Some(Session::synthetic_image(
+                image::RgbaImage::new(320, 180),
+                Duration::ZERO,
+            ));
             app.watch
                 .update_picture(app.session.as_ref().unwrap().video().as_ref());
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
@@ -1407,13 +1422,18 @@ mod tests {
                     .unwrap_or_else(|| panic!("找不到 {name} @ {size:?}"))
             };
             let pointer = |app: &mut App, pos, pressed| {
-                let _ = draw(app, vec![
-                    egui::Event::PointerMoved(pos),
-                    egui::Event::PointerButton {
-                        pos, button: egui::PointerButton::Primary,
-                        pressed, modifiers: egui::Modifiers::NONE,
-                    },
-                ]);
+                let _ = draw(
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
             };
             let click = |app: &mut App, name: &str| {
                 let _ = draw(app, vec![]);
@@ -1431,19 +1451,43 @@ mod tests {
             assert!((switch.y - settings.y).abs() < 2.);
             assert!((80.0..140.0).contains(&(settings.x - switch.x)));
             assert!(!app.control.enabled());
-            for name in ["看图提问", "按一下说话", "连续语音", "预览附图", "停止捕捉", "上一个问题"] {
+            for name in [
+                "看图提问",
+                "按一下说话",
+                "连续语音",
+                "预览附图",
+                "停止捕捉",
+                "上一个问题",
+            ] {
                 locate(&output, name);
             }
-            for name in ["提问时自动附带当前画面", "输入设备", "AI 看图执行", "一键接入", "允许操作游戏", "播报音色"] {
-                assert!(!output.shapes.iter().any(|s| matches!(&s.shape,
-                    egui::Shape::Text(t) if t.galley.text() == name)), "主界面仍显示 {name}");
+            for name in [
+                "提问时自动附带当前画面",
+                "输入设备",
+                "AI 看图执行",
+                "一键接入",
+                "允许操作游戏",
+                "播报音色",
+            ] {
+                assert!(
+                    !output.shapes.iter().any(|s| matches!(&s.shape,
+                    egui::Shape::Text(t) if t.galley.text() == name)),
+                    "主界面仍显示 {name}"
+                );
             }
             assert!(app.auto_attach && app.watch.live.is_none());
             click(&mut app, "设置");
             assert!(app.settings_open);
             let overview = draw(&mut app, vec![]);
             let mut previous = 0.;
-            for label in ["文本问答", "截图问答", "定时看图", "游戏操作决策", "实时视频模型", "本地模型"] {
+            for label in [
+                "文本问答",
+                "截图问答",
+                "定时看图",
+                "游戏操作决策",
+                "实时视频模型",
+                "本地模型",
+            ] {
                 let position = locate(&overview, label);
                 assert!(position.y > previous);
                 previous = position.y;
@@ -1475,15 +1519,24 @@ mod tests {
             // A manual attachment works without OCR and survives navigation,
             // but Enter must never bypass explicit confirmation.
             assert!(app.snapshot.is_none());
-            app.session = Some(Session::synthetic_image(image::RgbaImage::new(320, 180), Duration::ZERO));
+            app.session = Some(Session::synthetic_image(
+                image::RgbaImage::new(320, 180),
+                Duration::ZERO,
+            ));
             let frame = app.session.as_ref().unwrap().question_frame().unwrap();
             click(&mut app, "预览附图");
             assert!(app.frozen.is_some() && app.texture.is_some());
-            assert!(Arc::ptr_eq(&app.frozen.as_ref().unwrap().video, &frame.video));
+            assert!(Arc::ptr_eq(
+                &app.frozen.as_ref().unwrap().video,
+                &frame.video
+            ));
             assert_eq!(Arc::strong_count(&frame.original), 2);
             click(&mut app, "设置");
             let key = |key| egui::Event::Key {
-                key, physical_key: None, pressed: true, repeat: false,
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
                 modifiers: egui::Modifiers::NONE,
             };
             let _ = draw(&mut app, vec![key(egui::Key::Escape)]);

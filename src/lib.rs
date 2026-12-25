@@ -9,4 +9,5 @@ pub mod model;
 pub mod orders;
 pub mod pi;
 pub mod realtime;
+pub mod session_state;
 pub mod vision;
