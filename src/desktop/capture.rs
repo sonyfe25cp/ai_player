@@ -6,10 +6,10 @@ pub use quest_dialog::{DialogAction, QuestDialog};
 
 use anyhow::{Context as _, Result, ensure};
 use azeroth_companion::{
+    adapter::ReadOnlyAdapter,
     assistant,
     companion_state::PlayerReading,
     game::Observation as GameObservation,
-    knowledge,
     model::{GAME, Observation, Recognition, recognize},
     realtime::VideoFrame,
     session_state::{CaptureId, CaptureStats, EvidenceAge, FrameLedger, FrameStamp},
@@ -844,6 +844,7 @@ fn analyze(
     } = sample;
     let time = video.time;
     let seq = video.seq;
+    let adapter = ReadOnlyAdapter::for_game(&options.game);
     let forever = options.game == GAME;
     let mut observation = Observation {
         game: options.game.clone(),
@@ -929,10 +930,12 @@ fn analyze(
     .then(|| assistant::remote_recognize(&observation).ok())
     .flatten()
     .filter(|answer| {
-        knowledge::revision(&observation.game).as_deref() == Some(answer.revision.as_str())
+        adapter
+            .pack_info()
+            .is_some_and(|pack| pack.revision == answer.revision)
     });
     let server = remote.is_some();
-    let result = remote.unwrap_or_else(|| recognize(&observation));
+    let result = remote.unwrap_or_else(|| adapter.recognize_or_empty(&observation));
     Ok(Snapshot {
         capture_id: stream.capture_id,
         seq,

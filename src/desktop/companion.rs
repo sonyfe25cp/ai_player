@@ -754,6 +754,18 @@ impl App {
             if !stopped || busy {
                 ui.colored_label(MUTED, "停止捕捉并等当前请求结束后，可切换游戏。");
             }
+            let adapter = azeroth_companion::adapter::ReadOnlyAdapter::for_game(&self.options.game);
+            let capability = match adapter.kind() {
+                azeroth_companion::adapter::AdapterKind::WowForever => "永恒服布局及只读观测",
+                azeroth_companion::adapter::AdapterKind::GenericPack => {
+                    "通用知识包 · OCR 实体匹配（无永恒服 HUD 能力）"
+                }
+                _ => "未找到支持的游戏适配器",
+            };
+            ui.colored_label(
+                MUTED,
+                format!("只读适配器：{capability}。不自动识别客户端版本，不授权输入。"),
+            );
             ui.colored_label(MUTED, r"知识包目录  %LOCALAPPDATA%\Xideng\knowledge");
             for error in knowledge::diagnostics() {
                 ui.colored_label(ACCENT, error);

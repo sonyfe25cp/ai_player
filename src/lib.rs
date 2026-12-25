@@ -1,3 +1,4 @@
+pub mod adapter;
 pub mod arena;
 pub mod assistant;
 pub mod cc_switch;

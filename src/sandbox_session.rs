@@ -172,20 +172,23 @@ fn emit(
     name: &'static str,
     error: Option<Fault>,
 ) -> io::Result<()> {
-    let receipt = session.board.receipt();
+    let readback = crate::adapter::ReadOnlyAdapter::sandbox()
+        .observe_sandbox(&session.board)
+        .map_err(|error| io::Error::other(format!("synthetic readback rejected: {error:?}")))?;
+    let receipt = readback.receipt;
     let event = Event {
         schema: "xideng-sandbox-session/1",
         synthetic: true,
         index,
         event: name,
-        virtual_ms: session.board.clock_ms(),
+        virtual_ms: readback.virtual_ms,
         ok: error.is_none(),
         error,
         receipt,
-        latest_observation: session.board.latest_evidence(),
+        latest_observation: readback.latest_observation,
         submission_accepted: receipt.submission_accepted(),
         independently_verified: receipt.independently_verified(),
-        total_submissions: session.board.submitted_count(),
+        total_submissions: readback.total_submissions,
     };
     serde_json::to_writer(&mut *output, &event).map_err(io::Error::other)?;
     output.write_all(b"\n")?;

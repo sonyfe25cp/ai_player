@@ -65,12 +65,15 @@ impl Recognition {
 }
 
 impl Observation {
-    pub fn valid(&self) -> bool {
+    pub(crate) fn bounded(&self) -> bool {
         self.game.len() <= 64
             && [&self.minimap, &self.tracker, &self.target]
                 .iter()
                 .all(|text| text.len() <= 8192)
-            && crate::knowledge::supports(&self.game)
+    }
+
+    pub fn valid(&self) -> bool {
+        self.bounded() && crate::knowledge::supports(&self.game)
     }
 }
 

@@ -128,8 +128,21 @@ pub struct KnowledgeScope {
 }
 
 impl KnowledgeScope {
+    pub(crate) fn game(&self) -> &str {
+        &self.game
+    }
+
     pub fn info(&self) -> Option<&GameInfo> {
         self.pack.as_ref().map(|p| &p.info)
+    }
+
+    /// Recognition uses the same pinned immutable pack as knowledge lookup.
+    /// It never reads the current registry again or accepts a different game.
+    pub(crate) fn recognize_observation(&self, observation: &Observation) -> Option<Recognition> {
+        if observation.game != self.game || !observation.bounded() {
+            return None;
+        }
+        self.pack.as_ref().map(|pack| pack.recognize(observation))
     }
 
     pub fn search(&self, query: &str, limit: usize) -> SearchReport {
@@ -752,6 +765,18 @@ pub fn scope(game: &str) -> KnowledgeScope {
     }
 }
 
+/// Capture all available pack references under a single registry read.
+pub(crate) fn scopes() -> Vec<KnowledgeScope> {
+    catalog()
+        .packs
+        .iter()
+        .map(|(game, pack)| KnowledgeScope {
+            game: game.clone(),
+            pack: Some(pack.clone()),
+        })
+        .collect()
+}
+
 /// Return up to 16 ranked results. Unknown games never fall back to WoW.
 pub fn search(game: &str, query: &str, limit: usize) -> Vec<Evidence> {
     catalog()
@@ -762,14 +787,7 @@ pub fn search(game: &str, query: &str, limit: usize) -> Vec<Evidence> {
 }
 
 pub(crate) fn recognize(observation: &Observation) -> Recognition {
-    let catalog = catalog();
-    if let Some(pack) = catalog.packs.get(&observation.game) {
-        return pack.recognize(observation);
-    }
-    Recognition {
-        revision: String::new(),
-        matches: vec![],
-    }
+    crate::adapter::ReadOnlyAdapter::for_game(&observation.game).recognize_or_empty(observation)
 }
 
 #[cfg(test)]
@@ -903,6 +921,69 @@ mod tests {
         assert!(recognize(&observation).matches.is_empty());
         assert!(search(&observation.game, &observation.minimap, 4).is_empty());
         assert!(revision(&observation.game).is_none());
+    }
+
+    #[test]
+    fn read_only_adapter_uses_generic_pack_without_wow_capabilities_and_pins_recognition() {
+        use crate::adapter::{AdapterError, AdapterKind, Capability, ReadOnlyAdapter};
+        let scope = |doc: Document| KnowledgeScope {
+            game: doc.game.clone(),
+            pack: Some(Arc::new(Pack::compile(doc).unwrap())),
+        };
+        let old = ReadOnlyAdapter::from_scope(scope(example()));
+        let mut replacement = example();
+        replacement.version = "demo-2.0".into();
+        replacement.revision = "cloud-harbor-v2".into();
+        let new = ReadOnlyAdapter::from_scope(scope(replacement));
+        let descriptor = old.descriptor();
+        assert_eq!(descriptor.kind, AdapterKind::GenericPack);
+        assert!(
+            descriptor
+                .capabilities
+                .contains(&Capability::OcrEntityMatching)
+        );
+        assert!(!descriptor.capabilities.contains(&Capability::WowHudLayout));
+        assert!(
+            !descriptor
+                .capabilities
+                .contains(&Capability::ConfirmedMapLevelTimeline)
+        );
+        assert!(!descriptor.input_dispatch && !descriptor.installed_client_verified);
+        let observation = Observation {
+            game: "cloud-harbor".into(),
+            minimap: "Old Pier".into(),
+            tracker: "点亮灯塔".into(),
+            target: "守塔人".into(),
+        };
+        let previous = old
+            .recognize_ocr(&observation, Some("demo-1.0"), Some("cloud-harbor-v1"))
+            .unwrap();
+        assert_eq!(previous.revision, "cloud-harbor-v1");
+        assert!(
+            previous
+                .matches
+                .iter()
+                .all(|m| m.id == "zone:pier" || m.id == "quest:lantern" || m.id == "npc:keeper")
+        );
+        assert_eq!(previous.matches.len(), 3);
+        assert_eq!(
+            new.recognize_ocr(&observation, None, None)
+                .unwrap()
+                .revision,
+            "cloud-harbor-v2"
+        );
+        assert!(matches!(
+            old.recognize_ocr(&observation, None, Some("cloud-harbor-v2")),
+            Err(AdapterError::RevisionMismatch)
+        ));
+        assert_eq!(
+            old.search("点亮灯塔", 1).unwrap().pack.unwrap().revision,
+            "cloud-harbor-v1"
+        );
+        assert_eq!(
+            new.search("点亮灯塔", 1).unwrap().pack.unwrap().revision,
+            "cloud-harbor-v2"
+        );
     }
 
     #[test]
