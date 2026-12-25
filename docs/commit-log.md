@@ -15,5 +15,6 @@
 | M1 | [`9456903`](https://github.com/sonyfe25cp/ai_player/commit/9456903d41b1ad7af05b7368ec52bbd256363099) `M1 WIP: bind question attachments to exact capture identity`：同会话冻结图与跨会话拒绝的回归、帧身份传递 | M1 工程基线通过：Linux 297/297、95.0610%；Windows 591/591、84.1013%、8 真实环境用例未执行；Pi 47/47、95.55% |
 | M2 | [`090f141`](https://github.com/sonyfe25cp/ai_player/commit/090f141b6233d2a3c1a7a3285f29436444960fe7) `M2 WIP: opt-in voice rephrasing and latency telemetry`：最终转写的新问题优先、两阶段语音延迟统计 | Linux 299/299、95.0762%；Windows 594/594、84.1222%、8 真实环境用例未执行；Pi 47/47、95.55% |
 | M2 | [`bf7278c`](https://github.com/sonyfe25cp/ai_player/commit/bf7278cd59cfe456eb426630d41ad8e43ccfece1) `M2 WIP: bind voice-onset timing to accepted replies`：在本机、普通问答、实时和定时路径直接传递语音结束时间，消费和清除待答状态 | Linux 299/299、95.0762%；Windows 595/595、84.1331%、8 真实环境用例未执行；Pi 47/47、95.55% |
-| M2 | `M2 WIP: anchor voice questions to validated capture samples`：本地单帧时间关联、最终转写及会话复核、同帧 OCR | 待全平台 CI |
+| M2 | [`79e164f`](https://github.com/sonyfe25cp/ai_player/commit/79e164feb2548416b4146d1b6de63a646097cb26) `M2 WIP: anchor voice questions to validated capture samples`：本地单帧时间关联、最终转写及会话复核、同帧 OCR | Linux 299/299、95.0762%；Windows 595/595、84.1564%、8 真实环境用例未执行；Pi 47/47、95.55% |
+| M2 | `M2 WIP: opt-in verified voice barge-in during playback`：会话内实验插话、声纹/回声参考、播报代号与撤销 | 待全平台 CI 和真实设备验证 |
 | M3–M6 | 尚未实现 | 待开发 |

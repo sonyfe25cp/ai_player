@@ -385,3 +385,89 @@ fn installed_voices_with_background_dialogue() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn playback_barge_in_requires_opt_in_reference_final_identity_and_current_speech() {
+    use crate::desktop::Mood;
+    use crate::desktop::listening::{Overlap, Route};
+
+    let ctx = egui::Context::default();
+    // Each synthetic branch has an enrolled gate, a default-route filter, and
+    // a playback cancellation token. No real mic, speaker or model is opened.
+    for (opt_in, reference, final_ok, current, revoke, command) in [
+        (true, true, true, true, false, false),
+        (false, true, true, true, false, false),
+        (true, false, true, true, false, false),
+        (true, true, false, true, false, false),
+        (true, true, true, false, false, false),
+        (true, true, true, true, true, false),
+        (true, true, true, true, false, true),
+    ] {
+        let mut app = simulated_listener();
+        app.input.speaker.profile = Some(profile());
+        app.input.speaker.extractor = Some(Arc::new(fake_embedding));
+        app.input.barge_in = opt_in;
+        app.input.route = Route::Default;
+        assert_eq!(app.can_overlap(), opt_in);
+        app.mood = Mood::Speaking;
+        app.speech_id = 9;
+        let token = Arc::new(AtomicBool::new(false));
+        app.speaking_cancel = Some(token.clone());
+        app.input.overlap = Some(Overlap {
+            speech_id: if current { 9 } else { 8 },
+            reference_seen: false,
+        });
+        if reference {
+            app.input_event(&ctx, InputEvent::Playback("默认设备".into(), true));
+        }
+        app.input_event(&ctx, InputEvent::Candidate);
+        app.input_event(&ctx, InputEvent::SpeechStarted);
+        app.input_event(&ctx, InputEvent::Preview("这个任务".into()));
+        app.input_event(&ctx, InputEvent::SpeechEnded(std::time::Instant::now()));
+        assert!(!token.load(Ordering::Relaxed));
+        assert!(app.captions.is_empty());
+        if revoke {
+            app.input.route = Route::Off;
+        }
+        // A fake final gate outcome is enough to exercise dispatch; existing
+        // transcribe tests separately verify whole-clip matching before ASR.
+        let outcome = if final_ok {
+            Outcome::Question(
+                if command {
+                    "往前走"
+                } else {
+                    "这个任务怎么做？"
+                }
+                .into(),
+            )
+        } else {
+            Outcome::Filtered
+        };
+        app.input_event(&ctx, InputEvent::Done(Ok(outcome)));
+        let accepted = opt_in && reference && final_ok && current && !revoke && !command;
+        assert_eq!(token.load(Ordering::Relaxed), accepted);
+        assert_eq!(!app.captions.is_empty(), accepted);
+        assert!(!app.control.enabled());
+        assert!(app.input.overlap.is_none());
+    }
+}
+
+#[test]
+fn overlap_needs_ready_speaker_default_route_and_no_preview() {
+    use crate::desktop::listening::Route;
+    let mut app = simulated_listener();
+    app.input.barge_in = true;
+    assert!(!app.can_overlap());
+    app.input.speaker.profile = Some(profile());
+    assert!(!app.can_overlap());
+    app.input.speaker.extractor = Some(Arc::new(fake_embedding));
+    assert!(app.can_overlap());
+    app.input.route = Route::Device("unverified".into());
+    assert!(!app.can_overlap());
+    app.input.route = Route::Default;
+    app.narrator.previewing = true;
+    assert!(!app.can_overlap());
+    app.narrator.previewing = false;
+    app.stop_voice_input();
+    assert!(!app.can_overlap() && !app.input.barge_in);
+}

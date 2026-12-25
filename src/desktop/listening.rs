@@ -34,7 +34,7 @@ const WINDOW: usize = RATE / 50; // 20 ms, independent of device packet size
 const COMMAND_SILENCE: usize = 30 * WINDOW; // 600 ms
 const VOICE_FRAME_SKEW: Duration = Duration::from_millis(500);
 const ECHO_TAIL: Duration = Duration::from_millis(350);
-const CONTINUOUS_HINT: &str = "开启后逐句自动提问，和「按一下说话」共用附图设置。播报时暂停收音。周围谈话也可能发给模型并产生费用。";
+const CONTINUOUS_HINT: &str = "开启后逐句自动提问，和「按一下说话」共用附图设置。默认播报时暂停收音。周围谈话也可能发给模型并产生费用。";
 
 #[derive(Default)]
 pub(super) struct Meter {
@@ -584,6 +584,12 @@ enum Mode {
     Enroll,
 }
 
+#[derive(Clone, Copy)]
+struct Overlap {
+    speech_id: u64,
+    reference_seen: bool,
+}
+
 pub(super) struct Input {
     pub scanned: bool,
     refreshing: bool,
@@ -615,6 +621,8 @@ pub(super) struct Input {
     continuous: bool,
     // Separately opted-in; changing this policy discards buffered audio.
     new_question_priority: bool,
+    barge_in: bool,
+    overlap: Option<Overlap>,
     resume_at: Instant,
     finish: Arc<AtomicBool>,
 }
@@ -651,6 +659,8 @@ impl Default for Input {
             pending: None,
             continuous: false,
             new_question_priority: false,
+            barge_in: false,
+            overlap: None,
             resume_at: Instant::now(),
             finish: Arc::new(AtomicBool::new(false)),
         }
@@ -725,9 +735,20 @@ impl Input {
         self.preview.clear();
         self.ended = None;
         self.anchor = None;
+        self.overlap = None;
         self.early = None;
         self.speaking = false;
         self.candidate = false;
+    }
+
+    fn overlap_ready(&self) -> bool {
+        self.barge_in
+            && self.continuous
+            && self.ready()
+            && self.speaker.enabled()
+            && !self.speaker.blocked()
+            && self.route == Route::Default
+            && !self.local_only
     }
 
     fn ready(&self) -> bool {
@@ -794,6 +815,7 @@ impl App {
     // Changing the input source or model must not redirect a running session.
     pub(super) fn stop_voice_input(&mut self) {
         self.input.continuous = false;
+        self.input.barge_in = false;
         self.cancel_input();
     }
 
@@ -833,6 +855,7 @@ impl App {
     // in-flight utterance locally, even if it was a push-to-talk question.
     pub(super) fn finish_voice_locally(&mut self) {
         self.input.continuous = false;
+        self.input.barge_in = false;
         self.input.anchor = None;
         if self.listening_worker.is_some() || self.input.pending.is_some() {
             self.input.local_only = true;
@@ -935,7 +958,25 @@ impl App {
         }
     }
 
+    fn can_overlap(&self) -> bool {
+        self.input.overlap_ready() && !self.control.enabled() && !self.narrator.previewing
+    }
+
     pub(super) fn poll_voice(&mut self, context: &egui::Context) {
+        if self.mood == Mood::Speaking && self.can_overlap() && self.speaking_cancel.is_some() {
+            self.input.resume_at = Instant::now() + ECHO_TAIL;
+            if self.listening_worker.is_none() {
+                self.begin_recording(context, Mode::Continuous);
+            } else if self
+                .input
+                .overlap
+                .is_none_or(|o| o.speech_id != self.speech_id)
+            {
+                // A pre-playback worker cannot become an overlapping capture.
+                self.cancel_input();
+            }
+            return;
+        }
         if matches!(self.mood, Mood::Speaking | Mood::Listening) {
             if self.input.mode == Mode::Continuous {
                 self.cancel_input();
@@ -1035,6 +1076,12 @@ impl App {
         self.input.playback = None;
         self.input.reset_preview();
         self.input.mode = mode;
+        if mode == Mode::Continuous && self.mood == Mood::Speaking && self.can_overlap() {
+            self.input.overlap = Some(Overlap {
+                speech_id: self.speech_id,
+                reference_seen: false,
+            });
+        }
         self.input.question_busy = mode == Mode::Question
             && (self.input.question_busy
                 || self.mood == Mood::Thinking
@@ -1054,7 +1101,8 @@ impl App {
         let context = context.clone();
         let tx = self.tx.clone();
         let id = self.input.selected.clone();
-        let control_enabled = self.control.enabled() && !self.input.local_only;
+        let control_enabled =
+            self.control.enabled() && !self.input.local_only && self.input.overlap.is_none();
         self.listening_worker = Some(thread::spawn(move || {
             let send = |event| {
                 let _ = tx.send(Event::Input(event));
@@ -1099,6 +1147,9 @@ impl App {
                     && matches!(self.input.mode, Mode::Continuous | Mode::Question)
                 {
                     self.input.playback = Some((name, signal));
+                    if signal && let Some(overlap) = &mut self.input.overlap {
+                        overlap.reference_seen = true;
+                    }
                 }
             }
             InputEvent::Devices(result) => {
@@ -1204,6 +1255,7 @@ impl App {
                     .is_none_or(|c| c.load(Ordering::Relaxed));
                 join_voice(&mut self.listening_worker);
                 let automatic = self.input.mode == Mode::Continuous;
+                let overlap = self.input.overlap.take();
                 let ended = self.input.ended.take();
                 let anchor = self
                     .input
@@ -1216,13 +1268,47 @@ impl App {
                 }
                 self.input.reset_preview();
                 if cancelled
-                    || self.mood == Mood::Speaking
+                    || (self.mood == Mood::Speaking && overlap.is_none())
                     || (automatic && !self.input.continuous && !self.input.local_only)
                 {
                     if self.input.pending.is_none() {
                         self.input.local_only = false;
                     }
                     return;
+                }
+                if let Some(overlap) = overlap {
+                    if !self.can_overlap() || overlap.speech_id != self.speech_id {
+                        self.input.local_only = false;
+                        return;
+                    }
+                    // Overlapping capture always uses the enrolled speaker gate
+                    // and the default render echo filter. Only the FINAL question
+                    // may cancel playback; no recognized game commands in this path.
+                    if let Ok(Outcome::Question(text)) = &result {
+                        if !overlap.reference_seen
+                            || ended.is_none()
+                            || text.trim().is_empty()
+                            || self.game_request(text).is_some()
+                        {
+                            self.input.feedback =
+                                Some("播报期语音未确认或属于游戏指令，未发送。".into());
+                            return;
+                        }
+                        self.cancel_agent_answer();
+                        self.interrupt_agent();
+                        self.stop_speech();
+                        self.input.question_busy = false;
+                    } else if result
+                        .as_ref()
+                        .err()
+                        .is_some_and(|e| !e.is::<voice::UnclearSpeech>())
+                    {
+                        self.stop_voice_input();
+                        self.notice =
+                            "播报期间的回声过滤或转写不可用，连续语音已暂停，请检查设置后重启。"
+                                .into();
+                        return;
+                    }
                 }
                 if !automatic && !self.input.question_busy {
                     self.notice = "本机转写已完成。".into();
@@ -1304,6 +1390,9 @@ impl App {
                 .on_hover_text(CONTINUOUS_HINT)
                 .changed()
         {
+            if !self.input.continuous {
+                self.input.barge_in = false;
+            }
             self.clear_transcript();
         }
     }
@@ -1342,7 +1431,11 @@ impl App {
                 input.meter(ui, 48.);
             } else if input.continuous {
                 let status = if self.mood == Mood::Speaking {
-                    "播报中，暂停收音"
+                    if self.can_overlap() {
+                        "播报中，准备收音"
+                    } else {
+                        "播报中，暂停收音"
+                    }
                 } else if input.speaker.blocked() {
                     "声纹未就绪，已暂停"
                 } else if input.loading.is_some() {
@@ -1353,7 +1446,9 @@ impl App {
                 ui.colored_label(MUTED, status);
             }
             if input.continuous && active && !manual {
-                let (color, label) = if self.control.enabled() && !input.local_only {
+                let (color, label) = if input.overlap.is_some() {
+                    (ACCENT, "播报中 · 核对插话")
+                } else if self.control.enabled() && !input.local_only {
                     if self.voice_question_busy() {
                         (ACCENT, "接收指令 · 问答忙")
                     } else {
@@ -1513,6 +1608,7 @@ impl App {
                 .checkbox(&mut self.input.continuous, "连续语音")
                 .changed()
             {
+                if !self.input.continuous { self.input.barge_in = false; }
                 self.clear_transcript();
             }
             ui.colored_label(MUTED, CONTINUOUS_HINT);
@@ -1525,7 +1621,13 @@ impl App {
             {
                 self.clear_transcript();
             }
-            ui.colored_label(MUTED, "开启后，确认转写的新问题可以中断尚未回答的问题；不会根据预览或未确认声音打断。播报时仍暂停收音。");
+            ui.colored_label(MUTED, "开启后，确认转写的新问题可以中断尚未回答的问题；不会根据预览或未确认声音打断。");
+            let overlap_available = self.input.continuous && self.input.speaker.enabled()
+                && !self.input.speaker.blocked() && self.input.route == Route::Default;
+            if ui.add_enabled(overlap_available, egui::Checkbox::new(&mut self.input.barge_in, "播报时允许插话（实验）")).changed() {
+                self.clear_transcript();
+            }
+            ui.colored_label(MUTED, "仅在启用声纹和默认播放设备回声过滤时可用。最终通过本机声纹与转写核对的问句才中断播报；播报期间不处理游戏指令。默认关闭，试听不收音。");
         });
         ui.separator();
         ui.horizontal_wrapped(|ui| {
