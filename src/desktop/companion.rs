@@ -842,11 +842,24 @@ impl App {
     }
 
     pub(super) fn live_context(&self, query: &str, voice: bool) -> (Binding, TurnContext) {
+        self.live_context_for_sample(query, voice, false)
+    }
+
+    pub(super) fn live_context_for_sample(
+        &self,
+        query: &str,
+        voice: bool,
+        historical: bool,
+    ) -> (Binding, TurnContext) {
         let (model, destination) = self.watch.route();
         let binding = self
             .companion
             .binding(&self.options.game, &self.memory_route(destination));
-        let observed = super::current_snapshot(self.session.as_ref(), self.snapshot.as_deref())
+        // A speech-end historical sample is not necessarily the current OCR
+        // scene, including the scene cues used by notebook retrieval.
+        let observed = (!historical)
+            .then(|| super::current_snapshot(self.session.as_ref(), self.snapshot.as_deref()))
+            .flatten()
             .map(|f| &f.result);
         let context = self
             .companion
@@ -1037,7 +1050,7 @@ impl App {
                 _ => format!("【溪灯事件】{}", moment.prompt()),
             };
             self.companion.event = Some(moment);
-            self.ask_live(prompt, false, None);
+            self.ask_live(prompt, false, None, None);
         } else {
             let text = self.moment_line(&moment);
             self.remember_comment(&text, Some(&key));

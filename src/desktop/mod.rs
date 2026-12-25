@@ -824,7 +824,7 @@ impl App {
         }
         if self.watch.live.is_some() {
             self.companion.event = None;
-            self.ask_live(question, voice, voice_end);
+            self.ask_live(question, voice, voice_end, voice_anchor);
             return;
         }
         // A manual preview is independent of OCR. Only attach recognition

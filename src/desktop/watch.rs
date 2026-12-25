@@ -3,7 +3,7 @@ use super::{ACCENT, App, Mood, Options, Settings, Snapshot, egui, vitals::Vitals
 use azeroth_companion::{
     coach::Coach,
     realtime::{Event, Live, Provider, VideoFrame},
-    vision::Vision,
+    vision::{Vision, VoiceSample},
 };
 use std::{
     sync::Arc,
@@ -23,10 +23,10 @@ impl Connection {
         }
     }
 
-    fn ask(&self, question: String) -> anyhow::Result<()> {
+    fn ask(&self, question: String, sample: Option<VoiceSample>) -> anyhow::Result<()> {
         match self {
             Self::Realtime(s) => s.ask(question),
-            Self::Timed(s) => s.ask(question),
+            Self::Timed(s) => s.ask_with_sample(question, sample),
         }
     }
 
@@ -344,10 +344,26 @@ impl App {
         self.notice = "已停止在线解说。主动观察已切回本地。".into();
     }
 
-    pub(super) fn ask_live(&mut self, question: String, voice: bool, voice_end: Option<Instant>) {
+    pub(super) fn ask_live(
+        &mut self,
+        question: String,
+        voice: bool,
+        voice_end: Option<Instant>,
+        anchor: Option<super::QuestionFrame>,
+    ) {
         let Some(live) = &self.watch.live else { return };
         let event = self.companion.event.is_some();
-        let (binding, turn) = self.live_context(&question, voice);
+        let sample = if voice && !event && self.watch.timed() {
+            self.session.as_ref().and_then(|session| {
+                let frame = anchor?;
+                let stamp = frame.stamp();
+                let guard = session.question_guard();
+                VoiceSample::new(frame.video, voice_end?, move || guard(stamp))
+            })
+        } else {
+            None
+        };
+        let (binding, turn) = self.live_context_for_sample(&question, voice, sample.is_some());
         if self.watch.bailian() && turn.dialogue.is_some() {
             // Omni commits all buffered images. A private, text-only turn
             // must not inherit them or be added to the visual conversation.
@@ -371,7 +387,7 @@ impl App {
             shared.replace(turn);
         }
         self.companion.live_question = (!event).then(|| (question.clone(), binding));
-        match live.ask(question) {
+        match live.ask(question, sample) {
             Ok(()) => {
                 self.watch.partial.clear();
                 self.watch.pending_reply = Some(pending_reply);

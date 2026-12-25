@@ -21,6 +21,40 @@ const NO_VIDEO: &str = "窗口无新画面，已停止图文解说";
 
 type Source = Box<dyn Fn() -> Option<Arc<VideoFrame>> + Send>;
 
+// One previously captured sample, scoped to a confirmed speech turn. The
+// desktop supplies an exact capture-ledger guard, never a new capture source.
+pub struct VoiceSample {
+    frame: Arc<VideoFrame>,
+    valid: Box<dyn Fn() -> bool + Send>,
+}
+
+impl VoiceSample {
+    pub fn new(
+        frame: Arc<VideoFrame>,
+        ended: Instant,
+        valid: impl Fn() -> bool + Send + 'static,
+    ) -> Option<Self> {
+        let skew = ended
+            .saturating_duration_since(frame.time)
+            .max(frame.time.saturating_duration_since(ended));
+        let sample = Self {
+            frame,
+            valid: Box::new(valid),
+        };
+        (skew <= Duration::from_millis(500) && sample.valid()).then_some(sample)
+    }
+
+    fn valid(&self) -> bool {
+        self.frame.time.elapsed() <= MAX_FRAME_AGE && (self.valid)()
+    }
+}
+
+struct Question {
+    prompt: String,
+    context: Option<TurnContext>,
+    sample: Option<VoiceSample>,
+}
+
 struct Frame {
     seq: u64,
     time: Instant,
@@ -40,7 +74,7 @@ struct State {
     stopped: bool,
     generation: u64,
     active: bool,
-    pending: Option<String>,
+    pending: Option<Question>,
     next_auto: Instant,
     quiet: u8,
     last_frame: Option<Arc<Frame>>,
@@ -114,7 +148,11 @@ impl State {
     fn steer(&mut self, prompt: Option<String>) {
         self.generation += 1;
         self.active = false;
-        self.pending = prompt;
+        self.pending = prompt.map(|prompt| Question {
+            prompt,
+            context: None,
+            sample: None,
+        });
         self.quiet = 0;
         self.next_auto = Instant::now() + PERIOD;
         self.events
@@ -212,10 +250,35 @@ impl Vision {
     }
 
     pub fn ask(&self, question: String) -> Result<()> {
+        self.ask_with_sample(question, None)
+    }
+
+    pub fn ask_with_sample(&self, question: String, sample: Option<VoiceSample>) -> Result<()> {
         ensure!(!question.trim().is_empty(), "请输入问题");
         let mut state = self.0.state.lock().unwrap();
         ensure!(!state.stopped, "图文解说已停止");
         state.steer(Some(question.trim().chars().take(500).collect()));
+        if let Some(pending) = state.pending.as_mut() {
+            pending.context = self
+                .0
+                .agent
+                .as_ref()
+                .map(|agent| question_context(agent, &pending.prompt));
+            if !pending.prompt.starts_with("【溪灯事件】")
+                && pending
+                    .context
+                    .as_ref()
+                    .is_none_or(|c| c.dialogue.is_none())
+            {
+                pending.sample = sample.filter(VoiceSample::valid);
+                if pending.sample.is_some() {
+                    // Current local OCR may describe a different frame.
+                    if let Some(context) = &mut pending.context {
+                        context.observed = serde_json::Value::Null;
+                    }
+                }
+            }
+        }
         self.0.wake.notify_all();
         Ok(())
     }
@@ -243,7 +306,7 @@ impl Session {
             .context(NO_VIDEO)
     }
 
-    fn next(&self) -> Option<(u64, String, AutomaticPermit)> {
+    fn next(&self) -> Option<(u64, Question, AutomaticPermit)> {
         let mut state = self.state.lock().unwrap();
         loop {
             if state.stopped {
@@ -268,7 +331,15 @@ impl Session {
                 {
                     state.active = true;
                     state.next_auto = Instant::now() + PERIOD;
-                    return Some((state.generation, String::new(), permit));
+                    return Some((
+                        state.generation,
+                        Question {
+                            prompt: String::new(),
+                            context: None,
+                            sample: None,
+                        },
+                        permit,
+                    ));
                 }
             }
             // Check visibility even while the other worker is in blocking HTTP.
@@ -291,15 +362,21 @@ impl Session {
     }
 
     fn run(&self) {
-        while let Some((generation, prompt, permit)) = self.next() {
-            let context = self
-                .agent
-                .as_ref()
-                .map(|agent| question_context(agent, &prompt));
+        while let Some((generation, question, permit)) = self.next() {
+            let Question {
+                prompt,
+                context,
+                sample,
+            } = question;
+            let context = context.or_else(|| {
+                self.agent
+                    .as_ref()
+                    .map(|agent| question_context(agent, &prompt))
+            });
             let dialogue = context.as_ref().is_some_and(|c| c.dialogue.is_some());
             let result = match context {
                 Some(context) if dialogue => self.chat(generation, &prompt, &permit, context),
-                context => self.observe(generation, &prompt, &permit, context),
+                context => self.observe(generation, &prompt, &permit, context, sample),
             };
             let mut state = self.state.lock().unwrap();
             if state.stopped || state.generation != generation {
@@ -369,8 +446,11 @@ impl Session {
         prompt: &str,
         permit: &AutomaticPermit,
         context: Option<TurnContext>,
+        sample: Option<VoiceSample>,
     ) -> Result<Option<Event>> {
-        let frame = self.frame()?;
+        let latest = self.frame()?;
+        let sample = sample.filter(VoiceSample::valid);
+        let frame = sample.as_ref().map(|s| s.frame.clone()).unwrap_or(latest);
         let scene = Scene::sample(&frame.preview);
         let automatic = prompt.is_empty();
         let milestone = prompt.starts_with("【溪灯事件】");
@@ -413,6 +493,9 @@ impl Session {
         // No locks are held during JPEG compression or network I/O. Recheck
         // consent, visibility and freshness immediately before dispatch.
         self.frame()?;
+        if sample.as_ref().is_some_and(|s| !s.valid()) {
+            return Ok(Some(Event::Quiet));
+        }
         ensure!(current.time.elapsed() <= MAX_FRAME_AGE, NO_VIDEO);
         let (prior, previous) = {
             let mut state = self.state.lock().unwrap();
@@ -428,7 +511,8 @@ impl Session {
                 return Ok(None);
             }
             let prior = state.last_frame.clone().filter(|old| {
-                !milestone
+                sample.is_none()
+                    && !milestone
                     && !same
                     && old.time < current.time
                     && current.time.duration_since(old.time) <= COMPARISON_WINDOW
@@ -454,7 +538,7 @@ impl Session {
             .map(|context| Turn::begin(context, "timed", prompt, frames.len()))
             .transpose()?;
         self.frame()?;
-        if current.time.elapsed() > MAX_FRAME_AGE {
+        if current.time.elapsed() > MAX_FRAME_AGE || sample.as_ref().is_some_and(|s| !s.valid()) {
             return Ok(Some(Event::Quiet));
         }
         {
@@ -465,12 +549,24 @@ impl Session {
             {
                 return Ok(None);
             }
-            state.last_scene = Some(current.scene.clone());
-            state.last_frame = Some(current.clone());
+            if sample.as_ref().is_some_and(|s| !s.valid()) {
+                return Ok(Some(Event::Quiet));
+            }
+            // A historical speech sample is not the newest automatic scene.
+            if state
+                .last_frame
+                .as_ref()
+                .is_none_or(|old| old.time <= current.time)
+            {
+                state.last_scene = Some(current.scene.clone());
+                state.last_frame = Some(current.clone());
+            }
             state.uploaded += frames.len() as u64;
             let count = state.uploaded;
             state.emit(Event::Uploaded(count));
         }
+        // Only the encoded request needs to survive blocking model I/O.
+        drop(sample);
         let text = assistant::ask_frames_metered(
             &self.settings,
             prompt,
@@ -571,6 +667,94 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn speech_sample_uses_the_end_frame_or_falls_back_when_invalid() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let (settings, mut requests) = gateway().await;
+        let ended = Instant::now();
+        let earlier = frame(ended, 12);
+        let latest = frame(ended + Duration::from_millis(1), 230);
+        let expected = |f: &Arc<VideoFrame>| {
+            STANDARD.encode(
+                media::timed_jpeg(&f.preview, media::compact_detail(&f.preview, true)).unwrap(),
+            )
+        };
+        let normal = TurnContext {
+            model: settings.model.clone(),
+            observed: json!({"ocr":"newer-scene-ocr"}),
+            ..Default::default()
+        };
+        let shared = SharedContext::new(normal.clone());
+        shared.manage_automatic();
+        let feed = latest.clone();
+        let vision =
+            Vision::start_with_agent(&settings, false, move || Some(feed.clone()), shared.clone())
+                .unwrap();
+        assert!(matches!(event(&vision).await, Event::Ready));
+        assert!(
+            VoiceSample::new(earlier.clone(), ended + Duration::from_secs(1), || true).is_none()
+        );
+        assert!(
+            VoiceSample::new(
+                frame(ended - Duration::from_secs(4), 1),
+                ended - Duration::from_secs(4),
+                || true
+            )
+            .is_none()
+        );
+        let allowed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        for keep in [true, false] {
+            allowed.store(true, std::sync::atomic::Ordering::SeqCst);
+            let guard = allowed.clone();
+            let sample = VoiceSample::new(earlier.clone(), ended, move || {
+                guard.load(std::sync::atomic::Ordering::SeqCst)
+            })
+            .unwrap();
+            allowed.store(keep, std::sync::atomic::Ordering::SeqCst);
+            vision
+                .ask_with_sample("现在是什么？".into(), Some(sample))
+                .unwrap();
+            let (body, answer) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+            let wire = body.to_string();
+            assert!(wire.contains(&expected(if keep { &earlier } else { &latest })));
+            assert!(!wire.contains(&expected(if keep { &latest } else { &earlier })));
+            if keep {
+                assert!(!wire.contains("newer-scene-ocr"));
+            }
+            answer.send("本轮回答".into()).unwrap();
+            assert!(matches!(event(&vision).await, Event::Uploaded(_)));
+            assert!(matches!(event(&vision).await, Event::Final(_)));
+        }
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let guard = calls.clone();
+        let recent = frame(Instant::now(), 12);
+        let sample = VoiceSample::new(recent.clone(), recent.time, move || {
+            guard.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 3
+        })
+        .unwrap();
+        vision
+            .ask_with_sample("已经切换窗口？".into(), Some(sample))
+            .unwrap();
+        assert!(matches!(event(&vision).await, Event::Quiet));
+        assert!(requests.try_recv().is_err());
+        shared.replace(TurnContext {
+            dialogue: Some(Dialogue {
+                ask: false,
+                close: false,
+            }),
+            ..normal
+        });
+        let recent = frame(Instant::now(), 12);
+        let sample = VoiceSample::new(recent.clone(), recent.time, || true).unwrap();
+        vision
+            .ask_with_sample("我觉得挺好".into(), Some(sample))
+            .unwrap();
+        let (body, answer) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        assert!(!body.to_string().contains("image_url"));
+        answer.send("[=说]不错。".into()).unwrap();
+        assert!(matches!(event(&vision).await, Event::Final(_)));
     }
 
     #[tokio::test]
@@ -856,7 +1040,7 @@ mod tests {
         assert!(
             vision
                 .0
-                .observe(1, "", &AutomaticPermit::default(), None)
+                .observe(1, "", &AutomaticPermit::default(), None, None)
                 .unwrap()
                 .is_none()
         );
@@ -894,7 +1078,7 @@ mod tests {
         assert!(
             vision
                 .0
-                .observe(0, "", &AutomaticPermit::default(), None)
+                .observe(0, "", &AutomaticPermit::default(), None, None)
                 .unwrap()
                 .is_none()
         );
