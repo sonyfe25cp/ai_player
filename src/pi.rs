@@ -776,6 +776,21 @@ mod tests {
     }
 
     #[test]
+    fn pi_cannot_retrieve_a_labeled_spoiler_even_by_exact_id() {
+        let context = TurnContext {
+            model: "test".into(),
+            ..Default::default()
+        };
+        let mut turn = Turn::begin(context, "qa", "洛克莫丹的故事", 0).unwrap();
+        assert!(!turn.plan().supplement.contains("秘密会面的地方"));
+        assert!(!turn.plan().supplement.contains("story:loch-modan"));
+        turn.tools(&[json!({"id":"hidden","name":"search_knowledge","arguments":{"query":"story:loch-modan"}})]).unwrap();
+        let result = turn.plan().results[0]["text"].as_str().unwrap();
+        assert!(result.contains("no_match"));
+        assert!(!result.contains("秘密会面的地方") && !result.contains("story:loch-modan"));
+    }
+
+    #[test]
     fn smalltalk_is_text_only_and_does_not_load_the_game_or_regular_context() {
         let context = TurnContext {
             model: "test".into(),

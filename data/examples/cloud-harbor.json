@@ -41,6 +41,16 @@
       "name": "潮汐表",
       "keywords": ["涨潮时间", "退潮时间"],
       "hint": "码头告示牌上的潮汐表每天更新两次。"
+    },
+    {
+      "id": "story:lantern-ending",
+      "kind": "topic",
+      "name": "灯塔结局",
+      "aliases": ["灯塔秘密"],
+      "keywords": ["点亮灯塔"],
+      "hint": "（虚构示例）灯塔最后照亮的不是船队，而是一艘无人返航的观星船。",
+      "source": "https://example.org/cloud-harbor/ending",
+      "spoiler": true
     }
   ]
 }

@@ -137,6 +137,8 @@ pub(super) struct Companion {
     notes: Option<NoteView>,
     profile: String,
     search: String,
+    show_spoilers: bool,
+    spoiler_result: Option<knowledge::SearchReport>,
     games: Vec<GameInfo>,
     pub milestones: bool,
     tools: bool,
@@ -170,6 +172,8 @@ impl Companion {
             notes: None,
             profile: String::new(),
             search: String::new(),
+            show_spoilers: false,
+            spoiler_result: None,
             games: knowledge::games(),
             milestones: true,
             tools: true,
@@ -321,6 +325,8 @@ impl Companion {
     }
 
     pub fn clear_session(&mut self) {
+        self.show_spoilers = false;
+        self.spoiler_result = None;
         self.initiative.reset();
         self.discard_reflection();
         self.notes = None;
@@ -338,6 +344,8 @@ impl Companion {
     }
 
     pub fn reset_capture(&mut self) {
+        self.show_spoilers = false;
+        self.spoiler_result = None;
         self.initiative.reset();
         self.discard_reflection();
         self.anonymous_session = self.anonymous_session.wrapping_add(1);
@@ -467,6 +475,24 @@ impl App {
 
     pub(super) fn knowledge_search(&mut self, ui: &mut egui::Ui) {
         let agent = &mut self.companion;
+        if ui
+            .checkbox(&mut agent.show_spoilers, "本次会话允许查看剧透（仅本机）")
+            .changed()
+            && !agent.show_spoilers
+        {
+            agent.spoiler_result = None;
+        }
+        ui.colored_label(MUTED, "默认不展示已标记剧透。开启后输入或说“剧透：名称”，结果仅在本面板显示，不交给模型或语音播报。");
+        if agent.show_spoilers
+            && let Some(report) = &agent.spoiler_result
+        {
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.colored_label(ACCENT, "本机剧透结果");
+            });
+            Self::render_knowledge_report(ui, report);
+            ui.separator();
+        }
         ui.add(
             egui::TextEdit::singleline(&mut agent.search)
                 .margin(egui::Margin::symmetric(10, 9))
@@ -476,34 +502,78 @@ impl App {
         );
         let query = agent.search.trim();
         if !query.is_empty() {
-            let report = knowledge::scope(&self.options.game).search(query, 4);
-            match report.status {
-                knowledge::SearchStatus::Ambiguous => {
-                    ui.colored_label(MUTED, "发现同名资料，请核对 ID 或任务详情。");
+            let scope = knowledge::scope(&self.options.game);
+            let report = match knowledge::spoiler_query(query) {
+                Some(_) if !agent.show_spoilers => {
+                    ui.colored_label(MUTED, "请先开启本机剧透查看。");
+                    return;
                 }
-                knowledge::SearchStatus::Matched => {}
-                knowledge::SearchStatus::UnknownGame => {
-                    ui.colored_label(MUTED, "未载入此游戏的知识包。");
+                Some(query) => {
+                    scope.search_local(query, 4, None, None, knowledge::Disclosure::SpoilersOnly)
                 }
-                _ => {
-                    ui.colored_label(MUTED, "当前知识包里没有匹配的资料。");
-                }
+                None => scope.search(query, 4),
+            };
+            Self::render_knowledge_report(ui, &report);
+        }
+    }
+
+    fn render_knowledge_report(ui: &mut egui::Ui, report: &knowledge::SearchReport) {
+        match report.status {
+            knowledge::SearchStatus::Ambiguous => {
+                ui.colored_label(MUTED, "发现同名资料，请核对 ID 或任务详情。");
             }
-            for item in report.matches {
-                ui.hyperlink_to(format!("{} · {}  ↗", item.name, item.id), item.source);
-                ui.label(item.hint);
+            knowledge::SearchStatus::Matched => {}
+            knowledge::SearchStatus::UnknownGame => {
+                ui.colored_label(MUTED, "未载入此游戏的知识包。");
             }
-            if let Some(info) = report.pack {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "知识包声明 · {} / {}",
-                        info.version, info.revision
-                    ))
-                    .color(MUTED)
-                    .size(12.),
-                );
+            _ => {
+                ui.colored_label(MUTED, "当前知识包里没有匹配的资料。");
             }
         }
+        for item in &report.matches {
+            ui.hyperlink_to(format!("{} · {}  ↗", item.name, item.id), &item.source);
+            ui.label(&item.hint);
+        }
+        if let Some(info) = &report.pack {
+            ui.label(
+                egui::RichText::new(format!("知识包声明 · {} / {}", info.version, info.revision))
+                    .color(MUTED)
+                    .size(12.),
+            );
+        }
+    }
+
+    /// Spoiler commands deliberately bypass dialogue, history, remote models,
+    /// audio output, and automatic companion context.
+    pub(super) fn try_local_spoiler_question(&mut self, question: &str, attached: bool) -> bool {
+        let Some(query) = knowledge::spoiler_query(question) else {
+            return false;
+        };
+        self.cancel_agent_answer();
+        self.interrupt_agent();
+        self.stop_speech();
+        self.pending_caption = None;
+        self.companion.spoiler_result = None;
+        let outcome = if attached {
+            "剧透查询只在本机进行，请去掉附图后重试。"
+        } else if !self.companion.show_spoilers {
+            "默认隐藏剧透。可在游戏资料面板开启本机剧透查看。"
+        } else if query.is_empty() {
+            "请使用“剧透：名称”指定要查看的故事。"
+        } else {
+            let report = knowledge::scope(&self.options.game).search_local(
+                query,
+                4,
+                None,
+                None,
+                knowledge::Disclosure::SpoilersOnly,
+            );
+            self.companion.spoiler_result = Some(report);
+            "请在游戏资料面板查看本机剧透查询结果。"
+        };
+        self.caption("溪灯 · 本机资料", outcome.into());
+        self.notice = "本次查询未发送模型或语音服务，也不加入聊天记忆。".into();
+        true
     }
 
     pub(super) fn agent_controls(&mut self, ui: &mut egui::Ui, stopped: bool) {
@@ -536,6 +606,8 @@ impl App {
                             }
                         });
                     if ui.button("重新加载知识包").clicked() {
+                        agent.show_spoilers = false;
+                        agent.spoiler_result = None;
                         knowledge::reload();
                         agent.games = knowledge::games();
                         if !knowledge::supports(&self.options.game) {
@@ -1073,6 +1145,36 @@ mod tests {
     use super::super::{Event, PendingAnswer, Turn};
     use super::*;
     use azeroth_companion::companion_state::PlayerReading;
+
+    #[test]
+    fn explicit_spoiler_queries_stay_local_and_clear_on_capture_reset() {
+        let mut app = App::new();
+        let ctx = egui::Context::default();
+        app.options.game = model::GAME.into();
+        assert!(!app.companion.show_spoilers);
+        app.ask(&ctx, "剧透：洛克莫丹".into(), None);
+        assert!(app.companion.spoiler_result.is_none());
+        assert!(app.captions.last().unwrap().1.contains("默认隐藏剧透"));
+        app.companion.show_spoilers = true;
+        app.ask(&ctx, "剧透一下洛克莫丹".into(), None);
+        let report = app.companion.spoiler_result.as_ref().unwrap();
+        assert_eq!(report.matches[0].id, "story:loch-modan");
+        assert!(report.matches[0].hint.contains("秘密会面的地方"));
+        assert!(
+            app.captions
+                .iter()
+                .all(|(_, text)| !text.contains("秘密会面的地方"))
+        );
+        assert!(
+            app.pending_answer.is_none() && app.history.is_empty() && app.speaking_cancel.is_none()
+        );
+        assert_eq!(app.request_id, 0);
+        let binding = app.comment_binding();
+        let memory = app.companion.notebook(&binding).context("洛克莫丹", &[]);
+        assert!(!memory.contains("秘密会面的地方"));
+        app.companion.reset_capture();
+        assert!(!app.companion.show_spoilers && app.companion.spoiler_result.is_none());
+    }
 
     #[test]
     fn pi_worker_reads_sqlite_and_uses_the_selected_game_pack() -> Result<()> {

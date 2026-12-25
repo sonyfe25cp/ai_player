@@ -142,6 +142,7 @@ impl Early {
         let hud = azeroth_companion::assistant::focus::eligible(&question)
             || preview::player_analysis(&question);
         if app.options.game != azeroth_companion::model::GAME
+            || azeroth_companion::knowledge::spoiler_query(&question).is_some()
             || !hud
             || !app.auto_attach
             || !app.hybrid.ready()

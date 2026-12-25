@@ -20,5 +20,6 @@
 | M2 | [`39088d0`](https://github.com/sonyfe25cp/ai_player/commit/39088d069f7e9c79d0f151bedb083e86e3cb998d) `M2 WIP: isolate realtime text turns from queued visual uploads`：媒体代号、固定私密上下文、写线程撤销、恢复新帧 | Linux 301/301、95.0758%；Windows 599/599、84.1762%、8 真实环境用例未执行；Pi 47/47、95.55% |
 | M2 | [`565195a`](https://github.com/sonyfe25cp/ai_player/commit/565195a19f7d89a51f457c1ede36f1fd6783a02a) `M2 WIP: synchronize timed vision with accepted speech samples`：定时图文单帧、会话复核、私密上下文固定 | Linux 302/302、95.0989%；Windows 600/600、84.1769%、8 真实环境用例未执行；Pi 47/47、95.55% |
 | M2 | [`78ef57a`](https://github.com/sonyfe25cp/ai_player/commit/78ef57a98bde0e8f2d1e234b5c98165fa2c58696) `M2 WIP: anchor OpenAI realtime visual turns to confirmed speech`：历史单帧、媒体代号、写入前复核 | M2 工程基线通过：Linux 304/304、95.0680%；Windows 602/602、84.1945%、8 真实环境用例未执行；Pi 47/47、95.55% |
-| M3 | `M3 WIP: pin knowledge scope and expose versioned provenance`：每轮版本固定、来源证据、同名歧义、端点 | 待全平台 CI |
+| M3 | [`e13f39a`](https://github.com/sonyfe25cp/ai_player/commit/e13f39a2c8ac702c0404c8d418533de09cfca04e) `M3 WIP: pin knowledge scope and expose versioned provenance`：每轮版本固定、来源证据、同名歧义、端点 | Linux 307/307、95.1054%；Windows 605/605、84.2344%、8 真实环境用例未执行；Pi 49/49、95.53% |
+| M3 | `M3 WIP: default to spoiler-safe retrieval and local disclosure`：标记剧透、默认安全检索、明确本机查看 | 待全平台 CI |
 | M4–M6 | 尚未实现 | 待开发 |

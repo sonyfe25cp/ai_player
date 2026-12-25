@@ -35,6 +35,44 @@ pub enum SearchStatus {
     RevisionMismatch,
 }
 
+/// Explicit local disclosure only. Model and memory paths always use Safe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Disclosure {
+    Safe,
+    IncludeSpoilers,
+    SpoilersOnly,
+}
+
+impl Disclosure {
+    fn permits(self, spoiler: bool) -> bool {
+        match self {
+            Self::Safe => !spoiler,
+            Self::IncludeSpoilers => true,
+            Self::SpoilersOnly => spoiler,
+        }
+    }
+}
+
+/// Recognize explicit local spoiler requests without treating ordinary words
+/// such as "不要剧透" as a request to reveal anything.
+pub fn spoiler_query(text: &str) -> Option<&str> {
+    let text = text.trim();
+    for prefix in [
+        "剧透：",
+        "剧透:",
+        "剧透一下",
+        "剧透 ",
+        "spoiler:",
+        "Spoiler:",
+    ] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            return Some(rest.trim_start_matches([' ', '：', ':']).trim());
+        }
+    }
+    (text == "剧透").then_some("")
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct SearchReport {
     pub game: String,
@@ -42,6 +80,7 @@ pub struct SearchReport {
     pub expected_revision: Option<String>,
     pub pack: Option<GameInfo>,
     pub status: SearchStatus,
+    pub disclosure: Disclosure,
     pub matches: Vec<Evidence>,
 }
 
@@ -69,12 +108,31 @@ impl KnowledgeScope {
         expected_version: Option<&str>,
         expected_revision: Option<&str>,
     ) -> SearchReport {
+        self.search_local(
+            query,
+            limit,
+            expected_version,
+            expected_revision,
+            Disclosure::Safe,
+        )
+    }
+
+    /// Call only for an explicitly authorized local display or loopback query.
+    pub fn search_local(
+        &self,
+        query: &str,
+        limit: usize,
+        expected_version: Option<&str>,
+        expected_revision: Option<&str>,
+        disclosure: Disclosure,
+    ) -> SearchReport {
         let mut report = SearchReport {
             game: self.game.clone(),
             expected_version: expected_version.map(str::to_owned),
             expected_revision: expected_revision.map(str::to_owned),
             pack: self.info().cloned(),
             status: SearchStatus::UnknownGame,
+            disclosure,
             matches: Vec::new(),
         };
         let Some(pack) = self.pack.as_ref() else {
@@ -94,14 +152,16 @@ impl KnowledgeScope {
         }
         // Inspect the first two even with limit=1 so a same-name tie cannot
         // masquerade as a uniquely identified quest or NPC. Explicit IDs win.
-        let mut matches = pack.search(query, limit.max(2));
-        let ambiguous = pack.record(query.trim()).is_none()
+        let mut matches = pack.search_filtered(query, limit.max(2), disclosure);
+        let ambiguous = pack
+            .record(query.trim())
+            .is_none_or(|r| !disclosure.permits(r.spoiler))
             && matches.first().is_some_and(|first| {
                 let normalized = normalize(query);
                 let exact_alias_count = pack
                     .records
                     .iter()
-                    .filter(|r| r.labels.contains(&normalized))
+                    .filter(|r| disclosure.permits(r.spoiler) && r.labels.contains(&normalized))
                     .take(2)
                     .count();
                 exact_alias_count > 1
@@ -147,6 +207,8 @@ struct Entry {
     map_id: Option<String>,
     advice: Option<String>,
     #[serde(default)]
+    spoiler: bool,
+    #[serde(default)]
     aliases: Vec<String>,
     #[serde(default)]
     keywords: Vec<String>,
@@ -160,6 +222,7 @@ struct Record {
     keywords: Vec<String>,
     map_id: Option<String>,
     advice: Option<String>,
+    spoiler: bool,
 }
 
 struct Pack {
@@ -239,6 +302,12 @@ impl Pack {
                         .all(|v| label(v, 96) && !normalize(v).is_empty()),
                 "第 {line} 条的别名或关键词无效"
             );
+            // A labeled spoiler is a separate search-only topic, never a
+            // location/quest/NPC target that the recognition path could reveal.
+            ensure!(
+                !entry.spoiler || entry.kind == Kind::Topic,
+                "第 {line} 条剧透资料必须为独立 topic"
+            );
             let labels = std::iter::once(&entry.name)
                 .chain(&entry.aliases)
                 .map(|s| normalize(s))
@@ -249,6 +318,7 @@ impl Pack {
                 fact: entry.fact,
                 keywords: entry.keywords.iter().map(|s| normalize(s)).collect(),
                 advice: entry.advice,
+                spoiler: entry.spoiler,
                 map_id: entry.map_id,
                 evidence: Evidence {
                     id: entry.id,
@@ -353,8 +423,18 @@ impl Pack {
     }
 
     fn search(&self, query: &str, limit: usize) -> Vec<Evidence> {
+        self.search_filtered(query, limit, Disclosure::Safe)
+    }
+
+    fn search_filtered(&self, query: &str, limit: usize, disclosure: Disclosure) -> Vec<Evidence> {
         let raw = query.trim();
-        if limit == 0 || raw.is_empty() || raw.len() > 8192 {
+        if limit == 0
+            || raw.is_empty()
+            || raw.len() > 8192
+            || self
+                .record(raw)
+                .is_some_and(|record| !disclosure.permits(record.spoiler))
+        {
             return vec![];
         }
         let query = normalize(raw);
@@ -391,6 +471,9 @@ impl Pack {
         let partial = query.chars().nth(1).is_some();
         let mut ranked = Vec::new();
         for item in &self.records {
+            if !disclosure.permits(item.spoiler) {
+                continue;
+            }
             // A precise identifier or title beats a mention in another entry.
             // Keyword matches never introduce additional OCR candidates.
             let mut score = if raw == item.evidence.id { 1000 } else { 0 };
@@ -552,7 +635,9 @@ pub fn revision(game: &str) -> Option<String> {
 }
 
 pub fn get(game: &str, id: &str) -> Option<Evidence> {
-    Some(catalog().packs.get(game)?.record(id)?.evidence.clone())
+    let catalog = catalog();
+    let record = catalog.packs.get(game)?.record(id)?;
+    (!record.spoiler).then(|| record.evidence.clone())
 }
 
 /// Resolve a subzone to its parent, keeping towns from causing map-change events.
@@ -573,6 +658,9 @@ pub fn mentions(game: &str, text: &str) -> Vec<String> {
     let text = normalize(text);
     let mut names = Vec::new();
     for record in &pack.records {
+        if record.spoiler {
+            continue;
+        }
         for term in &record.labels {
             if term.chars().count() < 2 {
                 continue;
@@ -841,6 +929,71 @@ mod tests {
         fs::remove_file(portable).unwrap();
         fs::remove_dir(user).unwrap();
         fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn labeled_plot_details_are_outside_default_recognition_memory_and_queries() {
+        let scope = super::scope(GAME);
+        let visible = scope.search("洛克莫丹", 4);
+        assert_eq!(visible.disclosure, Disclosure::Safe);
+        let safe_wire = serde_json::to_string(&visible).unwrap();
+        for secret in ["story:loch-modan", "秘密会面的地方", "洛克莫丹历史细节"] {
+            assert!(!safe_wire.contains(secret));
+            assert!(
+                search(GAME, secret, 4)
+                    .iter()
+                    .all(|e| !e.id.starts_with("story:"))
+            );
+        }
+        assert!(get(GAME, "story:loch-modan").is_none());
+        assert!(!mentions(GAME, "洛克莫丹历史细节").contains(&"洛克莫丹历史细节".to_string()));
+        let result = recognize(&Observation {
+            game: GAME.into(),
+            minimap: "洛克莫丹".into(),
+            tracker: "洛克莫丹历史细节".into(),
+            target: "洛克莫丹历史细节".into(),
+        });
+        assert!(result.matches.iter().all(|e| !e.hint.contains("秘密会面")));
+        let reveal = scope.search_local(
+            "洛克莫丹",
+            4,
+            Some("国服 1.60.1.71542"),
+            Some(REVISION),
+            Disclosure::SpoilersOnly,
+        );
+        assert_eq!(reveal.matches.len(), 1);
+        assert_eq!(reveal.matches[0].id, "story:loch-modan");
+        assert!(reveal.matches[0].hint.contains("秘密会面"));
+        assert_eq!(reveal.matches[0].source, "https://wuxianwow.com/atlas/1432");
+        assert!(
+            scope
+                .search_local(
+                    "洛克莫丹",
+                    4,
+                    None,
+                    Some("wrong"),
+                    Disclosure::IncludeSpoilers
+                )
+                .matches
+                .is_empty()
+        );
+        let demo = Pack::compile(example()).unwrap();
+        assert!(demo.search("灯塔结局", 4).is_empty());
+        assert!(
+            demo.search_filtered("灯塔结局", 4, Disclosure::SpoilersOnly)[0]
+                .hint
+                .contains("无人返航")
+        );
+        assert!(demo.search("无人返航", 4).is_empty());
+        assert!(spoiler_query("不要剧透：灯塔").is_none());
+        assert!(spoiler_query("剧透控制").is_none());
+        assert_eq!(spoiler_query("剧透：灯塔"), Some("灯塔"));
+        assert_eq!(spoiler_query("剧透一下洛克莫丹"), Some("洛克莫丹"));
+        assert_eq!(spoiler_query("剧透"), Some(""));
+        assert_eq!(spoiler_query("spoiler: ending"), Some("ending"));
+        let mut invalid = example();
+        invalid.entries[0].spoiler = true;
+        assert!(Pack::compile(invalid).is_err());
     }
 
     #[test]

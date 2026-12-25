@@ -804,6 +804,9 @@ impl App {
     ) {
         self.control.forget_click();
         self.companion.prioritize_question();
+        if self.try_local_spoiler_question(&question, attachment.is_some()) {
+            return;
+        }
         // A manually attached preview always keeps its approved destination.
         let master = attachment
             .is_none()

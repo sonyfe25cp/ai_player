@@ -5,7 +5,7 @@ use std::{
 };
 
 pub const GAME: &str = "wow-forever";
-pub const REVISION: &str = "forever-71542-v3";
+pub const REVISION: &str = "forever-71542-v4";
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

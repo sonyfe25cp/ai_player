@@ -24,6 +24,8 @@ struct KnowledgeQuery {
     expected_version: Option<String>,
     expected_revision: Option<String>,
     limit: Option<usize>,
+    #[serde(default)]
+    allow_spoilers: bool,
 }
 
 async fn search_knowledge(
@@ -46,11 +48,16 @@ async fn search_knowledge(
     {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
-    Ok(Json(knowledge::scope(&request.game).search_expected(
+    Ok(Json(knowledge::scope(&request.game).search_local(
         &request.query,
         limit,
         request.expected_version.as_deref(),
         request.expected_revision.as_deref(),
+        if request.allow_spoilers {
+            knowledge::Disclosure::IncludeSpoilers
+        } else {
+            knowledge::Disclosure::Safe
+        },
     )))
 }
 
@@ -93,6 +100,7 @@ mod tests {
             expected_version: None,
             expected_revision: Some(REVISION.into()),
             limit: Some(1),
+            allow_spoilers: false,
         };
         let Json(hit) = search_knowledge(Json(request())).await.unwrap();
         assert_eq!(hit.status, knowledge::SearchStatus::Matched);
@@ -113,6 +121,24 @@ mod tests {
         .unwrap();
         assert_eq!(missing.status, knowledge::SearchStatus::UnknownGame);
         assert!(missing.matches.is_empty());
+        let Json(safe) = search_knowledge(Json(KnowledgeQuery {
+            query: "洛克莫丹".into(),
+            limit: Some(4),
+            ..request()
+        }))
+        .await
+        .unwrap();
+        assert!(safe.matches.iter().all(|e| !e.id.starts_with("story:")));
+        let Json(disclosed) = search_knowledge(Json(KnowledgeQuery {
+            query: "洛克莫丹".into(),
+            limit: Some(4),
+            allow_spoilers: true,
+            ..request()
+        }))
+        .await
+        .unwrap();
+        assert!(disclosed.matches.iter().any(|e| e.id == "story:loch-modan"));
+        assert_eq!(disclosed.disclosure, knowledge::Disclosure::IncludeSpoilers);
         for invalid in [
             KnowledgeQuery {
                 limit: Some(17),
