@@ -47,6 +47,87 @@ pub struct TimelineView {
     pub events: Vec<TimelineEvent>,
 }
 
+/// Deliberately narrow, whole-utterance local requests. Never route a general
+/// tactical question or an imperative through the observation-only path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewQuery {
+    Map,
+    Level,
+    Overview,
+}
+
+impl ReviewQuery {
+    pub fn parse(text: &str) -> Option<Self> {
+        let compact: String = text
+            .chars()
+            .filter(|c| !c.is_whitespace() && !matches!(c, '？' | '?' | '。' | '！' | '!'))
+            .collect();
+        match compact.as_str() {
+            "刚才地图变化"
+            | "刚才地图有什么变化"
+            | "上一个地图"
+            | "上一个地图是哪"
+            | "上一个地图是哪里"
+            | "上一个地图是哪儿" => Some(Self::Map),
+            "最近等级变化" | "刚才等级变化" | "刚才等级有什么变化" => {
+                Some(Self::Level)
+            }
+            "最近观测复盘" | "复盘：近期观测" | "复盘:近期观测" => {
+                Some(Self::Overview)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn answer(self, view: &TimelineView, now: Instant) -> String {
+        if view.game.is_none() {
+            return "当前没有可核对的连续观测记录，无法确认刚才发生了什么。".into();
+        }
+        let age = |stamp: FrameStamp| now.saturating_duration_since(stamp.observed_at).as_secs();
+        let map = || {
+            view.last_zone.as_ref().map_or_else(
+                || "地点未确认".to_owned(),
+                |r| format!("上次确认地点：{}（{}秒前）", r.value, age(r.stamp)),
+            )
+        };
+        let level = || {
+            view.last_level.as_ref().map_or_else(
+                || "等级未确认".to_owned(),
+                |r| format!("上次确认等级：{}（{}秒前）", r.value, age(r.stamp)),
+            )
+        };
+        let lines = match self {
+            Self::Map => vec![map()],
+            Self::Level => vec![level()],
+            Self::Overview => vec![map(), level()],
+        };
+        let mut answer = lines.join("。");
+        let mut count = 0;
+        for event in &view.events {
+            let change = match (&event.change, self) {
+                (Change::Map { from, to }, Self::Map | Self::Overview) => {
+                    format!("地图：{from} → {to}")
+                }
+                (Change::Level { from, to }, Self::Level | Self::Overview) => {
+                    format!("等级读数：{from} → {to}")
+                }
+                _ => continue,
+            };
+            answer.push_str(&format!("。{}秒前确认{change}", age(event.after)));
+            count += 1;
+            // Keep voice output short; the panel remains the full local view.
+            if count == if self == Self::Overview { 4 } else { 1 } {
+                break;
+            }
+        }
+        if count == 0 {
+            answer.push_str("。近期保留记录中没有确认到相关变化");
+        }
+        answer.push_str("。仅为近120秒已确认观测，不代表当前状态或战斗、任务结果。");
+        answer
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Scope {
     game: String,
@@ -254,6 +335,26 @@ impl Timeline {
         self.events.push_back(event);
     }
 
+    /// Query-time boundary: the caller must validate the exact current
+    /// recognition snapshot with its FrameLedger before using this view.
+    pub fn view_for(
+        &self,
+        now: Instant,
+        current: FrameStamp,
+        game: &str,
+        limit: usize,
+    ) -> TimelineView {
+        if self.last != Some(current)
+            || self.scope.as_ref().is_none_or(|scope| {
+                scope.game != game
+                    || knowledge::revision(game).as_deref() != Some(scope.revision.as_str())
+            })
+        {
+            return TimelineView::default();
+        }
+        self.view(now, limit)
+    }
+
     /// Return last verified readings and recent transitions only while the
     /// capture is continuously live. Values describe observations, not an
     /// assertion that the current game state has not changed.
@@ -307,6 +408,67 @@ mod tests {
             identified: true,
             unsettled: false,
         }
+    }
+
+    #[test]
+    fn review_is_narrow_read_only_and_requires_current_exact_snapshot() {
+        for (text, expected) in [
+            ("刚才地图有什么变化？", ReviewQuery::Map),
+            (" 上一个地图？ ", ReviewQuery::Map),
+            ("最近等级变化", ReviewQuery::Level),
+            ("复盘：近期观测", ReviewQuery::Overview),
+        ] {
+            assert_eq!(ReviewQuery::parse(text), Some(expected));
+        }
+        for text in [
+            "帮我去上一个地图",
+            "刚才地图变化后怎么打?",
+            "最近等级变化，打开任务",
+            "复盘刚才战斗",
+            "",
+        ] {
+            assert_eq!(ReviewQuery::parse(text), None);
+        }
+        let mut timeline = Timeline::default();
+        let ledger = FrameLedger::default();
+        let start = Instant::now();
+        let a = ledger.stamp(1, start, (800, 600));
+        let b = ledger.stamp(2, start + Duration::from_secs(2), (800, 600));
+        assert!(timeline.record_confirmed(start, a, scope(0), Some("A"), Some(10)));
+        assert!(timeline.record_confirmed(b.observed_at, b, scope(0), Some("B"), Some(11)));
+        let now = b.observed_at;
+        let view = timeline.view_for(now, b, model::GAME, 8);
+        let map = ReviewQuery::Map.answer(&view, now);
+        assert!(map.contains("上次确认地点：B") && map.contains("A → B"));
+        assert!(!map.contains("10 → 11"));
+        let level = ReviewQuery::Level.answer(&view, now);
+        assert!(level.contains("上次确认等级：11") && level.contains("10 → 11"));
+        assert!(!level.contains("A → B"));
+        let combined = ReviewQuery::Overview.answer(&view, now);
+        assert!(combined.contains("A → B") && combined.contains("10 → 11"));
+        for invalid in [
+            timeline.view_for(now, a, model::GAME, 8),
+            timeline.view_for(now, b, "wrong-game", 8),
+            timeline.view_for(now + Duration::from_secs(5), b, model::GAME, 8),
+        ] {
+            assert!(
+                ReviewQuery::Overview
+                    .answer(&invalid, now)
+                    .contains("无法确认")
+            );
+        }
+        let baseline = TimelineView {
+            game: Some(model::GAME.into()),
+            ..Default::default()
+        };
+        let unknown = ReviewQuery::Overview.answer(&baseline, now);
+        assert!(
+            unknown.contains("地点未确认")
+                && unknown.contains("等级未确认")
+                && unknown.contains("没有确认到相关变化")
+        );
+        timeline.reset();
+        assert!(timeline.view_for(now, b, model::GAME, 8).game.is_none());
     }
 
     #[test]

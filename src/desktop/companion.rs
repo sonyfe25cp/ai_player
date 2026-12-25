@@ -9,7 +9,7 @@ use azeroth_companion::{
     model::{self, Recognition},
     pi::{SharedContext, TurnContext},
     session_state::FrameStamp,
-    timeline::{Change, Timeline},
+    timeline::{Change, ReviewQuery, Timeline, TimelineView},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -479,13 +479,27 @@ impl App {
             .map_or("未载入", |game| game.name.as_str())
     }
 
+    fn current_timeline(&self, now: Instant, limit: usize) -> TimelineView {
+        let Some(frame) = super::current_snapshot(self.session.as_ref(), self.snapshot.as_deref())
+        else {
+            return TimelineView::default();
+        };
+        self.companion.timeline.view_for(
+            now,
+            FrameStamp {
+                capture_id: frame.capture_id,
+                seq: frame.seq,
+                observed_at: frame.time,
+                size: frame.frame_size,
+            },
+            &self.options.game,
+            limit,
+        )
+    }
+
     pub(super) fn timeline_view(&self, ui: &mut egui::Ui) {
         let now = Instant::now();
-        if super::current_snapshot(self.session.as_ref(), self.snapshot.as_deref()).is_none() {
-            ui.colored_label(MUTED, "暂无有效连续观测。");
-            return;
-        }
-        let view = self.companion.timeline.view(now, 8);
+        let view = self.current_timeline(now, 8);
         if view.game.is_none() {
             ui.colored_label(MUTED, "暂无跨帧确认记录。");
             return;
@@ -596,6 +610,35 @@ impl App {
                     .size(12.),
             );
         }
+    }
+
+    /// Explicit factual review consumes the very same bounded local view as
+    /// the panel. A manually attached image remains on its regular route.
+    pub(super) fn try_local_review_question(
+        &mut self,
+        context: &egui::Context,
+        question: &str,
+        attached: bool,
+        voice_end: Option<Instant>,
+    ) -> bool {
+        if attached {
+            return false;
+        }
+        let Some(query) = ReviewQuery::parse(question) else {
+            return false;
+        };
+        self.cancel_agent_answer();
+        self.interrupt_agent();
+        self.stop_speech();
+        self.pending_caption = None;
+        self.first_audio = None;
+        self.network.clear();
+        let now = Instant::now();
+        let answer = query.answer(&self.current_timeline(now, 32), now);
+        self.caption("溪灯 · 近期观测", answer.clone());
+        self.notice = "本机观测复盘，不发送问答模型、不加入记忆；播报遵循当前语音设置。".into();
+        self.say_answer(context, answer, voice_end);
+        true
     }
 
     /// Spoiler commands deliberately bypass dialogue, history, remote models,
@@ -1220,6 +1263,19 @@ mod tests {
     use azeroth_companion::companion_state::PlayerReading;
 
     #[test]
+    fn explicit_review_without_valid_capture_is_local_and_never_invents_history() {
+        let mut app = App::new();
+        let ui = egui::Context::default();
+        app.speech = false;
+        assert!(!app.try_local_review_question(&ui, "复盘：近期观测", true, None));
+        assert!(!app.try_local_review_question(&ui, "刚才地图变化后怎么打", false, None));
+        app.ask(&ui, "最近等级变化".into(), None);
+        assert!(app.captions.last().unwrap().1.contains("无法确认"));
+        assert!(app.history.is_empty() && app.pending_answer.is_none());
+        assert_eq!(app.request_id, 0);
+    }
+
+    #[test]
     fn explicit_spoiler_queries_stay_local_and_clear_on_capture_reset() {
         let mut app = App::new();
         let ctx = egui::Context::default();
@@ -1381,6 +1437,48 @@ mod tests {
             frame_size: (1, 1),
             dialog: None,
         }
+    }
+
+    #[test]
+    fn desktop_review_uses_current_capture_and_stops_after_window_change() {
+        let mut app = App::new();
+        let ui = egui::Context::default();
+        app.speech = false;
+        app.companion.milestones = false;
+        app.options.game = model::GAME.into();
+        app.session = Some(super::super::Session::synthetic_video(Duration::from_secs(
+            3,
+        )));
+        for i in 0..2 {
+            if i == 1 {
+                app.session
+                    .as_ref()
+                    .unwrap()
+                    .publish_synthetic_image(image::RgbaImage::new(1, 1));
+            }
+            let stamp = app
+                .session
+                .as_ref()
+                .unwrap()
+                .question_frame()
+                .unwrap()
+                .stamp();
+            let mut sample = frame(stamp.observed_at, "fixture-only", 10, "艾尔文森林");
+            sample.capture_id = stamp.capture_id;
+            sample.seq = stamp.seq;
+            assert!(app.session.as_ref().unwrap().valid_snapshot(&sample));
+            app.observe_game(&ui, &sample);
+            app.snapshot = Some(std::sync::Arc::new(sample));
+        }
+        app.ask(&ui, "最近观测复盘".into(), None);
+        let answer = &app.captions.last().unwrap().1;
+        assert!(answer.contains("上次确认地点：艾尔文森林") && answer.contains("上次确认等级：10"));
+        assert!(!answer.contains("fixture-only"));
+        assert!(app.history.is_empty() && app.pending_answer.is_none());
+        app.session = Some(super::super::Session::synthetic_video(Duration::ZERO));
+        app.ask(&ui, "最近观测复盘".into(), None);
+        assert!(app.captions.last().unwrap().1.contains("无法确认"));
+        assert!(app.history.is_empty() && app.request_id == 0);
     }
 
     #[test]

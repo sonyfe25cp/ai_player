@@ -838,7 +838,9 @@ impl App {
     ) {
         self.control.forget_click();
         self.companion.prioritize_question();
-        if self.try_local_spoiler_question(&question, attachment.is_some()) {
+        if self.try_local_spoiler_question(&question, attachment.is_some())
+            || self.try_local_review_question(context, &question, attachment.is_some(), voice_end)
+        {
             return;
         }
         // A manually attached preview always keeps its approved destination.
