@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Read},
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     sync::{Mutex, OnceLock},
     time::Duration,
 };
@@ -96,13 +96,37 @@ fn model_client() -> Result<&'static Client> {
     Ok(MODEL.get_or_init(|| candidate))
 }
 
+const MAX_RECOGNITION_REPLY: u64 = 8 * 1024 * 1024;
+
 pub fn remote_recognize(observation: &Observation) -> Result<Recognition> {
-    Ok(client(1)?
-        .post("http://127.0.0.1:8371/v1/recognize")
+    remote_recognize_at(observation, SocketAddr::from(([127, 0, 0, 1], 8371)))
+}
+
+// Fixed loopback path. An ephemeral loopback address is used by regression
+// tests only; never redirects, proxies, retries or reaches a configured model.
+fn remote_recognize_at(observation: &Observation, address: SocketAddr) -> Result<Recognition> {
+    ensure!(address.ip().is_loopback(), "识别服务仅允许本机回环地址");
+    ensure!(observation.valid(), "无有效本机识别输入");
+    let response = client(1)?
+        .post(format!("http://{address}/v1/recognize"))
         .json(observation)
         .send()?
-        .error_for_status()?
-        .json()?)
+        .error_for_status()?;
+    ensure!(
+        response
+            .content_length()
+            .is_none_or(|n| n <= MAX_RECOGNITION_REPLY),
+        "识别响应超过本机限制"
+    );
+    let mut bytes = Vec::new();
+    response
+        .take(MAX_RECOGNITION_REPLY + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_RECOGNITION_REPLY,
+        "识别响应超过本机限制"
+    );
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -952,6 +976,105 @@ fn blocks_replay(fragment: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn actual_loopback_recognition_confirms_local_or_degrades_without_external_request() {
+        use crate::{
+            adapter::{LoopbackCheck, LoopbackReply, ReadOnlyAdapter, RecognitionRoute},
+            model,
+        };
+        use axum::{Json, Router, response::IntoResponse, routing::post};
+        let app = Router::new().route(
+            "/v1/recognize",
+            post(|Json(observation): Json<Observation>| async move {
+                match observation.target.as_str() {
+                    "fixture-unavailable" => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    "fixture-invalid-json" => "not-json".into_response(),
+                    "fixture-too-large" => {
+                        vec![b'x'; MAX_RECOGNITION_REPLY as usize + 1].into_response()
+                    }
+                    "fixture-disagree" => {
+                        let mut answer = model::recognize(&observation);
+                        answer.matches[0].hint = "fixture-altered".into();
+                        Json(answer).into_response()
+                    }
+                    _ => Json(model::recognize(&observation)).into_response(),
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let service = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::task::spawn_blocking(move || {
+            let adapter = ReadOnlyAdapter::for_game(model::GAME);
+            for (marker, check) in [
+                ("fixture-ok", LoopbackCheck::Confirmed),
+                ("fixture-disagree", LoopbackCheck::Disagreed),
+                ("fixture-unavailable", LoopbackCheck::Unavailable),
+                ("fixture-invalid-json", LoopbackCheck::Unavailable),
+                ("fixture-too-large", LoopbackCheck::Unavailable),
+            ] {
+                let observation = Observation {
+                    game: model::GAME.into(),
+                    minimap: "艾尔文森林".into(),
+                    tracker: String::new(),
+                    target: marker.into(),
+                };
+                let reply = match remote_recognize_at(&observation, address) {
+                    Ok(result) => LoopbackReply::Returned(result),
+                    Err(_) => LoopbackReply::Unavailable,
+                };
+                let resolution = adapter.resolve_ocr(&observation, reply);
+                assert_eq!(resolution.check, check);
+                assert_eq!(resolution.result, adapter.recognize_or_empty(&observation));
+                assert_eq!(
+                    resolution.route,
+                    if check == LoopbackCheck::Confirmed {
+                        RecognitionRoute::LoopbackConfirmed
+                    } else {
+                        RecognitionRoute::Local
+                    }
+                );
+            }
+            let observation = Observation {
+                game: model::GAME.into(),
+                minimap: "艾尔文森林".into(),
+                tracker: String::new(),
+                target: String::new(),
+            };
+            // A documentation-only non-loopback address is rejected before any
+            // client is built. This test does not contact that address.
+            assert!(
+                remote_recognize_at(&observation, SocketAddr::from(([192, 0, 2, 1], 80))).is_err()
+            );
+        })
+        .await
+        .unwrap();
+        service.abort();
+        let _ = service.await;
+        tokio::task::spawn_blocking(move || {
+            let observation = Observation {
+                game: model::GAME.into(),
+                minimap: "艾尔文森林".into(),
+                tracker: String::new(),
+                target: String::new(),
+            };
+            let reply = remote_recognize_at(&observation, address);
+            assert!(reply.is_err());
+            let resolution = ReadOnlyAdapter::for_game(model::GAME)
+                .resolve_ocr(&observation, LoopbackReply::Unavailable);
+            assert_eq!(resolution.route, RecognitionRoute::Local);
+            assert!(
+                resolution
+                    .result
+                    .matches
+                    .iter()
+                    .any(|e| e.name == "艾尔文森林")
+            );
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn only_automatic_observations_shorten_context_and_limit_non_reasoning_models() {

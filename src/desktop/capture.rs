@@ -6,7 +6,7 @@ pub use quest_dialog::{DialogAction, QuestDialog};
 
 use anyhow::{Context as _, Result, ensure};
 use azeroth_companion::{
-    adapter::ReadOnlyAdapter,
+    adapter::{LoopbackCooldown, LoopbackReply, ReadOnlyAdapter, RecognitionRoute},
     assistant,
     companion_state::PlayerReading,
     game::Observation as GameObservation,
@@ -812,6 +812,7 @@ struct OcrClocks {
     last: Option<Instant>,
     empty_journal: Option<Instant>,
     player: Option<Instant>,
+    recognition_retry: LoopbackCooldown,
 }
 
 impl OcrClocks {
@@ -923,19 +924,26 @@ fn analyze(
     // can block on the optional local server.
     drop(frame);
     let dialog = dialog.map(|panel| DialogSample { panel, video });
-    let remote = (options.server
+    let remote = if options.server
         && observation.valid()
+        && adapter.pack_info().is_some()
         && time.elapsed() < Duration::from_secs(5)
-        && stream.accepts(time))
-    .then(|| assistant::remote_recognize(&observation).ok())
-    .flatten()
-    .filter(|answer| {
-        adapter
-            .pack_info()
-            .is_some_and(|pack| pack.revision == answer.revision)
-    });
-    let server = remote.is_some();
-    let result = remote.unwrap_or_else(|| adapter.recognize_or_empty(&observation));
+        && stream.accepts(time)
+        && clocks.recognition_retry.ready(Instant::now())
+    {
+        match assistant::remote_recognize(&observation) {
+            Ok(answer) => LoopbackReply::Returned(answer),
+            Err(_) => LoopbackReply::Unavailable,
+        }
+    } else {
+        LoopbackReply::Skipped
+    };
+    let resolution = adapter.resolve_ocr(&observation, remote);
+    clocks
+        .recognition_retry
+        .note(Instant::now(), resolution.check);
+    let server = resolution.route == RecognitionRoute::LoopbackConfirmed;
+    let result = resolution.result;
     Ok(Snapshot {
         capture_id: stream.capture_id,
         seq,

@@ -2,7 +2,17 @@
 
 面向游戏的实时多模态陪伴与协作 Agent。Windows 原生 Rust 应用，使用游戏窗口画面、语音和明确授权的上下文帮助玩家理解当前场景。
 
-现有版本：**0.16**。M1–M5 工程回归基线已通过，M6 正在开发，未发布新版本。[公开项目文档站](https://sonyfe25cp.github.io/ai_player/)。M3 最终：Linux 313/313、95.19%；Windows 613/613、84.37%（8 真实环境用例未执行）；Pi 49/49、95.53%。版本化查询、本机剧透控制与确定性来源卡双平台通过。M4 首批本机连续观测时间线 CI 通过：Linux 317/317、95.29%；Windows 618/618、84.47%（另 8 项真实环境用例未执行）。第二批本机语音/文本事实复盘通过：Linux 318/318、95.32%；Windows 621/621、84.56%。第三批显式共享本轮近期观测摘要 CI 通过：Linux 320/320、95.33%；Windows 624/624、84.67%（8 个真实环境用例未执行）；Pi 49/49、95.53%。M5 首批离线两色棋盘授权/独立回执沙盒 CI 通过：Linux 325/325、95.39%；Windows 629/629、84.80%；第二批结构化回执及交互式 CLI CI 通过：Linux 333/333、95.45%；Windows 637/637、84.91%（8 真实环境用例未执行）；Pi 49/49、95.53%。M6 首批只读游戏适配器与本机能力查询通过：Linux 337/337、95.56%；Windows 641/641、85.05%（8 真实环境用例未执行）；Pi 49/49、95.53%。第二批两小时虚拟连续观测回归及发布检查清单待 CI。M2 OpenAI 实时声画关联已通过 CI，百炼沿用当前帧策略。实机游戏性能待验证。新功能、测试状态以 [CHANGELOG](CHANGELOG.md)、[路线图](docs/roadmap.md) 和 [质量报告](docs/quality.md) 为准。
+现有正式版本：**0.16**。开发分支 `xideng/m1-m6` 中 M1–M5 工程回归基线已通过，M6 收尾中，未发布新版本。[公开项目文档站](https://sonyfe25cp.github.io/ai_player/) · [迭代路线图](docs/roadmap.md) · [CHANGELOG](CHANGELOG.md)。
+
+最新通过的 M6 第二批 [CI](https://github.com/sonyfe25cp/ai_player/actions/runs/51790779333)：
+
+| 平台 | 已执行测试 | 行覆盖率 |
+|---|---:|---:|
+| Linux Rust | 339/339 | 95.61% |
+| Windows Rust | 643/643 | 85.15% |
+| Pi / JS | 49/49 | 95.53% |
+
+另 8 项真实环境用例未执行；真实游戏、音频设备和上线性能待验证。M6 两小时虚拟连续观测 15/15 探针通过；第三批本机识别服务断连降级和证据复核待 CI。完整各轮结果见 [质量报告](docs/quality.md) 与 [发布前验证清单](docs/release-readiness.md)。
 
 ## 已有能力（0.16）
 
@@ -23,6 +33,8 @@ npm --prefix agent test
 cargo fmt --all -- --check
 cargo test --locked --all-targets -- --test-threads=1
 cargo run --locked --bin xideng-arena -- capture-provenance
+cargo run --locked --bin xideng-arena -- authorized-sandbox
+cargo run --locked --bin xideng-arena -- long-session
 ```
 
 正式 Windows 打包见 `scripts/package.ps1`；构建与源码推送分离，未经验证的分支不可作为正式发布。

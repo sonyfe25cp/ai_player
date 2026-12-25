@@ -326,7 +326,7 @@ impl App {
                     super::super::current_snapshot(self.session.as_ref(), self.snapshot.as_deref())
                 {
                     ui.label(if snapshot.server {
-                        "识别服务"
+                        "识别服务（本机复核）"
                     } else {
                         "本地识别"
                     });

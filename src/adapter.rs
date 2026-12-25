@@ -6,6 +6,7 @@ use crate::{
     sandbox::{ObservationEvidence, Receipt, Sandbox},
 };
 use serde::Serialize;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -49,6 +50,62 @@ pub enum AdapterError {
     InvalidQuery,
     VersionMismatch,
     RevisionMismatch,
+}
+
+/// Whether the explicitly enabled loopback service was consulted for this
+/// sample. Input or authorization cannot be conveyed by any reply.
+pub enum LoopbackReply {
+    Skipped,
+    Unavailable,
+    Returned(Recognition),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecognitionRoute {
+    Local,
+    LoopbackConfirmed,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopbackCheck {
+    Skipped,
+    Unavailable,
+    Disagreed,
+    Confirmed,
+    InvalidObservation,
+}
+
+#[derive(Debug)]
+pub struct RecognitionResolution {
+    pub result: Recognition,
+    pub route: RecognitionRoute,
+    pub check: LoopbackCheck,
+}
+
+const RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Capture-session-local retry pacing. A failed optional service must not
+/// consume the recognition budget on every frame. Never enables a service.
+#[derive(Default)]
+pub struct LoopbackCooldown {
+    retry_after: Option<Instant>,
+}
+
+impl LoopbackCooldown {
+    pub fn ready(&self, now: Instant) -> bool {
+        self.retry_after.is_none_or(|deadline| now >= deadline)
+    }
+
+    pub fn note(&mut self, now: Instant, check: LoopbackCheck) {
+        match check {
+            LoopbackCheck::Unavailable | LoopbackCheck::Disagreed => {
+                self.retry_after = now.checked_add(RETRY_INTERVAL);
+            }
+            LoopbackCheck::Confirmed => self.retry_after = None,
+            LoopbackCheck::Skipped | LoopbackCheck::InvalidObservation => {}
+        }
+    }
 }
 
 enum Source {
@@ -185,6 +242,42 @@ impl ReadOnlyAdapter {
             .ok_or(AdapterError::UnknownGame)
     }
 
+    /// Local pinned recognition is authoritative. A configured optional
+    /// loopback service can confirm the exact same sample, but may not inject,
+    /// omit, relabel or replace evidence with the same revision string.
+    /// The returned values are always from the local pack.
+    pub fn resolve_ocr(
+        &self,
+        observation: &Observation,
+        reply: LoopbackReply,
+    ) -> RecognitionResolution {
+        let Ok(result) = self.recognize_ocr(observation, None, None) else {
+            return RecognitionResolution {
+                result: Recognition {
+                    revision: String::new(),
+                    matches: Vec::new(),
+                },
+                route: RecognitionRoute::Unknown,
+                check: LoopbackCheck::InvalidObservation,
+            };
+        };
+        let check = match reply {
+            LoopbackReply::Skipped => LoopbackCheck::Skipped,
+            LoopbackReply::Unavailable => LoopbackCheck::Unavailable,
+            LoopbackReply::Returned(other) if other == result => LoopbackCheck::Confirmed,
+            LoopbackReply::Returned(_) => LoopbackCheck::Disagreed,
+        };
+        RecognitionResolution {
+            result,
+            route: if check == LoopbackCheck::Confirmed {
+                RecognitionRoute::LoopbackConfirmed
+            } else {
+                RecognitionRoute::Local
+            },
+            check,
+        }
+    }
+
     pub fn search(&self, query: &str, limit: usize) -> Result<SearchReport, AdapterError> {
         let Source::Pack(scope) = &self.source else {
             return Err(AdapterError::WrongSource);
@@ -308,6 +401,88 @@ mod tests {
             adapter.search("艾尔文森林", 17),
             Err(AdapterError::InvalidQuery)
         ));
+    }
+
+    #[test]
+    fn optional_loopback_can_confirm_but_never_replace_local_sample() {
+        let adapter = ReadOnlyAdapter::for_game(model::GAME);
+        let observation = wow();
+        let canonical = adapter.recognize_or_empty(&observation);
+        assert!(!canonical.matches.is_empty());
+        let confirmed =
+            adapter.resolve_ocr(&observation, LoopbackReply::Returned(canonical.clone()));
+        assert_eq!(confirmed.route, RecognitionRoute::LoopbackConfirmed);
+        assert_eq!(confirmed.result, canonical);
+        for (reply, expected) in [
+            (LoopbackReply::Skipped, LoopbackCheck::Skipped),
+            (LoopbackReply::Unavailable, LoopbackCheck::Unavailable),
+            (
+                LoopbackReply::Returned(Recognition {
+                    revision: "different".into(),
+                    matches: canonical.matches.clone(),
+                }),
+                LoopbackCheck::Disagreed,
+            ),
+            (
+                LoopbackReply::Returned(Recognition {
+                    revision: canonical.revision.clone(),
+                    matches: Vec::new(),
+                }),
+                LoopbackCheck::Disagreed,
+            ),
+        ] {
+            let resolution = adapter.resolve_ocr(&observation, reply);
+            assert_eq!(resolution.route, RecognitionRoute::Local);
+            assert_eq!(resolution.check, expected);
+            assert_eq!(resolution.result, canonical);
+        }
+        let mut fabricated = canonical.clone();
+        fabricated.matches[0].source = "https://example.invalid/fabricated".into();
+        fabricated.matches[0].hint = "fabricated".into();
+        let forged = adapter.resolve_ocr(&observation, LoopbackReply::Returned(fabricated));
+        assert_eq!(forged.check, LoopbackCheck::Disagreed);
+        assert_eq!(forged.result, canonical);
+        let mut duplicate = canonical.clone();
+        duplicate.matches.push(canonical.matches[0].clone());
+        assert_eq!(
+            adapter
+                .resolve_ocr(&observation, LoopbackReply::Returned(duplicate))
+                .check,
+            LoopbackCheck::Disagreed
+        );
+        let mut foreign = canonical.clone();
+        foreign.matches[0].id = "unknown:foreign".into();
+        assert_eq!(
+            adapter
+                .resolve_ocr(&observation, LoopbackReply::Returned(foreign))
+                .check,
+            LoopbackCheck::Disagreed
+        );
+        let unknown = Observation {
+            game: "unknown".into(),
+            ..wow()
+        };
+        let resolution = ReadOnlyAdapter::for_game("unknown")
+            .resolve_ocr(&unknown, LoopbackReply::Returned(canonical));
+        assert_eq!(resolution.route, RecognitionRoute::Unknown);
+        assert_eq!(resolution.check, LoopbackCheck::InvalidObservation);
+        assert!(resolution.result.matches.is_empty() && resolution.result.revision.is_empty());
+    }
+
+    #[test]
+    fn service_outage_paces_retries_and_cannot_unconditionally_reenable_service() {
+        let now = Instant::now();
+        let mut cooldown = LoopbackCooldown::default();
+        assert!(cooldown.ready(now));
+        cooldown.note(now, LoopbackCheck::Unavailable);
+        assert!(!cooldown.ready(now + Duration::from_secs(4)));
+        cooldown.note(now + Duration::from_secs(1), LoopbackCheck::Skipped);
+        assert!(cooldown.ready(now + Duration::from_secs(5)));
+        cooldown.note(now + Duration::from_secs(5), LoopbackCheck::Disagreed);
+        assert!(!cooldown.ready(now + Duration::from_secs(9)));
+        assert!(cooldown.ready(now + Duration::from_secs(10)));
+        cooldown.note(now + Duration::from_secs(10), LoopbackCheck::Confirmed);
+        assert!(cooldown.ready(now + Duration::from_secs(10)));
     }
 
     #[test]

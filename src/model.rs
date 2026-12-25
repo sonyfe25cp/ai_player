@@ -19,7 +19,7 @@ pub enum Kind {
     Topic,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Evidence {
     pub id: String,
     pub kind: Kind,
@@ -45,7 +45,7 @@ pub struct Observation {
     pub target: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Recognition {
     pub revision: String,
     pub matches: Vec<Evidence>,
