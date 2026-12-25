@@ -18,5 +18,6 @@
 | M2 | [`79e164f`](https://github.com/sonyfe25cp/ai_player/commit/79e164feb2548416b4146d1b6de63a646097cb26) `M2 WIP: anchor voice questions to validated capture samples`：本地单帧时间关联、最终转写及会话复核、同帧 OCR | Linux 299/299、95.0762%；Windows 595/595、84.1564%、8 真实环境用例未执行；Pi 47/47、95.55% |
 | M2 | [`a1f4af6`](https://github.com/sonyfe25cp/ai_player/commit/a1f4af6dff61c32bcce1ab9743e6ce030933d02c) `M2 WIP: opt-in verified voice barge-in during playback`：会话内实验插话、声纹/回声参考、播报代号与撤销 | Linux 299/299、95.0762%；Windows 597/597、84.1274%、8 真实环境用例未执行；Pi 47/47、95.55% |
 | M2 | [`39088d0`](https://github.com/sonyfe25cp/ai_player/commit/39088d069f7e9c79d0f151bedb083e86e3cb998d) `M2 WIP: isolate realtime text turns from queued visual uploads`：媒体代号、固定私密上下文、写线程撤销、恢复新帧 | Linux 301/301、95.0758%；Windows 599/599、84.1762%、8 真实环境用例未执行；Pi 47/47、95.55% |
-| M2 | `M2 WIP: synchronize timed vision with accepted speech samples`：定时图文单帧、会话复核、私密上下文固定 | 待全平台 CI |
+| M2 | [`565195a`](https://github.com/sonyfe25cp/ai_player/commit/565195a19f7d89a51f457c1ede36f1fd6783a02a) `M2 WIP: synchronize timed vision with accepted speech samples`：定时图文单帧、会话复核、私密上下文固定 | Linux 302/302、95.0989%；Windows 600/600、84.1769%、8 真实环境用例未执行；Pi 47/47、95.55% |
+| M2 | `M2 WIP: anchor OpenAI realtime visual turns to confirmed speech`：历史单帧、媒体代号、写入前复核 | 待全平台 CI |
 | M3–M6 | 尚未实现 | 待开发 |

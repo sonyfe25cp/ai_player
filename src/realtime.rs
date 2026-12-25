@@ -48,6 +48,48 @@ pub struct VideoFrame {
     pub preview: RgbaImage,
 }
 
+// One previously captured sample, scoped to a confirmed speech turn. The
+// guard is supplied by the exact capture ledger, not a new capture source.
+#[derive(Clone)]
+pub struct VoiceSample {
+    pub(crate) frame: Arc<VideoFrame>,
+    guard: VoiceGuard,
+}
+
+#[derive(Clone)]
+struct VoiceGuard {
+    at: Instant,
+    valid: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl VoiceGuard {
+    fn valid(&self) -> bool {
+        self.at.elapsed() <= MAX_AGE && (self.valid)()
+    }
+}
+
+impl VoiceSample {
+    pub fn new(
+        frame: Arc<VideoFrame>,
+        ended: Instant,
+        valid: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Option<Self> {
+        let skew = ended
+            .saturating_duration_since(frame.time)
+            .max(frame.time.saturating_duration_since(ended));
+        let guard = VoiceGuard {
+            at: frame.time,
+            valid: Arc::new(valid),
+        };
+        let sample = Self { frame, guard };
+        (skew <= Duration::from_millis(500) && sample.valid()).then_some(sample)
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        self.guard.valid()
+    }
+}
+
 const FRAME_PERIOD: Duration = Duration::from_secs(1);
 const COOLDOWN: Duration = Duration::from_secs(8);
 const MAX_AGE: Duration = Duration::from_secs(3);
@@ -133,6 +175,7 @@ struct Directive {
     question: Option<String>,
     media_epoch: u64,
     private_context: Option<TurnContext>,
+    anchor: Option<VoiceSample>,
 }
 
 impl Directive {
@@ -142,6 +185,13 @@ impl Directive {
         }
         self.private_context = context;
     }
+    fn set_anchor(&mut self, anchor: Option<VoiceSample>) {
+        if self.anchor.is_some() || anchor.is_some() {
+            self.media_epoch += 1;
+        }
+        self.anchor = anchor;
+    }
+
     fn media_allowed(&self, epoch: u64) -> bool {
         self.private_context.is_none() && self.media_epoch == epoch
     }
@@ -237,12 +287,15 @@ impl Live {
                 if matches!(event, Event::Final(_) | Event::Quiet) {
                     permit.delivered(matches!(event, Event::Quiet));
                     self.events.delivered.store(true, Ordering::Release);
-                    // Resume authorized visual streaming only after this exact
-                    // private completion is delivered, never on an old response.
+                    // Resume authorized visual streaming after this exact
+                    // private or anchored completion, never on an old response.
                     self.directive.send_if_modified(|d| {
-                        if d.generation == generation && d.private_context.is_some() {
+                        if d.generation == generation
+                            && (d.private_context.is_some() || d.anchor.is_some())
+                        {
                             d.question = None;
                             d.set_private(None);
+                            d.set_anchor(None);
                             true
                         } else {
                             false
@@ -256,6 +309,10 @@ impl Live {
     }
 
     pub fn ask(&self, question: String) -> Result<()> {
+        self.ask_with_sample(question, None)
+    }
+
+    pub fn ask_with_sample(&self, question: String, sample: Option<VoiceSample>) -> Result<()> {
         ensure!(!question.trim().is_empty(), "请输入问题");
         ensure!(!self.directive.is_closed(), "实时连接已结束");
         let question: String = question.trim().chars().take(500).collect();
@@ -267,19 +324,30 @@ impl Live {
             !self.bailian || private.is_none(),
             "百炼实时暂不支持隔离的纯文字闲聊"
         );
-        self.steer(Some(question), private);
+        let anchor = if !self.bailian && private.is_none() && !question.starts_with(MOMENT_PREFIX) {
+            sample.filter(VoiceSample::valid)
+        } else {
+            None
+        };
+        self.steer(Some(question), private, anchor);
         Ok(())
     }
 
     pub fn interrupt(&self) {
-        self.steer(None, None);
+        self.steer(None, None, None);
     }
 
-    fn steer(&self, question: Option<String>, private: Option<TurnContext>) {
+    fn steer(
+        &self,
+        question: Option<String>,
+        private: Option<TurnContext>,
+        anchor: Option<VoiceSample>,
+    ) {
         self.directive.send_modify(|d| {
             d.generation += 1;
             d.question = question;
             d.set_private(private);
+            d.set_anchor(anchor);
         });
     }
 }
@@ -398,10 +466,11 @@ async fn run_socket(
             epoch,
             deletion,
             dispatch,
+            anchor,
         }) = rx.recv().await
         {
-            // A frame queued before a private turn but not yet written must
-            // not cross that boundary. A delete of a discarded item is a no-op.
+            // A queued frame must not cross a private/anchor epoch boundary.
+            // A delete of a discarded item is a no-op.
             if !media.allowed(epoch, deletion.as_deref(), &writer_commands.borrow()) {
                 continue;
             }
@@ -411,7 +480,7 @@ async fn run_socket(
                     "窗口无新画面，实时连接已停止"
                 );
             }
-            if let Some(dispatch) = dispatch {
+            if let Some(dispatch) = dispatch.as_ref() {
                 if source().is_none_or(|f| f.time.elapsed() > MAX_AGE) {
                     bail!("窗口无新画面，实时连接已停止");
                 }
@@ -419,6 +488,10 @@ async fn run_socket(
                     continue;
                 }
             }
+            ensure!(
+                anchor.as_ref().is_none_or(VoiceGuard::valid),
+                "语音关联画面已失效，实时连接已停止"
+            );
             let close = message.is_close();
             let written = timeout(Duration::from_secs(3), async {
                 if let Some(epoch) = epoch {
@@ -431,11 +504,19 @@ async fn run_socket(
                         Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
                         Poll::Ready(Ok(())) => {
                             let directive = writer_commands.borrow();
-                            if !directive.media_allowed(epoch) {
+                            if !directive.media_allowed(epoch)
+                                || dispatch
+                                    .as_ref()
+                                    .is_some_and(|d| d.generation != directive.generation)
+                            {
+                                if let Some(d) = dispatch.as_ref() {
+                                    d.skipped.store(true, Ordering::Release);
+                                }
                                 return Poll::Ready(Ok(false));
                             }
                             if frame.is_some_and(|(_, at)| at.elapsed() > MAX_AGE)
                                 || source().is_none()
+                                || anchor.as_ref().is_some_and(|guard| !guard.valid())
                             {
                                 return Poll::Ready(Err(Error::ConnectionClosed));
                             }
@@ -480,7 +561,7 @@ async fn run_socket(
         result = session.drive(stream, source, commands) => {
             result?;
             // Finish all queued frame writes before rotating the media window.
-            session.tx.try_send(Packet { message: Message::Close(None), frame: None, epoch: None, deletion: None, dispatch: None })
+            session.tx.try_send(Packet { message: Message::Close(None), frame: None, epoch: None, deletion: None, dispatch: None, anchor: None })
                 .map_err(|_| anyhow::anyhow!("实时连接拥堵，已停止推流"))?;
             writer.await
         },
@@ -493,6 +574,7 @@ struct Packet {
     epoch: Option<u64>,
     deletion: Option<String>,
     dispatch: Option<Dispatch>,
+    anchor: Option<VoiceGuard>,
 }
 
 #[derive(Default)]
@@ -520,6 +602,7 @@ impl WriterMedia {
 // at the writer, after rechecking its authorization and question generation.
 struct Dispatch {
     generation: u64,
+    anchor: Option<VoiceGuard>,
     permit: AutomaticPermit,
     scene: Option<Arc<Scene>>,
     skipped: Arc<AtomicBool>,
@@ -714,14 +797,27 @@ impl<'a> Session<'a> {
         dispatch: Option<Dispatch>,
         deletion: Option<String>,
     ) -> Result<()> {
+        let anchor = dispatch
+            .as_ref()
+            .and_then(|d| d.anchor.clone())
+            .or_else(|| {
+                frame.and_then(|(_, at)| {
+                    self.directive
+                        .anchor
+                        .as_ref()
+                        .filter(|s| s.frame.time == at)
+                        .map(|s| s.guard.clone())
+                })
+            });
         self.tx
             .try_send(Packet {
                 message,
                 frame,
-                epoch: (frame.is_some() && self.omni.is_none())
+                epoch: ((frame.is_some() || anchor.is_some()) && self.omni.is_none())
                     .then_some(self.directive.media_epoch),
                 deletion,
                 dispatch,
+                anchor,
             })
             .map_err(|_| anyhow::anyhow!("实时连接拥堵，已停止推流"))
     }
@@ -818,11 +914,17 @@ impl<'a> Session<'a> {
                         ensure!(reply.started.elapsed() < Duration::from_secs(20), "实时解说超时，已停止推流");
                     }
                     if self.directive.private_context.is_none() && encoding.is_none() && Instant::now() >= sample_at
+                        && (self.directive.anchor.is_none() || self.refresh)
                         && self.omni.as_ref().is_none_or(|omni| !omni.committing())
                         && (self.active.is_some() || self.job.as_ref().is_none_or(|job| job.reply.is_none() || job.dialogue))
                     {
                         sample_at = Instant::now() + FRAME_PERIOD;
-                        if let Some(sample) = self.select_frame(frame) {
+                        if self.directive.anchor.as_ref().is_some_and(|s| !s.valid()) {
+                            // The sample is no longer eligible before selection.
+                            self.directive.anchor = None;
+                        }
+                        let selected = self.directive.anchor.as_ref().map(|s| s.frame.clone()).unwrap_or(frame);
+                        if let Some(sample) = self.select_frame(selected) {
                             encoding = Some(tokio::task::spawn_blocking(move || sample.encode()));
                         }
                     }
@@ -831,7 +933,12 @@ impl<'a> Session<'a> {
                     encoding = None;
                     let (image, generation, prior) = result.context("视频编码线程异常")??;
                     // Recheck the window after CPU work, in case it was minimized.
-                    if self.directive.private_context.is_none() && generation == self.directive.generation && image.time.elapsed() <= MAX_AGE && source().is_some() {
+                    if generation == self.directive.generation && self.directive.anchor.as_ref().is_some_and(|s| !s.valid()) {
+                        // Nothing was sent: fall back to fresh current video.
+                        self.directive.anchor = None;
+                        self.refresh = true;
+                        sample_at = Instant::now();
+                    } else if self.directive.private_context.is_none() && generation == self.directive.generation && image.time.elapsed() <= MAX_AGE && source().is_some() {
                         self.upload(image)?;
                         self.deferred = prior;
                         self.refresh = prior;
@@ -854,7 +961,9 @@ impl<'a> Session<'a> {
 
     fn reference_count(&self, question: Option<&str>) -> usize {
         if self.omni.is_none()
-            && question.is_some_and(|q| q.starts_with(MOMENT_PREFIX) || !media::asks_for_change(q))
+            && (self.directive.anchor.is_some()
+                || question
+                    .is_some_and(|q| q.starts_with(MOMENT_PREFIX) || !media::asks_for_change(q)))
         {
             self.frames.len().min(1)
         } else {
@@ -1010,12 +1119,15 @@ impl<'a> Session<'a> {
                 }
                 permit
             };
-            let context = self.directive.private_context.clone().unwrap_or_else(|| {
+            let mut context = self.directive.private_context.clone().unwrap_or_else(|| {
                 question_context(
                     agent,
                     self.directive.question.as_deref().unwrap_or_default(),
                 )
             });
+            if self.directive.anchor.is_some() {
+                context.observed = Value::Null;
+            }
             ensure!(
                 context.dialogue.is_some() == self.directive.private_context.is_some(),
                 "实时问答范围已变更，请重新提问"
@@ -1048,6 +1160,22 @@ impl<'a> Session<'a> {
             return Ok(());
         }
         let question = self.directive.question.take();
+        if self
+            .directive
+            .anchor
+            .as_ref()
+            .is_some_and(|sample| !sample.valid())
+        {
+            self.job = None;
+            self.publish(
+                self.directive.generation,
+                question,
+                String::new(),
+                permit,
+                false,
+            );
+            return Ok(());
+        }
         let dialogue = plan.as_ref().and_then(|p| p.dialogue);
         ensure!(
             dialogue.is_some() == self.directive.private_context.is_some(),
@@ -1056,6 +1184,9 @@ impl<'a> Session<'a> {
         let mut prompt = json!({
             "本轮":question.as_deref().unwrap_or("只聊有意义的新变化，无变化或已聊过只输出略")
         });
+        if self.directive.anchor.is_some() {
+            prompt["画面时间"] = json!("玩家说完附近的有效画面，不代表回答时刻的实时状态");
+        }
         if dialogue.is_none() {
             if !self.last_cue.is_empty() {
                 prompt["上次解说（仅用于去重）"] = Value::String(if question.is_none() {
@@ -1089,6 +1220,11 @@ impl<'a> Session<'a> {
         let skipped = Arc::new(AtomicBool::new(false));
         let dispatch = Some(Dispatch {
             generation: self.directive.generation,
+            anchor: self
+                .directive
+                .anchor
+                .as_ref()
+                .map(|sample| sample.guard.clone()),
             permit: permit.clone(),
             scene: if dialogue.is_none() {
                 self.scene().cloned()
@@ -1450,6 +1586,60 @@ mod tests {
         assert!(resumed.private_context.is_none() && resumed.question.is_none());
         assert!(resumed.media_epoch > current.media_epoch);
         assert_eq!(resumed.generation, current.generation);
+    }
+
+    #[test]
+    fn anchored_image_and_reply_share_revocable_epoch_and_capture_guard() {
+        let events = Arc::new(Events::default());
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut session = Session::new(tx, &events);
+        let (directive, _commands) = watch::channel(Directive::default());
+        let (stop, _stopped) = oneshot::channel();
+        let live = Live {
+            events: events.clone(),
+            directive,
+            agent: None,
+            bailian: false,
+            _stop: stop,
+        };
+        let gate = Arc::new(AtomicBool::new(true));
+        let valid = gate.clone();
+        let frame = Arc::new(VideoFrame {
+            time: Instant::now(),
+            seq: 42,
+            preview: RgbaImage::new(16, 16),
+        });
+        let sample = VoiceSample::new(frame.clone(), frame.time, move || {
+            valid.load(Ordering::Acquire)
+        })
+        .unwrap();
+        live.ask_with_sample("看这个".into(), Some(sample)).unwrap();
+        let issued = live.directive.borrow().clone();
+        assert!(issued.anchor.is_some());
+        session.ready = true;
+        session.apply_directive(issued.clone()).unwrap();
+        let (encoded, _, _) = session.select_frame(frame).unwrap().encode().unwrap();
+        session.upload(encoded).unwrap();
+        session.refresh = false;
+        session.deferred = false;
+        let image = rx.try_recv().unwrap();
+        session.schedule().unwrap();
+        let reply = rx.try_recv().unwrap();
+        assert_eq!(image.epoch, Some(issued.media_epoch));
+        assert_eq!(reply.epoch, image.epoch);
+        assert!(image.anchor.as_ref().unwrap().valid() && reply.anchor.as_ref().unwrap().valid());
+        gate.store(false, Ordering::Release);
+        assert!(!image.anchor.as_ref().unwrap().valid() && !reply.anchor.as_ref().unwrap().valid());
+        live.interrupt();
+        let interrupted = live.directive.borrow().clone();
+        assert!(!interrupted.media_allowed(issued.media_epoch));
+        assert!(interrupted.anchor.is_none());
+        // A late result cannot reopen the anchor generation.
+        events.push(
+            Some((issued.generation, AutomaticPermit::default())),
+            Event::Final("旧答复".into()),
+        );
+        assert!(live.poll().is_none());
     }
 
     #[test]

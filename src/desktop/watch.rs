@@ -25,7 +25,7 @@ impl Connection {
 
     fn ask(&self, question: String, sample: Option<VoiceSample>) -> anyhow::Result<()> {
         match self {
-            Self::Realtime(s) => s.ask(question),
+            Self::Realtime(s) => s.ask_with_sample(question, sample),
             Self::Timed(s) => s.ask_with_sample(question, sample),
         }
     }
@@ -353,7 +353,7 @@ impl App {
     ) {
         let Some(live) = &self.watch.live else { return };
         let event = self.companion.event.is_some();
-        let sample = if voice && !event && self.watch.timed() {
+        let sample = if voice && !event && !self.watch.bailian() {
             self.session.as_ref().and_then(|session| {
                 let frame = anchor?;
                 let stamp = frame.stamp();

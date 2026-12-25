@@ -21,33 +21,7 @@ const NO_VIDEO: &str = "窗口无新画面，已停止图文解说";
 
 type Source = Box<dyn Fn() -> Option<Arc<VideoFrame>> + Send>;
 
-// One previously captured sample, scoped to a confirmed speech turn. The
-// desktop supplies an exact capture-ledger guard, never a new capture source.
-pub struct VoiceSample {
-    frame: Arc<VideoFrame>,
-    valid: Box<dyn Fn() -> bool + Send>,
-}
-
-impl VoiceSample {
-    pub fn new(
-        frame: Arc<VideoFrame>,
-        ended: Instant,
-        valid: impl Fn() -> bool + Send + 'static,
-    ) -> Option<Self> {
-        let skew = ended
-            .saturating_duration_since(frame.time)
-            .max(frame.time.saturating_duration_since(ended));
-        let sample = Self {
-            frame,
-            valid: Box::new(valid),
-        };
-        (skew <= Duration::from_millis(500) && sample.valid()).then_some(sample)
-    }
-
-    fn valid(&self) -> bool {
-        self.frame.time.elapsed() <= MAX_FRAME_AGE && (self.valid)()
-    }
-}
+pub use crate::realtime::VoiceSample;
 
 struct Question {
     prompt: String,

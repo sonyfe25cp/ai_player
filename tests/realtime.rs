@@ -1,7 +1,7 @@
 use azeroth_companion::{
     assistant::Settings,
     pi::{Action, Decision, Dialogue, Interest, SharedContext, TurnContext},
-    realtime::{Event, Live, VideoFrame},
+    realtime::{Event, Live, VideoFrame, VoiceSample},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
@@ -173,6 +173,101 @@ async fn start() -> (Live, Socket, Arc<Mutex<Arc<VideoFrame>>>, Vec<u8>) {
     begin(&mut ws, &request, "r1", "目标").await;
     expect_text(&live, false, "目标").await;
     (live, ws, frames, first)
+}
+
+#[tokio::test]
+async fn confirmed_speech_anchors_openai_visual_turn_and_restores_fresh_stream() {
+    timeout(Duration::from_secs(8), async {
+        let context = SharedContext::new(TurnContext {
+            model: "demo".into(),
+            observed: json!({"ocr":"later-frame-ocr"}),
+            ..TurnContext::default()
+        });
+        context.manage_automatic();
+        let (live, mut ws, frames) = connect_with(Some(context.clone())).await;
+        emit(&mut ws, json!({"type":"session.updated"})).await;
+        let original = receive(&mut ws).await;
+        image_bytes(&original);
+        let spoken = frame(21, [0, 255, 0, 255]);
+        let sample = VoiceSample::new(spoken.clone(), spoken.time, || true).unwrap();
+        *frames.lock().unwrap() = frame(22, [0, 0, 255, 255]);
+        live.ask_with_sample("刚才发生了什么变化？".into(), Some(sample))
+            .unwrap();
+        let deletion = receive(&mut ws).await;
+        assert_eq!(deletion["type"], "conversation.item.delete");
+        assert_eq!(deletion["item_id"], original["item"]["id"]);
+        let anchored = receive(&mut ws).await;
+        assert!(
+            anchored["item"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("#21")
+        );
+        let rgb = image::load_from_memory(&image_bytes(&anchored))
+            .unwrap()
+            .to_rgb8();
+        assert!(rgb.get_pixel(0, 0)[1] > 220);
+        let question = receive(&mut ws).await;
+        let input = question["response"]["input"].as_array().unwrap();
+        assert_eq!(input.len(), 2);
+        assert_eq!(input[0]["id"], anchored["item"]["id"]);
+        assert!(question.to_string().contains("玩家说完附近"));
+        assert!(!question.to_string().contains("later-frame-ocr"));
+        begin(&mut ws, &question, "anchor", "有一个绿色目标。").await;
+        expect_text(&live, false, "有一个绿色目标。").await;
+        *frames.lock().unwrap() = frame(23, [0, 0, 255, 255]);
+        assert!(
+            timeout(Duration::from_millis(1200), receive(&mut ws))
+                .await
+                .is_err()
+        );
+        complete(&mut ws, "anchor", "有一个绿色目标。").await;
+        expect_text(&live, true, "有一个绿色目标。").await;
+        let deletion = receive(&mut ws).await;
+        assert_eq!(deletion["type"], "conversation.item.delete");
+        assert_eq!(deletion["item_id"], anchored["item"]["id"]);
+        let fresh = receive(&mut ws).await;
+        assert!(
+            fresh["item"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("#23")
+        );
+        let rgb = image::load_from_memory(&image_bytes(&fresh))
+            .unwrap()
+            .to_rgb8();
+        assert!(rgb.get_pixel(0, 0)[2] > 220);
+
+        // Revocation after the utterance but before sampling falls back to
+        // the current authorized frame, never the invalid historical image.
+        let stale = frame(24, [0, 255, 0, 255]);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let guard = calls.clone();
+        let sample = VoiceSample::new(stale.clone(), stale.time, move || {
+            guard.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2
+        })
+        .unwrap();
+        *frames.lock().unwrap() = frame(25, [255, 0, 0, 255]);
+        live.ask_with_sample("这个是什么？".into(), Some(sample))
+            .unwrap();
+        let deletion = receive(&mut ws).await;
+        assert_eq!(deletion["type"], "conversation.item.delete");
+        let current = receive(&mut ws).await;
+        assert!(
+            current["item"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("#25")
+        );
+        let request = receive(&mut ws).await;
+        assert_eq!(request["response"]["input"][0]["id"], current["item"]["id"]);
+        assert!(!request.to_string().contains("玩家说完附近"));
+        begin(&mut ws, &request, "fallback", "").await;
+        complete(&mut ws, "fallback", "当前画面。").await;
+        expect_text(&live, true, "当前画面。").await;
+    })
+    .await
+    .expect("voice-frame binding did not finish");
 }
 
 #[tokio::test]
@@ -356,7 +451,10 @@ async fn streamed_silence_completes_the_question_without_caption_or_visual_histo
         let (live, mut ws, _) = connect_with(Some(context.clone())).await;
         emit(&mut ws, json!({"type":"session.updated"})).await;
         image_bytes(&receive(&mut ws).await);
-        live.ask("音乐先不聊了".into()).unwrap();
+        let spoken = frame(99, [255, 255, 0, 255]);
+        let sample = VoiceSample::new(spoken.clone(), spoken.time, || true).unwrap();
+        live.ask_with_sample("音乐先不聊了".into(), Some(sample))
+            .unwrap();
         let request = private_request(&mut ws).await;
         assert!(!request.to_string().contains("item_reference"));
         begin(&mut ws, &request, "silent", "[-").await;

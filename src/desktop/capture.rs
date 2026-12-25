@@ -648,7 +648,7 @@ impl Session {
 
     // Check again after encoding. A stopped/hidden capture, geometry change
     // or retired frame invalidates earlier work, even after A -> B -> A.
-    pub fn question_guard(&self) -> impl Fn(FrameStamp) -> bool + Send + 'static + use<> {
+    pub fn question_guard(&self) -> impl Fn(FrameStamp) -> bool + Send + Sync + 'static + use<> {
         let feed = Arc::downgrade(&self.feed);
         move |stamp| {
             feed.upgrade().is_some_and(|feed| {

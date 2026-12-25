@@ -878,8 +878,8 @@ impl App {
     fn remember_voice_anchor(&mut self, ended: Instant) {
         if !self.voice_active()
             || self.input.local_only
-            || (!self.auto_attach && !self.watch.timed())
-            || (self.watch.live.is_some() && !self.watch.timed())
+            || (!self.auto_attach && self.watch.live.is_none())
+            || self.watch.bailian()
             || !matches!(self.input.mode, Mode::Question | Mode::Continuous)
         {
             self.input.anchor = None;
