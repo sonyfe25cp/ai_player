@@ -143,6 +143,8 @@ impl Early {
             || preview::player_analysis(&question);
         if app.options.game != azeroth_companion::model::GAME
             || azeroth_companion::knowledge::spoiler_query(&question).is_some()
+            || azeroth_companion::timeline::model_review_request(&question).is_some()
+            || azeroth_companion::timeline::ReviewQuery::parse(&question).is_some()
             || !hud
             || !app.auto_attach
             || !app.hybrid.ready()

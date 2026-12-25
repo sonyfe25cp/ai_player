@@ -108,6 +108,54 @@ fn event(data: Value) -> String {
 }
 
 #[tokio::test]
+async fn explicit_observation_projection_reaches_one_text_request_without_tools_or_other_turns() {
+    use azeroth_companion::{
+        model,
+        session_state::FrameLedger,
+        timeline::{Reading, TimelineView},
+    };
+    use std::time::Instant;
+    let mut gateway = Gateway::start(
+        "/v1/responses",
+        "fake-key-A",
+        vec![event(json!({"type":"response.completed","response":{"status":"completed","output_text":"建议仅供讨论"}}))],
+    )
+    .await;
+    let settings = gateway.settings.clone();
+    let answer = tokio::task::spawn_blocking(move || {
+        let now = Instant::now();
+        let ledger = FrameLedger::default();
+        let view = TimelineView {
+            game: Some(model::GAME.into()),
+            revision: Some(model::REVISION.into()),
+            last_zone: Some(Reading {
+                value: "艾尔文森林".into(),
+                stamp: ledger.stamp(1, now, (800, 600)),
+            }),
+            ..TimelineView::default()
+        };
+        let context = TurnContext {
+            game: model::GAME.into(),
+            model: settings.model.clone(),
+            observed: json!({"近期观测":view.model_evidence(now)}),
+            tools_enabled: false,
+            ..TurnContext::default()
+        };
+        let question = "结合近期观测：有什么建议？";
+        let turn = Turn::begin(context, "qa", question, 0).unwrap();
+        ask_agent(&settings, turn, question, &[], &[], false, &mut |_| Ok(())).unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(answer, "建议仅供讨论");
+    let body = gateway.next();
+    let text = body.to_string();
+    assert!(text.contains("近期观测") && text.contains("艾尔文森林") && text.contains("提问时"));
+    assert!(!text.contains("input_image") && body.get("tools").is_none());
+    assert!(gateway.requests.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn casual_turn_streams_the_point_without_replaying_game_history_or_a_second_request() {
     let point = "停半拍，钢琴的尾音才有地方落。";
     let response = event(json!({"type":"response.output_text.delta","delta":"[+"}))

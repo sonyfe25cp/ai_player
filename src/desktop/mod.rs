@@ -191,6 +191,8 @@ struct PendingAnswer {
     master_query: Option<master_query::Query>,
     binding: Option<companion::Binding>,
     dialogue: bool,
+    transient_review: bool,
+    review_stamp: Option<azeroth_companion::session_state::FrameStamp>,
     started: Instant,
     local: Option<String>,
     preliminary: Option<(Duration, String)>,
@@ -207,6 +209,8 @@ impl PendingAnswer {
             master_query: None,
             binding: None,
             dialogue: false,
+            transient_review: false,
+            review_stamp: None,
             started: Instant::now(),
             local: None,
             preliminary: None,
@@ -380,6 +384,17 @@ impl App {
         self.notice = "已停止捕捉和解说。".into();
     }
 
+    fn review_delivery_valid(&self) -> bool {
+        self.pending_answer
+            .as_ref()
+            .and_then(|p| p.review_stamp)
+            .is_none_or(|stamp| {
+                self.session
+                    .as_ref()
+                    .is_some_and(|session| session.question_guard()(stamp))
+            })
+    }
+
     fn poll(&mut self, context: &egui::Context) {
         if self.hot_rx.try_recv().is_ok() && self.hotkey.is_some() {
             self.start_input(context, false);
@@ -452,6 +467,11 @@ impl App {
                     }
                 }
                 Event::Partial(id, text) => {
+                    if id == self.request_id && !self.review_delivery_valid() {
+                        self.cancel_agent_answer();
+                        self.notice = "观测所属捕捉已失效，旧复盘已丢弃。".into();
+                        continue;
+                    }
                     if id == self.request_id
                         && let Some(pending) = &mut self.pending_answer
                     {
@@ -470,7 +490,13 @@ impl App {
                     }
                 }
                 Event::Answer(_, mut turn, result, sources) => {
+                    if !self.review_delivery_valid() {
+                        self.cancel_agent_answer();
+                        self.notice = "观测所属捕捉已失效，旧复盘已丢弃。".into();
+                        continue;
+                    }
                     let pending = self.pending_answer.take();
+                    let transient = pending.as_ref().is_some_and(|p| p.transient_review);
                     let preliminary = pending.as_ref().and_then(|p| p.preliminary.as_ref());
                     let reviewed = preliminary.is_some();
                     self.end_request();
@@ -512,7 +538,9 @@ impl App {
                                     pending.started.elapsed().as_secs_f32()
                                 ));
                             }
-                            if let Some(binding) = pending.as_ref().and_then(|p| p.binding.as_ref())
+                            if !transient
+                                && let Some(binding) =
+                                    pending.as_ref().and_then(|p| p.binding.as_ref())
                             {
                                 self.companion.split_dialogue(
                                     binding,
@@ -528,16 +556,20 @@ impl App {
                                 continue;
                             }
                             turn.answer = answer.clone();
-                            self.companion.remember(&turn.answer);
+                            if !transient {
+                                self.companion.remember(&turn.answer);
+                            }
                             self.speak_review(context, &turn, pending.as_ref());
                             // Keep casual exchanges out of unrelated game QA requests.
-                            if !pending.as_ref().is_some_and(|p| p.dialogue) {
+                            if !transient && !pending.as_ref().is_some_and(|p| p.dialogue) {
                                 self.history.push(turn);
                                 if self.history.len() > 3 {
                                     self.history.remove(0);
                                 }
                             }
-                            let label = if reviewed {
+                            let label = if transient {
+                                "溪灯 · 近期观测分析（提问时证据）"
+                            } else if reviewed {
                                 "溪灯 · 问答模型复核"
                             } else if self.hybrid.ready() {
                                 "溪灯 · 问答模型"
@@ -843,9 +875,31 @@ impl App {
         {
             return;
         }
+        // Explicit derived-history analysis uses only the configured ordinary
+        // Q&A model. It does not join the live media session, upload screenshots,
+        // route a game command, or inherit a frozen/voice-anchored screenshot.
+        let review = azeroth_companion::timeline::model_review_request(&question);
+        if let Some(prompt) = review {
+            let unavailable = if prompt.is_empty() {
+                Some("请使用“结合近期观测：具体问题”。")
+            } else if attachment.is_some() {
+                Some("近期观测分析只发送摘要，不混用冻结附图。请去掉附图后再问。")
+            } else if self.watch.live.is_some() {
+                Some("近期观测分析使用普通问答模型；请先停止在线解说。")
+            } else if !self.has_model() {
+                Some("请先接入问答模型，或使用“最近观测复盘”在本机查看。")
+            } else {
+                None
+            };
+            if let Some(message) = unavailable {
+                self.caption("溪灯 · 近期观测", message.into());
+                self.notice = "本次近期观测没有发送问答模型。".into();
+                return;
+            }
+        }
+        let review = review.is_some();
         // A manually attached preview always keeps its approved destination.
-        let master = attachment
-            .is_none()
+        let master = (attachment.is_none() && !review)
             .then(|| self.master_query(&question))
             .flatten();
         if master.is_some() && self.watch.live.is_some() {
@@ -853,7 +907,9 @@ impl App {
         } else if self.watch.live.is_some() && self.companion.live_question.is_some() {
             self.finish_question(false);
         }
-        self.player_talked(&question, attachment.is_some());
+        if !review {
+            self.player_talked(&question, attachment.is_some());
+        }
         self.pending_caption = self.captions.len().checked_sub(1);
         self.first_audio = None;
         self.network.clear();
@@ -870,6 +926,9 @@ impl App {
         // results if they describe the very same sample the user approved.
         let state =
             current_snapshot(self.session.as_ref(), self.snapshot.as_deref()).filter(|frame| {
+                if review {
+                    return false;
+                }
                 attachment.as_ref().is_none_or(|frozen| {
                     frame.capture_id == frozen.stamp.capture_id
                         && frame.seq == frozen.stamp.seq
@@ -882,10 +941,11 @@ impl App {
         // manually approved preview and real-time sessions keep their destination.
         let remote = self.has_model();
         let chat_reply =
-            remote && attachment.is_none() && self.companion.text_chat_reply(&question);
+            remote && !review && attachment.is_none() && self.companion.text_chat_reply(&question);
         let forever = self.options.game == azeroth_companion::model::GAME;
         let layout = self.options.clone();
-        let mut automatic = if attachment.is_none()
+        let mut automatic = if !review
+            && attachment.is_none()
             && !chat_reply
             && self.auto_attach
             && ((forever && self.hybrid.ready()) || (remote && !self.image_unsupported()))
@@ -1034,7 +1094,9 @@ impl App {
         }
         let capture = frame_stamp
             .and_then(|stamp| self.session.as_ref().map(|s| (s.question_guard(), stamp)));
-        let mode = if attachment.is_some() {
+        let mode = if review {
+            "近期观测摘要 · 仅本轮 · 不附图".to_owned()
+        } else if attachment.is_some() {
             "预览附图 · 全景＋原图局部".to_owned()
         } else if let Some(frame) = &automatic {
             let detail = match focus {
@@ -1062,17 +1124,28 @@ impl App {
             .companion
             .binding(&layout.game, &self.memory_route(&format!("{model}\n{url}")));
         let model = model.to_owned();
-        if self.companion.select_history(&binding) {
+        if !review && self.companion.select_history(&binding) {
             self.history.clear();
         }
-        let mut agent_context = self.companion.context(
-            &model,
-            &binding,
-            &question,
-            result.as_ref().filter(|_| focus.is_none() && !chat_reply),
-            voice,
-            &self.history,
-        );
+        let (mut agent_context, review_stamp) = if review {
+            let (turn, stamp, quick) = self.one_turn_review_context(model, voice);
+            self.caption("溪灯 · 本机事实（等待问答模型）", quick);
+            (turn, stamp)
+        } else {
+            (
+                self.companion.context(
+                    &model,
+                    &binding,
+                    &question,
+                    result.as_ref().filter(|_| focus.is_none() && !chat_reply),
+                    voice,
+                    &self.history,
+                ),
+                None,
+            )
+        };
+        let review_capture = review_stamp
+            .and_then(|stamp| self.session.as_ref().map(|s| (s.question_guard(), stamp)));
         if chat_reply {
             agent_context.tools_enabled = false;
         }
@@ -1083,8 +1156,10 @@ impl App {
         } else {
             providers::Capability::Text
         });
-        pending.binding = Some(binding);
+        pending.binding = (!review).then_some(binding);
         pending.dialogue = agent_context.dialogue.is_some();
+        pending.transient_review = review;
+        pending.review_stamp = review_stamp;
         self.pending_answer = Some(pending);
         self.request_id += 1;
         let request_id = self.request_id;
@@ -1094,7 +1169,7 @@ impl App {
         } else {
             format!("正在提问 · {mode}")
         };
-        let history = if focus.is_some() || chat_reply {
+        let history = if review || focus.is_some() || chat_reply {
             Vec::new()
         } else {
             self.history.clone()
@@ -1162,6 +1237,16 @@ impl App {
                 };
                 let valid = || -> Result<()> {
                     anyhow::ensure!(scope.upgrade().is_some(), "提问已取消。");
+                    if review_stamp.is_some() {
+                        anyhow::ensure!(
+                            review_capture.as_ref().is_some_and(|(guard, stamp)| stamp
+                                .observed_at
+                                .elapsed()
+                                <= Duration::from_secs(4)
+                                && guard(*stamp)),
+                            "近期观测已过期或捕捉范围变化，不再继续发送，请重新提问。"
+                        );
+                    }
                     if frame_stamp.is_some() {
                         anyhow::ensure!(
                             capture

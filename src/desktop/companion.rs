@@ -479,27 +479,64 @@ impl App {
             .map_or("未载入", |game| game.name.as_str())
     }
 
-    fn current_timeline(&self, now: Instant, limit: usize) -> TimelineView {
+    fn current_timeline_sample(
+        &self,
+        now: Instant,
+        limit: usize,
+    ) -> (TimelineView, Option<FrameStamp>) {
         let Some(frame) = super::current_snapshot(self.session.as_ref(), self.snapshot.as_deref())
         else {
-            return TimelineView::default();
+            return (TimelineView::default(), None);
         };
-        self.companion.timeline.view_for(
-            now,
-            FrameStamp {
-                capture_id: frame.capture_id,
-                seq: frame.seq,
-                observed_at: frame.time,
-                size: frame.frame_size,
+        let stamp = FrameStamp {
+            capture_id: frame.capture_id,
+            seq: frame.seq,
+            observed_at: frame.time,
+            size: frame.frame_size,
+        };
+        let view = self
+            .companion
+            .timeline
+            .view_for(now, stamp, &self.options.game, limit);
+        let stamp = view.game.is_some().then_some(stamp);
+        (view, stamp)
+    }
+
+    fn current_timeline(&self, now: Instant, limit: usize) -> TimelineView {
+        self.current_timeline_sample(now, limit).0
+    }
+
+    pub(super) fn one_turn_review_context(
+        &self,
+        model: String,
+        voice: bool,
+    ) -> (TurnContext, Option<FrameStamp>, String) {
+        let now = Instant::now();
+        let (view, stamp) = self.current_timeline_sample(now, 8);
+        let quick = ReviewQuery::Overview.answer(&view, now);
+        (
+            TurnContext {
+                game: self.options.game.clone(),
+                model,
+                observed: json!({"近期观测":view.model_evidence(now)}),
+                voice,
+                // No conversation, notebook or arbitrary tools. The host still
+                // supplies its ordinary initial knowledge lookup as evidence.
+                tools_enabled: false,
+                ..TurnContext::default()
             },
-            &self.options.game,
-            limit,
+            stamp,
+            quick,
         )
     }
 
     pub(super) fn timeline_view(&self, ui: &mut egui::Ui) {
         let now = Instant::now();
         let view = self.current_timeline(now, 8);
+        ui.colored_label(
+            MUTED,
+            "本机问答：最近观测复盘；模型分析：结合近期观测：具体问题（仅本轮摘要，不附图）。",
+        );
         if view.game.is_none() {
             ui.colored_label(MUTED, "暂无跨帧确认记录。");
             return;
@@ -1437,6 +1474,130 @@ mod tests {
             frame_size: (1, 1),
             dialog: None,
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn explicit_model_review_sends_only_one_turn_derived_text_and_ignores_stale_delivery() {
+        use super::super::{Session, Settings, providers::Models, question_images::Frozen};
+        use axum::{Json, Router, routing::post};
+        use std::sync::{Arc, mpsc};
+
+        let (tx, rx) = mpsc::channel();
+        let api = Router::new().route(
+            "/v1/responses",
+            post(move |Json(body): Json<Value>| async move {
+                tx.send(body).unwrap();
+                Json(json!({"output_text":"模型仅供讨论"}))
+            }),
+        );
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1/responses", socket.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(socket, api).await.unwrap() });
+
+        let mut app = App::new();
+        let ui = egui::Context::default();
+        app.speech = false;
+        app.companion.milestones = false;
+        app.options.game = model::GAME.into();
+        app.settings = Settings {
+            endpoint,
+            model: "test".into(),
+            key: String::new(),
+        };
+        app.models = Models::new(true);
+        app.session = Some(Session::synthetic_video(Duration::from_secs(3)));
+        for i in 0..2 {
+            if i == 1 {
+                app.session
+                    .as_ref()
+                    .unwrap()
+                    .publish_synthetic_image(image::RgbaImage::new(1, 1));
+            }
+            let sample = app
+                .session
+                .as_ref()
+                .unwrap()
+                .question_frame()
+                .unwrap()
+                .stamp();
+            let mut frame = frame(sample.observed_at, "fixture-only", 10, "艾尔文森林");
+            frame.capture_id = sample.capture_id;
+            frame.seq = sample.seq;
+            assert!(app.session.as_ref().unwrap().valid_snapshot(&frame));
+            app.observe_game(&ui, &frame);
+            app.snapshot = Some(Arc::new(frame));
+        }
+        let query = "结合近期观测：有什么后续建议？";
+        assert!(app.game_request("结合近期观测：打开地图").is_none());
+        let preview = app.session.as_ref().unwrap().question_frame().unwrap();
+        let attachment = Frozen {
+            stamp: preview.stamp(),
+            video: preview.video,
+            details: image::RgbaImage::new(1, 1),
+        };
+        app.ask(&ui, query.into(), Some(attachment));
+        assert!(app.pending_answer.is_none() && rx.try_recv().is_err());
+        app.history.push(Turn {
+            question: "prior-private-history".into(),
+            answer: "prior-private-answer".into(),
+        });
+        app.ask(&ui, query.into(), None);
+        let pending = app.pending_answer.as_ref().unwrap();
+        assert!(
+            pending.transient_review && pending.review_stamp.is_some() && pending.binding.is_none()
+        );
+        let stamp = pending.review_stamp;
+        assert!(app.captions.last().unwrap().1.contains("艾尔文森林"));
+        let response = app.rx.recv_timeout(Duration::from_secs(12)).unwrap();
+        assert!(matches!(&response, Event::Answer(_, _, Ok(_), _)));
+        let payload = rx.try_recv().unwrap();
+        let content = payload["input"][0]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1);
+        let text = content[0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("近期观测") && text.contains("艾尔文森林") && text.contains("提问时")
+        );
+        assert!(!text.contains("fixture-only") && !text.contains("prior-private-history"));
+        assert!(rx.try_recv().is_err());
+        app.tx.send(response).unwrap();
+        app.poll(&ui);
+        assert!(
+            app.captions
+                .iter()
+                .any(|(label, text)| label.contains("提问时证据") && text == "模型仅供讨论")
+        );
+        assert_eq!(app.history.len(), 1);
+
+        // A new capture must not receive an old model response, even if the
+        // response has already entered the desktop mailbox.
+        let mut stale = PendingAnswer::new();
+        stale.transient_review = true;
+        stale.review_stamp = stamp;
+        app.pending_answer = Some(stale);
+        app.request_id += 1;
+        app.session = Some(Session::synthetic_video(Duration::ZERO));
+        app.tx
+            .send(Event::Answer(
+                app.request_id,
+                Turn {
+                    question: query.into(),
+                    answer: String::new(),
+                },
+                Ok("stale-review".into()),
+                vec![],
+            ))
+            .unwrap();
+        app.poll(&ui);
+        assert!(
+            app.captions
+                .iter()
+                .all(|(_, text)| !text.contains("stale-review"))
+        );
+        assert!(app.pending_answer.is_none());
+        let (unknown, stamp, _) = app.one_turn_review_context("test".into(), false);
+        assert!(stamp.is_none());
+        assert_eq!(unknown.observed["近期观测"]["状态"], "无可核对的连续观测");
+        server.abort();
     }
 
     #[test]

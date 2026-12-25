@@ -47,6 +47,44 @@ pub struct TimelineView {
     pub events: Vec<TimelineEvent>,
 }
 
+/// The prefix is an explicit request to share a bounded derived history with
+/// the already configured ordinary Q&A model. It is not an input command.
+pub fn model_review_request(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let suffix = text.strip_prefix("结合近期观测")?;
+    // Speech recognition may emit a comma, colon, space, or no punctuation.
+    Some(suffix.trim_start_matches(['：', ':', '，', ',']).trim())
+}
+
+impl TimelineView {
+    /// One-turn projection: no raw OCR, pixels, identity, capture IDs, prompts
+    /// or absolute clock values. Chronological readings are anchored to the
+    /// request, never a statement that these are still the current values.
+    pub fn model_evidence(&self, now: Instant) -> serde_json::Value {
+        use serde_json::json;
+        let note = "仅为提问时最近120秒已确认的观测；读数可能已变化，缺失为未知。地图/等级读数不能证明战果、任务完成或因果。只能给出讨论和建议，不代表执行授权。";
+        let Some(game) = &self.game else {
+            return json!({"状态":"无可核对的连续观测", "边界":note});
+        };
+        let age = |stamp: FrameStamp| now.saturating_duration_since(stamp.observed_at).as_millis();
+        let changes: Vec<_> = self.events.iter().take(8).rev().map(|event| {
+            let change = match &event.change {
+                Change::Map { from, to } => json!({"类型":"地图读数","之前":from,"之后":to}),
+                Change::Level { from, to } => json!({"类型":"等级读数","之前":from,"之后":to}),
+            };
+            json!({"变化":change,"之前确认距提问毫秒":age(event.before),"之后确认距提问毫秒":age(event.after)})
+        }).collect();
+        json!({
+            "状态":"确认读数（可能不完整）",
+            "游戏":game,"知识修订":self.revision,
+            "上次确认地点":self.last_zone.as_ref().map(|r|json!({"读数":r.value,"距提问毫秒":age(r.stamp)})),
+            "上次确认等级":self.last_level.as_ref().map(|r|json!({"读数":r.value,"距提问毫秒":age(r.stamp)})),
+            "确认变化（按时间升序）":changes,
+            "边界":note,
+        })
+    }
+}
+
 /// Deliberately narrow, whole-utterance local requests. Never route a general
 /// tactical question or an imperative through the observation-only path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -408,6 +446,58 @@ mod tests {
             identified: true,
             unsettled: false,
         }
+    }
+
+    #[test]
+    fn one_turn_model_projection_is_explicit_chronological_and_bounded() {
+        assert_eq!(
+            model_review_request("结合近期观测：下一步可以做什么？"),
+            Some("下一步可以做什么？")
+        );
+        assert_eq!(model_review_request(" 结合近期观测: "), Some(""));
+        assert_eq!(
+            model_review_request("结合近期观测，接下来呢"),
+            Some("接下来呢")
+        );
+        assert_eq!(
+            model_review_request("结合近期观测有什么建议"),
+            Some("有什么建议")
+        );
+        for text in ["最近观测复盘", "我想结合近期观测：分析", "一般战术建议"]
+        {
+            assert_eq!(model_review_request(text), None);
+        }
+        let mut timeline = Timeline::default();
+        let ledger = FrameLedger::default();
+        let start = Instant::now();
+        for i in 0..12 {
+            let stamp = ledger.stamp(i + 1, start + Duration::from_secs(i), (800, 600));
+            assert!(timeline.record_confirmed(
+                stamp.observed_at,
+                stamp,
+                scope(0),
+                Some(if i % 2 == 0 { "A" } else { "B" }),
+                Some(10)
+            ));
+        }
+        let now = start + Duration::from_secs(11);
+        let sample = ledger.stamp(12, now, (800, 600));
+        let evidence = timeline
+            .view_for(now, sample, model::GAME, 32)
+            .model_evidence(now);
+        let changes = evidence["确认变化（按时间升序）"].as_array().unwrap();
+        assert_eq!(changes.len(), 8);
+        assert_eq!(changes[0]["之后确认距提问毫秒"], 7000);
+        assert_eq!(changes[7]["之后确认距提问毫秒"], 0);
+        assert_eq!(evidence["上次确认地点"]["读数"], "B");
+        let serialized = evidence.to_string();
+        assert!(!serialized.contains("capture_id") && !serialized.contains("identity_epoch"));
+        assert!(serialized.contains("不能证明战果"));
+        let unknown = timeline
+            .view_for(now + Duration::from_secs(5), sample, model::GAME, 32)
+            .model_evidence(now);
+        assert_eq!(unknown["状态"], "无可核对的连续观测");
+        assert!(unknown.get("确认变化（按时间升序）").is_none());
     }
 
     #[test]

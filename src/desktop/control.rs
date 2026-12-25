@@ -544,7 +544,10 @@ impl App {
     }
 
     pub(super) fn game_request(&self, text: &str) -> Option<GameRequest> {
-        if self.options.game != azeroth_companion::model::GAME {
+        if self.options.game != azeroth_companion::model::GAME
+            || azeroth_companion::timeline::model_review_request(text).is_some()
+            || azeroth_companion::timeline::ReviewQuery::parse(text).is_some()
+        {
             return None;
         }
         orders::classify_desktop(text).or_else(|| {
