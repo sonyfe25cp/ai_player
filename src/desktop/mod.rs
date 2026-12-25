@@ -1073,7 +1073,7 @@ impl App {
                             capture
                                 .as_ref()
                                 .is_some_and(|(visible, time)| visible(*time)),
-                            "捕捉已停止或窗口已隐藏，不再发送本次画面。"
+                            "捕捉已停止、窗口状态变化或画面已失效，请重新附图。"
                         );
                     }
                     Ok(())

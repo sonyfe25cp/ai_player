@@ -184,6 +184,15 @@ impl FrameLedger {
         }
     }
 
+    /// Timestamps are strictly increasing within a capture. For retained
+    /// frozen previews, require membership in the current geometry epoch.
+    /// The caller separately decides the maximum age of automatic pictures.
+    pub fn contains_time(&self, observed_at: Instant) -> bool {
+        self.recent
+            .iter()
+            .any(|stamp| stamp.observed_at == observed_at)
+    }
+
     pub fn latest(&self) -> Option<FrameStamp> {
         self.latest
     }
@@ -239,12 +248,15 @@ mod tests {
         assert!(store.record(b));
         assert!(store.record(c));
         for old in [a, b] {
+            assert!(!store.contains_time(old.observed_at));
             assert_eq!(
                 store.status(old, c.observed_at, max_age),
                 EvidenceAge::Unknown
             );
         }
+        assert!(store.contains_time(c.observed_at));
         store.invalidate();
+        assert!(!store.contains_time(c.observed_at));
         assert_eq!(store.latest(), None);
         assert_eq!(
             store.status(c, c.observed_at, max_age),
@@ -335,6 +347,8 @@ mod tests {
             assert!(store.record(stamp(&store, start, seq, (800, 600))));
         }
         assert_eq!(store.recent.len(), LIMIT);
+        assert!(!store.contains_time(stamp(&store, start, 1, (800, 600)).observed_at));
+        assert!(store.contains_time(stamp(&store, start, 2, (800, 600)).observed_at));
         let now = store.latest().unwrap().observed_at;
         assert_eq!(
             store.status(

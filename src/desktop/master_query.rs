@@ -85,7 +85,7 @@ impl App {
                 && self.watch.live.is_some() == query.live
                 && (query.live || self.auto_attach)
                 && session.window_id() == query.window
-                && session.question_guard()(pending.started)
+                && session.visible_since(pending.started)
         }) else {
             self.pending_answer = None;
             self.end_request();

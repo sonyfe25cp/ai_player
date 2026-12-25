@@ -2,7 +2,7 @@
 
 面向游戏的实时多模态陪伴与协作 Agent。Windows 原生 Rust 应用，使用游戏窗口画面、语音和明确授权的上下文帮助玩家理解当前场景。
 
-现有版本：**0.16**。M1–M6 正在开发，未发布新版本。[公开项目文档站](https://sonyfe25cp.github.io/ai_player/)新功能、测试状态以 [CHANGELOG](CHANGELOG.md)、[路线图](docs/roadmap.md) 和 [质量报告](docs/quality.md) 为准。
+现有版本：**0.16**。M1–M6 正在开发，未发布新版本。[公开项目文档站](https://sonyfe25cp.github.io/ai_player/)。新功能、测试状态以 [CHANGELOG](CHANGELOG.md)、[路线图](docs/roadmap.md) 和 [质量报告](docs/quality.md) 为准。
 
 ## 已有能力（0.16）
 

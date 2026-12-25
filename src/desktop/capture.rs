@@ -615,11 +615,23 @@ impl Session {
         self.feed.live()?.frame.clone()
     }
 
-    // Check again after encoding. A stopped or hidden capture invalidates
-    // earlier work, even after the same window becomes visible again.
+    /// Unlike a frozen picture, a survey starts between captures and checks
+    /// multiple later frames. Its start is a visibility boundary, not a stamp.
+    pub(super) fn visible_since(&self, started: Instant) -> bool {
+        self.feed.accepts(started)
+    }
+
+    // Check again after encoding. A stopped/hidden capture, geometry change
+    // or retired frame invalidates earlier work, even after A -> B -> A.
     pub fn question_guard(&self) -> impl Fn(Instant) -> bool + Send + 'static + use<> {
         let feed = Arc::downgrade(&self.feed);
-        move |time| feed.upgrade().is_some_and(|feed| feed.accepts(time))
+        move |time| {
+            feed.upgrade().is_some_and(|feed| {
+                feed.live().is_some_and(|state| {
+                    time >= state.visible_since && state.frames.contains_time(time)
+                })
+            })
+        }
     }
 
     pub fn video_source(&self) -> impl Fn() -> Option<Arc<VideoFrame>> + Send + 'static + use<> {
@@ -1386,9 +1398,34 @@ mod tests {
         let guard = session.question_guard();
         let frame = session.question_frame().unwrap();
         assert!(guard(frame.video.time));
-        session.feed.state.lock().unwrap().visible_since = Instant::now();
+        let resumed = frame.video.time + Duration::from_millis(100);
+        {
+            let mut state = session.feed.state.lock().unwrap();
+            state.visible_since = resumed;
+            state.frames.invalidate();
+        }
         assert!(!guard(frame.video.time));
-        assert!(guard(Instant::now()));
+        assert!(!guard(resumed));
+        {
+            let mut state = session.feed.state.lock().unwrap();
+            let stamp = state.frames.stamp(2, resumed, (1, 1));
+            assert!(state.frames.record(stamp));
+            state.frame = Some(QuestionFrame::new(2, resumed, RgbaImage::new(1, 1)));
+        }
+        assert!(guard(resumed));
+        let resized = resumed + Duration::from_millis(100);
+        let restored = resized + Duration::from_millis(100);
+        {
+            let mut state = session.feed.state.lock().unwrap();
+            let b = state.frames.stamp(3, resized, (8, 4));
+            let a = state.frames.stamp(4, restored, (1, 1));
+            assert!(state.frames.record(b));
+            assert!(state.frames.record(a));
+            state.frame = Some(QuestionFrame::new(4, restored, RgbaImage::new(1, 1)));
+        }
+        assert!(!guard(resumed));
+        assert!(!guard(resized));
+        assert!(guard(restored));
         let weak = Arc::downgrade(&session.feed);
         drop(session);
         assert!(weak.upgrade().is_none());
@@ -1450,15 +1487,23 @@ mod tests {
 
     #[test]
     fn game_ocr_keeps_a_bounded_ordered_history_without_expired_samples() {
-        let session = Session::synthetic_video(Duration::ZERO);
-        let now = session.video().unwrap().time;
-        let start = now - Duration::from_secs(4);
+        let session = Session::synthetic_video(Duration::from_secs(4));
+        let start = session.video().unwrap().time;
+        let now = Instant::now() - Duration::from_millis(20);
         session.set_game_ocr(true);
         {
             let mut state = session.feed.state.lock().unwrap();
             state.visible_since = start;
             state.game.as_mut().unwrap().since = start;
         }
+        let frame_time = |seq: u64| now + Duration::from_millis(seq);
+        let record = |seq: u64| {
+            let time = frame_time(seq);
+            let mut state = session.feed.state.lock().unwrap();
+            let stamp = state.frames.stamp(seq, time, (1, 1));
+            assert!(state.frames.record(stamp));
+            state.frame = Some(QuestionFrame::new(seq, time, RgbaImage::new(1, 1)));
+        };
         let publish = |seq, time| {
             session.feed.publish_game(
                 time,
@@ -1469,10 +1514,12 @@ mod tests {
                 },
             );
         };
+        record(2);
         publish(1, start);
-        publish(2, now);
-        publish(2, now);
-        publish(1, now);
+        publish(2, frame_time(2));
+        publish(2, frame_time(2));
+        publish(1, frame_time(2));
+        publish(3, frame_time(2)); // Never published: reject forged provenance.
         let ids = || {
             session
                 .game_observations()
@@ -1482,7 +1529,8 @@ mod tests {
         };
         assert_eq!(ids(), [2]);
         for seq in 3..15 {
-            publish(seq, now);
+            record(seq);
+            publish(seq, frame_time(seq));
         }
         assert_eq!(ids(), [7, 8, 9, 10, 11, 12, 13, 14]);
         assert!(ids().is_empty());

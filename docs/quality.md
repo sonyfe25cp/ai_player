@@ -20,5 +20,12 @@ Ubuntu [质量任务](https://github.com/sonyfe25cp/ai_player/actions/runs/51743
 ## M1 第二批开发验证
 
 - Linux 全目标插桩测试 **297/297 通过（0 跳过）**；行覆盖率 **18,469/19,428 = 95.0638%**。独立 CLI 实际执行合成场景，15/15 探针正确；质量门槛脚本 3/3 测试通过。
-- Windows OCR 创建预检依据 [Microsoft WinRT 文档](https://learn.microsoft.com/en-us/uwp/api/windows.media.ocr.ocrengine.trycreatefromlanguage)。首轮 CI 的原生访问异常尚未确定根因，修正后等待新的 Windows CI；不能称为已修复。
+- Windows OCR 创建预检依据 [Microsoft WinRT 文档](https://learn.microsoft.com/en-us/uwp/api/windows.media.ocr.ocrengine.trycreatefromlanguage)。首轮 CI 的原生访问异常尚未确定根因。第二轮 CI 已运行至桌面测试结束，未复现该异常；不等于真实游戏/设备已验证。
 - [公开文档站](https://sonyfe25cp.github.io/ai_player/) 已完成部署并实际打开验证；资料范围仅开发分支 docs/。
+
+
+## Windows CI 第二轮（bb83db6）
+
+[质量任务](https://github.com/sonyfe25cp/ai_player/actions/runs/51745348861)：Ubuntu 通过；Windows Pi 47/47、Rust lib 238/238。桌面入口执行结果 293 通过、1 失败、8 跳过（需真实设备、已安装语音包或在线服务）；此次失败的合成 OCR 历史夹具未注册实际发布的帧身份，导致断言读取了错误的序号。第三批修正时间线夹具：显式发布每个帧并验证过期、伪造、重复和队列上限；不修改生产 OCR 历史接受条件，也不将失败用例跳过。Windows 覆盖率仍待重新运行后取得。
+
+第三批同时区分已发布帧与仅作为开始时间的可见性检查：过期淘汰、重显与 A-B-A 尺寸变化后，旧冻结图不再上传。自动附图原有最大年龄不变；手动附件须仍在当前会话的有界帧账本内。
