@@ -166,6 +166,21 @@ impl App {
             }
             SettingsTab::Input => {
                 section(ui, "麦克风与转写", |ui| self.input_controls(ui));
+                section(ui, "语音延迟（近 96 次 · 本机统计）", |ui| {
+                    for (name, summary) in [
+                        ("说完到最终转写", self.voice_timing.transcript.summary()),
+                        ("说完到实际首音", self.voice_timing.first_audio.summary()),
+                    ] {
+                        match (summary.p50_ms, summary.p95_ms) {
+                            (Some(p50), Some(p95)) => ui.label(format!(
+                                "{name} · {} 次 / P50 {p50} ms / P95 {p95} ms",
+                                summary.samples
+                            )),
+                            _ => ui.label(format!("{name} · 暂无样本")),
+                        };
+                    }
+                    ui.colored_label(MUTED, "转写含停顿检测与 UI 接收；首音仅记录真实播放回调，不把文字草稿当成音频。只统计耗时，不保存录音。");
+                });
                 section(ui, "快捷键", |ui| self.hotkey_controls(ui));
             }
             SettingsTab::Voice => {

@@ -248,6 +248,7 @@ struct App {
     speech_id: u64,
     queued_review: Option<Review>,
     first_audio: Option<Duration>,
+    voice_timing: azeroth_companion::voice_timing::VoiceTiming,
     hotkey: Option<voice::Hotkey>,
     hot_tx: mpsc::SyncSender<()>,
     hot_rx: mpsc::Receiver<()>,
@@ -308,6 +309,7 @@ impl App {
             speech_id: 0,
             queued_review: None,
             first_audio: None,
+            voice_timing: Default::default(),
             hotkey: None,
             hot_tx,
             hot_rx,
@@ -550,6 +552,7 @@ impl App {
                 Event::FirstAudio(id, elapsed) => {
                     if id == self.speech_id && self.first_audio.is_none() {
                         self.first_audio = Some(elapsed);
+                        self.voice_timing.first_audio.record(elapsed);
                     }
                 }
                 Event::Spoken(id, result) if id == self.speech_id => {
@@ -826,9 +829,12 @@ impl App {
         // results if they describe the very same sample the user approved.
         let state =
             current_snapshot(self.session.as_ref(), self.snapshot.as_deref()).filter(|frame| {
-                attachment
-                    .as_ref()
-                    .is_none_or(|frozen| frame.time == frozen.video.time)
+                attachment.as_ref().is_none_or(|frozen| {
+                    frame.capture_id == frozen.stamp.capture_id
+                        && frame.seq == frozen.stamp.seq
+                        && frame.time == frozen.stamp.observed_at
+                        && frame.frame_size == frozen.stamp.size
+                })
             });
         let result = state.map(|state| state.result.clone());
         // Only the user's ordinary auto-attachment can be routed locally. A

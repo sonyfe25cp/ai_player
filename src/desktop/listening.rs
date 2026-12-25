@@ -599,6 +599,8 @@ pub(super) struct Input {
     mode: Mode,
     pending: Option<Mode>,
     continuous: bool,
+    // Separately opted-in; changing this policy discards buffered audio.
+    new_question_priority: bool,
     resume_at: Instant,
     finish: Arc<AtomicBool>,
 }
@@ -633,6 +635,7 @@ impl Default for Input {
             mode: Mode::Question,
             pending: None,
             continuous: false,
+            new_question_priority: false,
             resume_at: Instant::now(),
             finish: Arc::new(AtomicBool::new(false)),
         }
@@ -832,11 +835,29 @@ impl App {
         use azeroth_companion::orders::{GameRequest, Order};
 
         let local = self.input.local_only;
-        let busy = self.voice_question_busy();
+        let mut busy = self.voice_question_busy();
         let request = self
             .game_request(&text)
             .filter(|r| !local || *r == GameRequest::Command(Order::Stop));
-        let label = if request.is_none() && local {
+        // Only final, already accepted speech can take over an existing Q&A.
+        // This changes no mic permission or game-control classification; a
+        // revoked local-only utterance cannot restart the remote request.
+        let replace = request.is_none()
+            && !local
+            && (busy || self.watch.responding())
+            && self.input.mode == Mode::Continuous
+            && self.input.continuous
+            && self.input.new_question_priority
+            && (self.pending_answer.is_some() || self.watch.responding());
+        if replace {
+            self.cancel_agent_answer();
+            self.interrupt_agent();
+            self.input.question_busy = false;
+            busy = self.voice_question_busy();
+        }
+        let label = if replace && !busy {
+            "你 · 语音 · 改口"
+        } else if request.is_none() && local {
             "你 · 语音 · 仅本机"
         } else if request.is_none() && busy {
             "你 · 语音 · 模型忙，未发送"
@@ -1159,6 +1180,11 @@ impl App {
                         }
                     }
                     Ok(Outcome::Question(text)) if !text.trim().is_empty() => {
+                        if let Some(ended) = ended {
+                            self.voice_timing
+                                .transcript
+                                .record_between(ended, Instant::now());
+                        }
                         let before = self.request_id;
                         self.input.early = early;
                         self.accept_transcript(context, text);
@@ -1274,7 +1300,11 @@ impl App {
                         (ACCENT, "指令优先")
                     }
                 } else if self.voice_question_busy() {
-                    (MUTED, "模型忙，仅本机转写")
+                    if input.new_question_priority {
+                        (ACCENT, "新问题优先")
+                    } else {
+                        (MUTED, "模型忙，仅本机转写")
+                    }
                 } else if !self.has_model() && !self.hybrid.ready() && self.watch.live.is_none() {
                     (MUTED, "未接入模型，本地问答")
                 } else {
@@ -1426,6 +1456,16 @@ impl App {
                 self.clear_transcript();
             }
             ui.colored_label(MUTED, CONTINUOUS_HINT);
+            if ui
+                .add_enabled(self.input.continuous, egui::Checkbox::new(
+                    &mut self.input.new_question_priority,
+                    "连续语音：新问题优先",
+                ))
+                .changed()
+            {
+                self.clear_transcript();
+            }
+            ui.colored_label(MUTED, "开启后，确认转写的新问题可以中断尚未回答的问题；不会根据预览或未确认声音打断。播报时仍暂停收音。");
         });
         ui.separator();
         ui.horizontal_wrapped(|ui| {
@@ -2202,6 +2242,53 @@ mod tests {
                 InputEvent::Done(Err(voice::UnclearSpeech("请重试").into())),
             );
             check(&mut app, "没听清");
+        }
+    }
+
+    #[test]
+    fn final_rephrasing_can_retire_a_pending_answer_only_with_opt_in() {
+        let ctx = egui::Context::default();
+        for (enabled, local, cancelled) in [
+            (true, false, false),
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let mut app = simulated_listener();
+            app.input.new_question_priority = enabled;
+            app.input.local_only = local;
+            app.mood = Mood::Thinking;
+            app.request_id = 7;
+            app.pending_answer = Some(super::super::PendingAnswer::new());
+            app.caption("你", "上一句".into());
+            app.pending_caption = Some(0);
+            let previous = Arc::downgrade(&app.request_scope);
+            app.input_event(&ctx, InputEvent::SpeechStarted);
+            app.input_event(&ctx, InputEvent::Preview("改".into()));
+            assert!(previous.upgrade().is_some());
+            let ended = Instant::now() - Duration::from_millis(50);
+            app.input_event(&ctx, InputEvent::SpeechEnded(ended));
+            if cancelled {
+                app.cancel_input();
+            }
+            app.input_event(
+                &ctx,
+                InputEvent::Done(Ok(Outcome::Question("改问这个任务怎么做？".into()))),
+            );
+            if enabled && !local && !cancelled {
+                assert!(previous.upgrade().is_none());
+                assert!(app.captions[0].0.contains("未获回复"));
+                assert!(app.captions[1].0.contains("改口"));
+                assert!(app.request_id > 7);
+            } else {
+                assert!(previous.upgrade().is_some());
+                assert_eq!(app.request_id, 7);
+            }
+            assert_eq!(
+                app.voice_timing.transcript.summary().samples,
+                usize::from(!cancelled)
+            );
+            assert!(app.history.is_empty());
         }
     }
 

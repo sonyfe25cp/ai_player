@@ -12,3 +12,4 @@ pub mod pi;
 pub mod realtime;
 pub mod session_state;
 pub mod vision;
+pub mod voice_timing;
