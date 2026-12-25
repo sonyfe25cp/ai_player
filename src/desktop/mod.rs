@@ -44,7 +44,7 @@ use azeroth_companion::{
     assistant::{self, QuestionEvent, Settings, Turn},
     model::StoryGate,
 };
-use capture::{Choice, Options, Session, Snapshot};
+use capture::{Choice, Options, QuestionFrame, Session, Snapshot};
 use eframe::egui::{self, Color32, pos2};
 use fixture::{fixture, probe};
 use review_voice::{DraftVoice, Review};
@@ -786,7 +786,7 @@ impl App {
             self.game_command(context, &question, request);
         } else {
             self.stop_speech();
-            self.send_question(context, question, attachment, None, false, None);
+            self.send_question(context, question, attachment, None, false, None, None);
         }
     }
 
@@ -800,6 +800,7 @@ impl App {
         early: Option<hybrid::Early>,
         voice: bool,
         voice_end: Option<Instant>,
+        voice_anchor: Option<QuestionFrame>,
     ) {
         self.control.forget_click();
         self.companion.prioritize_question();
@@ -837,7 +838,7 @@ impl App {
                         && frame.frame_size == frozen.stamp.size
                 })
             });
-        let result = state.map(|state| state.result.clone());
+        let mut result = state.map(|state| state.result.clone());
         // Only the user's ordinary auto-attachment can be routed locally. A
         // manually approved preview and real-time sessions keep their destination.
         let remote = self.has_model();
@@ -851,9 +852,17 @@ impl App {
             && ((forever && self.hybrid.ready()) || (remote && !self.image_unsupported()))
         {
             self.session.as_ref().and_then(|session| {
-                session
-                    .question_frame()
-                    .filter(|f| f.video.time.elapsed() < FRAME_MAX_AGE)
+                voice_anchor
+                    .filter(|frame| {
+                        voice
+                            && frame.video.time.elapsed() < FRAME_MAX_AGE
+                            && session.question_guard()(frame.stamp())
+                    })
+                    .or_else(|| {
+                        session
+                            .question_frame()
+                            .filter(|f| f.video.time.elapsed() < FRAME_MAX_AGE)
+                    })
             })
         } else {
             None
@@ -949,6 +958,18 @@ impl App {
             .as_ref()
             .map(|s| s.stamp)
             .or_else(|| automatic.as_ref().map(|frame| frame.stamp()));
+        // Never mix OCR from a different frame with the final image, including
+        // when voice anchoring or local prefetch kept an older sample.
+        if let Some(stamp) = frame_stamp {
+            result = state
+                .filter(|f| {
+                    f.capture_id == stamp.capture_id
+                        && f.seq == stamp.seq
+                        && f.time == stamp.observed_at
+                        && f.frame_size == stamp.size
+                })
+                .map(|f| f.result.clone());
+        }
         let capture = frame_stamp
             .and_then(|stamp| self.session.as_ref().map(|s| (s.question_guard(), stamp)));
         let mode = if attachment.is_some() {

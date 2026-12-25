@@ -134,7 +134,7 @@ impl App {
                         if self.watch.live.is_some() {
                             "在线解说期间沿用正在发送的画面。停止后恢复此设置。"
                         } else if self.auto_attach {
-                            "使用支持图片的模型提问时，会附上游戏全景和局部，可能包含聊天和角色名。"
+                            "使用支持图片的模型提问时，会附上游戏全景和局部；语音优先使用说完附近的有效帧。可能包含聊天和角色名。"
                         } else {
                             "提问不会自动附图。你仍可在对话页预览画面，确认后随本次问题发送。"
                         },
@@ -149,6 +149,9 @@ impl App {
                     },
                     |ui| self.model_preferences(ui),
                 );
+                if self.auto_attach != before.0 {
+                    self.discard_voice_anchor();
+                }
                 if (self.auto_attach, self.local_model_preferences()) != before {
                     self.save_model_preferences();
                 }

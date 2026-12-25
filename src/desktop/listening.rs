@@ -6,7 +6,9 @@ mod profile;
 mod speaker;
 
 use super::{
-    ACCENT, App, Event, MUTED, Mood, egui, join_voice,
+    ACCENT, App, Event, MUTED, Mood,
+    capture::QuestionFrame,
+    egui, join_voice,
     microphone::{self, Device},
     playback_reference::{self, Output, Route},
     sensevoice::{self, Decoder},
@@ -30,6 +32,7 @@ const TEST_SECONDS: u64 = 3;
 const MAX_SECONDS: u64 = 15;
 const WINDOW: usize = RATE / 50; // 20 ms, independent of device packet size
 const COMMAND_SILENCE: usize = 30 * WINDOW; // 600 ms
+const VOICE_FRAME_SKEW: Duration = Duration::from_millis(500);
 const ECHO_TAIL: Duration = Duration::from_millis(350);
 const CONTINUOUS_HINT: &str = "开启后逐句自动提问，和「按一下说话」共用附图设置。播报时暂停收音。周围谈话也可能发给模型并产生费用。";
 
@@ -198,6 +201,7 @@ pub(super) enum InputEvent {
     Candidate,
     SpeechStarted,
     SpeechEnded(Instant),
+    VoiceAnchor(Instant),
     Paused(Instant, String),
     Preview(String),
     Progress(Phase, u16),
@@ -268,6 +272,7 @@ fn transcribe(
             }
         });
         let mut paused_at = 0;
+        let mut anchored_at = 0;
         let result = capture(&mut |pcm| {
             let previous = phrase.last;
             let more = phrase.append(pcm) && !finish.load(Ordering::Relaxed);
@@ -288,6 +293,14 @@ fn transcribe(
                     preview_at = phrase.first.unwrap_or_default() + preview_interval;
                 }
                 let silence = phrase.checked - phrase.last;
+                // Candidate only: no inference or forwarding until final speech is accepted.
+                if silence >= 14 * WINDOW
+                    && anchored_at != phrase.last
+                    && let Some(at) = last_voice
+                {
+                    anchored_at = phrase.last;
+                    send(InputEvent::VoiceAnchor(at));
+                }
                 if silence >= COMMAND_SILENCE && command_end.load(Ordering::Relaxed) == phrase.last
                 {
                     return false;
@@ -588,6 +601,7 @@ pub(super) struct Input {
     candidate: bool,
     speaking: bool,
     ended: Option<Instant>,
+    anchor: Option<(Instant, QuestionFrame)>,
     early: Option<super::hybrid::Early>,
     preview: String,
     feedback: Option<String>,
@@ -624,6 +638,7 @@ impl Default for Input {
             candidate: false,
             speaking: false,
             ended: None,
+            anchor: None,
             early: None,
             preview: String::new(),
             feedback: None,
@@ -709,6 +724,7 @@ impl Input {
     fn reset_preview(&mut self) {
         self.preview.clear();
         self.ended = None;
+        self.anchor = None;
         self.early = None;
         self.speaking = false;
         self.candidate = false;
@@ -817,6 +833,7 @@ impl App {
     // in-flight utterance locally, even if it was a push-to-talk question.
     pub(super) fn finish_voice_locally(&mut self) {
         self.input.continuous = false;
+        self.input.anchor = None;
         if self.listening_worker.is_some() || self.input.pending.is_some() {
             self.input.local_only = true;
         }
@@ -829,6 +846,40 @@ impl App {
 
     fn voice_question_busy(&self) -> bool {
         self.input.question_busy || self.mood == Mood::Thinking || self.pending_answer.is_some()
+    }
+
+    pub(super) fn discard_voice_anchor(&mut self) {
+        self.input.anchor = None;
+    }
+
+    fn remember_voice_anchor(&mut self, ended: Instant) {
+        if !self.voice_active()
+            || self.input.local_only
+            || !self.auto_attach
+            || self.watch.live.is_some()
+            || !matches!(self.input.mode, Mode::Question | Mode::Continuous)
+        {
+            self.input.anchor = None;
+            return;
+        }
+        let frame = self.session.as_ref().and_then(|session| {
+            let frame = session.question_frame()?;
+            let at = frame.video.time;
+            let skew = at
+                .saturating_duration_since(ended)
+                .max(ended.saturating_duration_since(at));
+            (skew <= VOICE_FRAME_SKEW && session.question_guard()(frame.stamp())).then_some(frame)
+        });
+        // Keep only one candidate per utterance, preferring the earliest usable
+        // pause image. A later syllable changes the timestamp and replaces it.
+        if self
+            .input
+            .anchor
+            .as_ref()
+            .is_none_or(|(at, _)| *at != ended)
+        {
+            self.input.anchor = frame.map(|frame| (ended, frame));
+        }
     }
 
     fn accept_transcript(&mut self, context: &egui::Context, text: String, ended: Option<Instant>) {
@@ -870,7 +921,13 @@ impl App {
             self.game_command(context, &text, request);
         } else if !local && !busy {
             let early = self.input.early.take();
-            self.send_question(context, text, None, early, true, ended);
+            let anchor = self
+                .input
+                .anchor
+                .take()
+                .filter(|(at, _)| Some(*at) == ended)
+                .map(|(_, frame)| frame);
+            self.send_question(context, text, None, early, true, ended, anchor);
         } else {
             self.control.forget_click();
             // An unsent transcript is neither feedback nor evidence of silence.
@@ -1092,9 +1149,11 @@ impl App {
                     self.input.question_busy |= self.mood == Mood::Thinking;
                 }
             }
+            InputEvent::VoiceAnchor(at) => self.remember_voice_anchor(at),
             InputEvent::SpeechEnded(ended) => {
                 if self.voice_active() {
                     self.input.ended = Some(ended);
+                    self.remember_voice_anchor(ended);
                 }
             }
             InputEvent::Paused(at, text) => {
@@ -1146,6 +1205,11 @@ impl App {
                 join_voice(&mut self.listening_worker);
                 let automatic = self.input.mode == Mode::Continuous;
                 let ended = self.input.ended.take();
+                let anchor = self
+                    .input
+                    .anchor
+                    .take()
+                    .filter(|(at, _)| Some(*at) == ended);
                 let early = self.input.early.take().filter(|e| Some(e.ended) == ended);
                 if self.mood == Mood::Listening {
                     self.mood = Mood::Idle;
@@ -1186,8 +1250,10 @@ impl App {
                                 .record_between(ended, Instant::now());
                         }
                         self.input.early = early;
+                        self.input.anchor = anchor;
                         self.accept_transcript(context, text, ended);
                         self.input.early = None;
+                        self.input.anchor = None;
                     }
                     Err(error) if error.is::<playback_reference::OutputChanged>() && automatic => {
                         // Rearm on the new default endpoint with a fresh echo filter.
@@ -1797,6 +1863,50 @@ mod tests {
             );
             check_pair(sent_images(app), 0, true);
         }
+        // Keep the frame near the final syllable even when the game changes
+        // during ASR. A new capture, later utterance, or revoked consent must
+        // not reuse the previous candidate.
+        for (replacement, later_end, revoke) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let mut app = listener(Duration::ZERO);
+            app.session = Some(window(0, true));
+            click_continuous(&mut app);
+            app.input.mode = Mode::Continuous;
+            app.listening_cancel = Some(Arc::new(AtomicBool::new(false)));
+            let ended = Instant::now();
+            app.input_event(&ctx, InputEvent::VoiceAnchor(ended));
+            assert!(app.input.anchor.is_some());
+            if replacement {
+                app.session = Some(window(2, true));
+            } else {
+                app.session
+                    .as_ref()
+                    .unwrap()
+                    .publish_synthetic_image(pixels(2, true));
+            }
+            if revoke {
+                app.auto_attach = false;
+                app.discard_voice_anchor();
+            }
+            // A later end timestamp cannot claim the old candidate.
+            let final_end = if later_end { Instant::now() } else { ended };
+            app.input_event(&ctx, InputEvent::SpeechEnded(final_end));
+            app.input_event(
+                &ctx,
+                InputEvent::Done(Ok(Outcome::Question(question.into()))),
+            );
+            let images = sent_images(app);
+            if revoke {
+                assert!(images.is_empty());
+            } else {
+                check_pair(images, if replacement || later_end { 2 } else { 0 }, true);
+            }
+        }
+
         let mut app = listener(Duration::ZERO);
         app.session = Some(window(0, true));
         click_continuous(&mut app);

@@ -197,7 +197,7 @@ mod tests {
         app.auto_attach = true;
         let ended = Instant::now();
         app.caption("你 · 语音", q.into());
-        app.send_question(&ctx, q.into(), None, None, true, Some(ended));
+        app.send_question(&ctx, q.into(), None, None, true, Some(ended), None);
         assert_eq!(app.pending_answer.as_ref().unwrap().voice_end, Some(ended));
         app.cancel_agent_answer();
         app.poll_master_query(&ctx);
