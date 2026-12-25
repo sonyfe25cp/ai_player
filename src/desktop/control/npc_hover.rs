@@ -2,7 +2,7 @@
 //! settles, independently check the unit tooltip under it, off the UI thread.
 use super::boarding::same_label;
 use crate::desktop::{
-    capture::{Apartment, QuestionFrame, ocr_pixels},
+    capture::{Apartment, QuestionFrame, ocr_engine, ocr_pixels},
     flight_master::{compact_name, locate_named, requested_name, role},
 };
 use anyhow::{Context, Result, ensure};
@@ -12,7 +12,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use windows::{Globalization::Language, Media::Ocr::OcrEngine, core::HSTRING};
+use windows::Media::Ocr::OcrEngine;
 
 type Rect = [u32; 4]; // left, top, exclusive right and bottom
 
@@ -162,9 +162,7 @@ fn panel(frame: &RgbaImage) -> Option<Rect> {
 fn verify(frame: &RgbaImage, expected: &str, name: Option<&str>, language: &str) -> Result<Rect> {
     let rect @ [l, t, r, b] = panel(frame).context("右下角未找到清晰的 NPC 悬停提示，未点击")?;
     let _apartment = Apartment::new()?;
-    let language = Language::CreateLanguage(&HSTRING::from(language))?;
-    let engine =
-        OcrEngine::TryCreateFromLanguage(&language).context("无法加载悬停提示 OCR，未点击")?;
+    let engine = ocr_engine(language).context("无法加载悬停提示 OCR，未点击")?;
     let crop = imageops::crop_imm(frame, l, t, r - l, b - t);
     let zoom = (OcrEngine::MaxImageDimension()? / (r - l).max(b - t)).clamp(1, 3);
     let pixels = imageops::resize(

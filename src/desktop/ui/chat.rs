@@ -180,7 +180,8 @@ impl App {
         if let Some(status) = self.watch.vitals_status() {
             ui.colored_label(MINT, status);
         }
-        if let Some(snapshot) = &self.snapshot
+        if let Some(snapshot) =
+            super::super::current_snapshot(self.session.as_ref(), self.snapshot.as_deref())
             && !snapshot.result.matches.is_empty()
         {
             divider(ui);

@@ -280,7 +280,33 @@ impl App {
         if let Some(frame_info) = self.watch.frame_info() {
             section(ui, "识别详情", |ui| {
                 ui.colored_label(MUTED, frame_info);
-                if let Some(snapshot) = &self.snapshot {
+                if let Some(session) = &self.session {
+                    let (stats, age) = session.capture_metrics();
+                    ui.label(format!(
+                        "本次捕捉：发布 {} 帧 · 拒绝 {} · 尺寸变更 {} · 会话失效 {}",
+                        stats.published,
+                        stats.rejected,
+                        stats.geometry_changes,
+                        stats.invalidations
+                    ));
+                    if let (Some(p50), Some(p95)) =
+                        (stats.recognition_p50_ms, stats.recognition_p95_ms)
+                    {
+                        ui.colored_label(
+                            MUTED,
+                            format!(
+                                "采集→识别：P50 {p50} ms / P95 {p95} ms（最近 {} 次）",
+                                stats.recognition_samples
+                            ),
+                        );
+                    }
+                    if let Some(age) = age {
+                        ui.colored_label(MUTED, format!("最新帧年龄：{} ms", age.as_millis()));
+                    }
+                }
+                if let Some(snapshot) =
+                    super::super::current_snapshot(self.session.as_ref(), self.snapshot.as_deref())
+                {
                     ui.label(if snapshot.server {
                         "识别服务"
                     } else {

@@ -9,5 +9,6 @@
 
 | 里程碑 | 提交主题 / 变更 | 质量状态 |
 |---|---|---|
-| M1 | `M1 WIP: track capture provenance and enforce quality gates`：捕捉帧元数据账本、阅读结果有效期、隔离 Node 启动路径、文档及持续质量门槛 | Linux Rust 293/293、行覆盖率 95.0266%；Pi 47/47、全源文件 JS 行覆盖率 95.55%；Windows 验证待完成（M1 未完成） |
+| M1 | [`5a4f463`](https://github.com/sonyfe25cp/ai_player/commit/5a4f4636256742c7bd5f1bc4a5f0e9d0aea7f7e1) `M1 WIP: track capture provenance and enforce quality gates`：捕捉帧元数据账本、阅读结果有效期、隔离 Node 启动路径、文档及持续质量门槛 | Linux Rust 293/293、行覆盖率 95.0266%；Pi 47/47、全源文件 JS 行覆盖率 95.55%；Windows 验证待完成（M1 未完成） |
+| M1 | `M1 WIP: scope perception sessions and add offline arena`：会话身份、读时校验、数值诊断、合成时序测试入口 | Linux 297/297、95.0638%；合成场景 15/15；质量门槛脚本 3/3；Windows 待重新验证（开发状态） |
 | M2–M6 | 尚未实现 | 待开发 |

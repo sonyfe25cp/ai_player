@@ -9,7 +9,7 @@ $expectedRemote = 'https://github.com/sonyfe25cp/ai_player.git'
 $sources = @(
     '.gitignore', 'Cargo.toml', 'Cargo.lock', 'LICENSE-sonora', 'VERSION', '打包.cmd',
     'README.md', 'CHANGELOG.md', 'docs/index.html', 'docs/roadmap.md', 'docs/quality.md',
-    'docs/commit-log.md', '.github/workflows/quality.yml', 'scripts/check-coverage.py',
+    'docs/commit-log.md', '.github/workflows/quality.yml', 'scripts/check-coverage.py', 'scripts/test_check_coverage.py',
     'scripts/package.ps1', 'scripts/install-voices.ps1', 'scripts/install-edge-voices.ps1',
     'scripts/install-sensevoice.ps1', 'scripts/install-speaker.ps1',
     'agent/*.mjs', 'agent/package.json', 'agent/package-lock.json', 'agent/LICENSE-pi',

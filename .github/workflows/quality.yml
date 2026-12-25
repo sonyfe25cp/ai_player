@@ -38,6 +38,8 @@ jobs:
         shell: bash
         run: |
           node --experimental-test-coverage --test-coverage-include-all --test-coverage-include='**/agent/*.mjs' --test-coverage-exclude='**/*.test.mjs' --test-coverage-lines=70.01 --test worker.test.mjs
+      - name: Strict coverage gate self-tests
+        run: python scripts/test_check_coverage.py
       - name: Rust format
         run: cargo fmt --all -- --check
       - name: Rust all targets, line coverage report, strict gate

@@ -1,9 +1,9 @@
 //! Local corroboration for a flight-map hover. Only the pointer owner can
 //! click. OCR text and the two original frames stay inside this check.
-use super::capture::{Apartment, ocr_pixels};
+use super::capture::{Apartment, ocr_engine, ocr_pixels};
 use anyhow::{Context, Result, ensure};
 use image::{RgbaImage, imageops};
-use windows::{Globalization::Language, Media::Ocr::OcrEngine, core::HSTRING};
+use windows::Media::Ocr::OcrEngine;
 
 // All bounds are in the original WGC frame, with exclusive right/bottom.
 struct Line {
@@ -312,8 +312,7 @@ pub(super) fn verify_hover(
     } else {
         "zh-Hans"
     };
-    let language = Language::CreateLanguage(&HSTRING::from(tag))?;
-    let engine = OcrEngine::TryCreateFromLanguage(&language)
+    let engine = ocr_engine(tag)
         .map_err(|_| anyhow::anyhow!("未能加载 Windows {tag} OCR，请检查对应语言包，未点击"))?;
     let mut old = read(&engine, before, [0, 0, w, h / 3], 2.)?;
     old.retain(|line| title(&line.text));

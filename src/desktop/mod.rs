@@ -824,15 +824,12 @@ impl App {
         }
         // A manual preview is independent of OCR. Only attach recognition
         // results if they describe the very same sample the user approved.
-        let state = self
-            .snapshot
-            .as_ref()
-            .filter(|frame| {
+        let state =
+            current_snapshot(self.session.as_ref(), self.snapshot.as_deref()).filter(|frame| {
                 attachment
                     .as_ref()
                     .is_none_or(|frozen| frame.time == frozen.video.time)
-            })
-            .filter(|frame| fresh(frame));
+            });
         let result = state.map(|state| state.result.clone());
         // Only the user's ordinary auto-attachment can be routed locally. A
         // manually approved preview and real-time sessions keep their destination.
@@ -1013,6 +1010,7 @@ impl App {
         };
         let context = context.clone();
         let tx = self.tx.clone();
+        let hud_reader = self.hybrid.hud_reader();
         thread::spawn(move || {
             let mut answered_locally = false;
             let response = (|| -> Result<String> {
@@ -1040,7 +1038,7 @@ impl App {
                                 Some(rx) => {
                                     rx.recv_timeout(Duration::from_millis(350)).ok().flatten()
                                 }
-                                None => hybrid::read_hud(area, &image),
+                                None => hud_reader(area, &image),
                             };
                             if let Some(text) = read.clone() {
                                 let _ = tx.send(Event::LocalPreview(request_id, text));
@@ -1220,6 +1218,15 @@ fn join_voice(task: &mut Option<thread::JoinHandle<()>>) {
     if let Some(task) = task.take() {
         let _ = task.join();
     }
+}
+
+/// Query-time gate for UI and companion reads. A capture may invalidate
+/// a sample between UI ticks; an old snapshot must not become fresh again.
+fn current_snapshot<'a>(
+    session: Option<&Session>,
+    snapshot: Option<&'a Snapshot>,
+) -> Option<&'a Snapshot> {
+    snapshot.filter(|sample| fresh(sample) && session.is_some_and(|s| s.valid_snapshot(sample)))
 }
 
 fn fresh(snapshot: &Snapshot) -> bool {

@@ -1,20 +1,19 @@
 //! Fast local preview for the calibrated in-world player frame. Do not infer
 //! class from a resource bar, or return text from another unit's frame.
 use super::{
-    capture::Apartment,
+    capture::{Apartment, ocr_engine},
     selection_ocr::{Filter, read},
 };
 use azeroth_companion::companion_state::PlayerReading;
 use image::{Rgba, RgbaImage, imageops};
-use windows::{Globalization::Language, Media::Ocr::OcrEngine, core::HSTRING};
+use windows::Media::Ocr::OcrEngine;
 
 pub(super) fn preview(image: &RgbaImage) -> Option<String> {
     if image.dimensions() != (1922, 1112) {
         return None;
     }
     let _apartment = Apartment::new().ok()?;
-    let language = Language::CreateLanguage(&HSTRING::from("zh-Hans")).ok()?;
-    let engine = OcrEngine::TryCreateFromLanguage(&language).ok()?;
+    let engine = ocr_engine("zh-Hans").ok()?;
     let PlayerReading { name, level } = reading(&engine, image)?;
     let mut answer = format!("{name} · {level} 级");
     let map = imageops::crop_imm(image, 1723, 35, 101, 16).to_image();

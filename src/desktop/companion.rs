@@ -846,10 +846,7 @@ impl App {
         let binding = self
             .companion
             .binding(&self.options.game, &self.memory_route(destination));
-        let observed = self
-            .snapshot
-            .as_ref()
-            .filter(|f| super::fresh(f))
+        let observed = super::current_snapshot(self.session.as_ref(), self.snapshot.as_deref())
             .map(|f| &f.result);
         let context = self
             .companion
@@ -1175,6 +1172,7 @@ mod tests {
             target: String::new(),
         };
         Snapshot {
+            capture_id: azeroth_companion::session_state::FrameLedger::default().capture_id(),
             seq: 1,
             time,
             player: Some(PlayerReading {

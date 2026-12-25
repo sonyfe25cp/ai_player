@@ -115,6 +115,7 @@ pub(super) struct Reader {
 }
 
 type Prepared = mpsc::Receiver<Option<String>>;
+type HudRead = fn(Focus, &image::RgbaImage) -> Option<String>;
 
 pub(super) fn read_hud(area: Focus, image: &image::RgbaImage) -> Option<String> {
     match area {
@@ -174,8 +175,9 @@ impl Early {
         let (tx, output) = mpsc::sync_channel(1);
         let (ocr_tx, ocr) = mpsc::sync_channel(1);
         let pixels = frame.original.clone();
+        let hud_reader = app.hybrid.hud_reader();
         thread::spawn(move || {
-            let _ = ocr_tx.send(read_hud(focus, &pixels));
+            let _ = ocr_tx.send(hud_reader(focus, &pixels));
         });
         thread::spawn(move || {
             let run = || {
@@ -359,6 +361,7 @@ pub(super) struct Hybrid {
     enabled: bool,
     preliminary: bool,
     reader: Option<Reader>,
+    hud_reader: HudRead,
     check: Option<mpsc::Receiver<Result<Detection>>>,
     vision: Option<Result<(), String>>,
     next: Instant,
@@ -371,6 +374,7 @@ impl Default for Hybrid {
             enabled: true,
             preliminary: true,
             reader: None,
+            hud_reader: read_hud,
             check: None,
             vision: None,
             next: Instant::now(),
@@ -380,6 +384,10 @@ impl Default for Hybrid {
 }
 
 impl Hybrid {
+    pub(super) fn hud_reader(&self) -> HudRead {
+        self.hud_reader
+    }
+
     pub(super) fn ready(&self) -> bool {
         self.enabled && self.reader.is_some()
     }
@@ -862,6 +870,9 @@ mod tests {
             };
             app.models = providers::Models::new(remote);
             app.hybrid.reader = Some(demo());
+            // This fixture verifies fallback with missing OCR evidence, not
+            // native OCR installation or recognition accuracy.
+            app.hybrid.hud_reader = |_, _| None;
             let mut image = RgbaImage::new(1922, 1112);
             for x in 518..638 {
                 for y in 809..819 {

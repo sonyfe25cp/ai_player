@@ -710,7 +710,7 @@ impl App {
         let mut model_decision = false;
         let tick = self.control.tick(
             self.session.as_ref(),
-            self.snapshot.as_deref(),
+            super::current_snapshot(self.session.as_ref(), self.snapshot.as_deref()),
             self.options.language,
             context,
             &mut model_decision,

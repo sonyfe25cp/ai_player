@@ -1,8 +1,8 @@
 //! Local preview for the standard character selection layout. The caller
 //! determines the highlighted row. Never search other rows for a better match.
-use super::capture::{Apartment, ocr_pixels};
+use super::capture::{Apartment, ocr_engine, ocr_pixels};
 use image::{Rgba, RgbaImage, imageops};
-use windows::{Globalization::Language, Media::Ocr::OcrEngine, core::HSTRING};
+use windows::Media::Ocr::OcrEngine;
 
 pub(super) fn preview(image: &RgbaImage, row_top: u32, row_bottom: u32) -> Option<String> {
     if image.dimensions() != (1922, 1112)
@@ -13,8 +13,7 @@ pub(super) fn preview(image: &RgbaImage, row_top: u32, row_bottom: u32) -> Optio
         return None;
     }
     let _apartment = Apartment::new().ok()?;
-    let language = Language::CreateLanguage(&HSTRING::from("zh-Hans")).ok()?;
-    let engine = OcrEngine::TryCreateFromLanguage(&language).ok()?;
+    let engine = ocr_engine("zh-Hans").ok()?;
     let region = |x, y, w, h| imageops::crop_imm(image, x, y, w, h).to_image();
     // Stop before the class icon. Size the centered label independently to
     // allow for its larger glyphs and reject text touching either crop edge.

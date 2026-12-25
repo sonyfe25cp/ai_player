@@ -441,6 +441,7 @@ mod tests {
                 target: String::new(),
             };
             Snapshot {
+                capture_id: azeroth_companion::session_state::FrameLedger::default().capture_id(),
                 seq: 1,
                 time: at(ms),
                 player: None,

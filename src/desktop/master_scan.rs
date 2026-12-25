@@ -2,7 +2,7 @@
 //! At most one title OCR job is in flight. A late result must agree with
 //! independent, newer native pixels before it can guide a proposal or end a search.
 use super::{
-    capture::{Apartment, QuestionFrame},
+    capture::{Apartment, QuestionFrame, ocr_engine},
     egui,
     flight_master::{self, FlightMaster},
     pilot::difference,
@@ -15,7 +15,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use windows::{Globalization::Language, Media::Ocr::OcrEngine, core::HSTRING};
 
 #[derive(Clone, Default)]
 pub(super) enum Subject {
@@ -27,9 +26,7 @@ pub(super) enum Subject {
 
 fn scan(frame: &RgbaImage, language: &str, subject: &Subject) -> Result<Option<FlightMaster>> {
     let _apartment = Apartment::new()?;
-    let language = Language::CreateLanguage(&HSTRING::from(language))?;
-    let engine = OcrEngine::TryCreateFromLanguage(&language)
-        .context("无法加载姓名板 OCR，请检查 Windows 语言包")?;
+    let engine = ocr_engine(language).context("无法加载姓名板 OCR，请检查 Windows 语言包")?;
     match subject {
         Subject::FlightMaster => flight_master::locate(&engine, frame),
         Subject::NamedMaster(name) => flight_master::locate_named(&engine, frame, Some(name)),

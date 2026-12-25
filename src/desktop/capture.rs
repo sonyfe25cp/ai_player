@@ -12,7 +12,7 @@ use azeroth_companion::{
     knowledge,
     model::{GAME, Observation, Recognition, recognize},
     realtime::VideoFrame,
-    session_state::{EvidenceAge, FrameLedger, FrameStamp},
+    session_state::{CaptureId, CaptureStats, EvidenceAge, FrameLedger, FrameStamp},
 };
 use image::{GenericImageView, RgbaImage, imageops};
 use std::{
@@ -124,6 +124,7 @@ impl Options {
 }
 
 pub struct Snapshot {
+    pub capture_id: CaptureId,
     pub seq: u64,
     pub time: Instant,
     // This is a sample from this exact frame. No cached reads are re-counted
@@ -220,6 +221,7 @@ impl<T> Latest<T> {
 }
 
 struct Feed {
+    capture_id: CaptureId,
     hwnd: usize,
     state: Mutex<FeedState>,
 }
@@ -274,6 +276,22 @@ impl Feed {
         self.live().is_some_and(|state| time >= state.visible_since)
     }
 
+    fn completed_recognition(&self, snapshot: &Snapshot) -> bool {
+        self.live().is_some_and(|mut state| {
+            snapshot.time >= state.visible_since
+                && state.frames.record_recognition(
+                    FrameStamp {
+                        capture_id: snapshot.capture_id,
+                        seq: snapshot.seq,
+                        observed_at: snapshot.time,
+                        size: snapshot.frame_size,
+                    },
+                    Instant::now(),
+                    Duration::from_secs(6),
+                )
+        })
+    }
+
     fn wants_dialog(&self, time: Instant) -> bool {
         self.live().is_some_and(|state| {
             time >= state.visible_since && state.dialog_since.is_some_and(|start| time >= start)
@@ -290,6 +308,16 @@ impl Feed {
         // Revoking or replacing the order also invalidates OCR in progress.
         if let Some(mut state) = self.live()
             && time >= state.visible_since
+            && state.frames.status(
+                FrameStamp {
+                    capture_id: self.capture_id,
+                    seq: observation.seq,
+                    observed_at: time,
+                    size,
+                },
+                Instant::now(),
+                Duration::from_secs(2),
+            ) == EvidenceAge::Fresh
             && let Some(game) = &mut state.game
             && time >= game.since
             && game
@@ -347,11 +375,13 @@ impl Session {
             !unsafe { IsIconic(HWND(choice.id as _)) }.as_bool(),
             "请先还原游戏窗口"
         );
+        let frames = FrameLedger::default();
         let feed = Arc::new(Feed {
+            capture_id: frames.capture_id(),
             hwnd: choice.id,
             state: Mutex::new(FeedState {
                 stopped: false,
-                frames: FrameLedger::default(),
+                frames,
                 visible_since: Instant::now(),
                 dialog_since: None,
                 game: None,
@@ -407,11 +437,11 @@ impl Session {
                     let Some(mut state) = stream.live().filter(|s| time >= s.visible_since) else {
                         continue;
                     };
-                    let stamp = FrameStamp {
-                        seq: frame.video.seq,
-                        observed_at: frame.video.time,
-                        size: frame.original.dimensions(),
-                    };
+                    let stamp = state.frames.stamp(
+                        frame.video.seq,
+                        frame.video.time,
+                        frame.original.dimensions(),
+                    );
                     if !state.frames.record(stamp) {
                         continue;
                     }
@@ -433,8 +463,7 @@ impl Session {
             };
             let engine = (|| -> Result<_> {
                 let apartment = Apartment::new()?;
-                let language = Language::CreateLanguage(&HSTRING::from(options.language))?;
-                let engine = OcrEngine::TryCreateFromLanguage(&language)
+                let engine = ocr_engine(options.language)
                     .context("无法加载 OCR，请安装对应的 Windows OCR 语言能力")?;
                 Ok((engine, apartment))
             })();
@@ -453,7 +482,11 @@ impl Session {
                 let time = sample.video.time;
                 let result = analyze(sample, &engine, &options, &stream, &mut clocks)
                     .map_err(|error| format!("画面分析失败：{error}"));
-                if stream.accepts(time) {
+                let valid = match &result {
+                    Ok(snapshot) => stream.completed_recognition(snapshot),
+                    Err(_) => stream.accepts(time),
+                };
+                if valid {
                     report(result);
                 }
             }
@@ -517,7 +550,8 @@ impl Session {
         let latest = current.video.time;
         let dimensions = current.original.dimensions();
         let visible = state.visible_since;
-        let Some(game) = &mut state.game else {
+        let FeedState { frames, game, .. } = &mut *state;
+        let Some(game) = game else {
             return Vec::new();
         };
         game.samples
@@ -525,8 +559,17 @@ impl Session {
             .filter_map(|(time, size, reading)| {
                 (time >= visible
                     && time <= latest
-                    && time.elapsed() < Duration::from_secs(2)
-                    && size == dimensions)
+                    && size == dimensions
+                    && frames.status(
+                        FrameStamp {
+                            capture_id: self.feed.capture_id,
+                            seq: reading.seq,
+                            observed_at: time,
+                            size,
+                        },
+                        Instant::now(),
+                        Duration::from_secs(2),
+                    ) == EvidenceAge::Fresh)
                     .then_some((time, reading))
             })
             .collect()
@@ -539,6 +582,7 @@ impl Session {
             snapshot.time >= state.visible_since
                 && state.frames.status(
                     FrameStamp {
+                        capture_id: snapshot.capture_id,
                         seq: snapshot.seq,
                         observed_at: snapshot.time,
                         size: snapshot.frame_size,
@@ -547,6 +591,16 @@ impl Session {
                     Duration::from_secs(6),
                 ) == EvidenceAge::Fresh
         })
+    }
+
+    /// Numeric session-only counters for the local diagnostics UI.
+    pub fn capture_metrics(&self) -> (CaptureStats, Option<Duration>) {
+        let state = self.feed.state.lock().unwrap();
+        let age = state
+            .frames
+            .latest()
+            .map(|stamp| stamp.observed_at.elapsed());
+        (state.frames.stats(), age)
     }
 
     pub fn minimized(&self) -> bool {
@@ -684,6 +738,18 @@ fn preview(frame: &RgbaImage) -> RgbaImage {
         return frame.clone();
     }
     super::thumbnail::downscale(frame, w, h)
+}
+
+/// WinRT TryCreateFromLanguage may return null when the language is
+/// unavailable. Check support before attempting to construct/use an engine.
+/// A missing language is a read failure, never evidence about the game.
+pub(super) fn ocr_engine(tag: &str) -> Result<OcrEngine> {
+    let language = Language::CreateLanguage(&HSTRING::from(tag))?;
+    ensure!(
+        OcrEngine::IsLanguageSupported(&language)?,
+        "Windows OCR 不支持 {tag}，请安装对应语言能力"
+    );
+    OcrEngine::TryCreateFromLanguage(&language).context("无法创建 Windows OCR 引擎")
 }
 
 pub(super) struct Apartment;
@@ -830,6 +896,7 @@ fn analyze(
     let server = remote.is_some();
     let result = remote.unwrap_or_else(|| recognize(&observation));
     Ok(Snapshot {
+        capture_id: stream.capture_id,
         seq,
         time,
         player,
@@ -1220,14 +1287,11 @@ mod tests {
         let now = Instant::now() - age;
         Arc::get_mut(&mut frame.video).unwrap().time = now;
         let mut frames = FrameLedger::default();
-        assert!(frames.record(FrameStamp {
-            seq: frame.video.seq,
-            observed_at: now,
-            size: frame.original.dimensions(),
-        }));
+        assert!(frames.record(frames.stamp(frame.video.seq, now, frame.original.dimensions())));
         Session {
             control: None,
             feed: Arc::new(Feed {
+                capture_id: frames.capture_id(),
                 hwnd,
                 state: Mutex::new(FeedState {
                     stopped: false,
@@ -1254,6 +1318,7 @@ mod tests {
             target: String::new(),
         };
         let snapshot = Snapshot {
+            capture_id: session.feed.capture_id,
             seq: initial.video.seq,
             time: initial.video.time,
             frame_size: initial.original.dimensions(),
@@ -1267,16 +1332,13 @@ mod tests {
         {
             let mut state = session.feed.state.lock().unwrap();
             let changed = snapshot.time + Duration::from_millis(100);
-            assert!(state.frames.record(FrameStamp {
-                seq: 2,
-                observed_at: changed,
-                size: (12, 9),
-            }));
-            assert!(state.frames.record(FrameStamp {
-                seq: 3,
-                observed_at: changed + Duration::from_millis(100),
-                size: snapshot.frame_size,
-            }));
+            let resized = state.frames.stamp(2, changed, (12, 9));
+            let back =
+                state
+                    .frames
+                    .stamp(3, changed + Duration::from_millis(100), snapshot.frame_size);
+            assert!(state.frames.record(resized));
+            assert!(state.frames.record(back));
         }
         assert!(!session.valid_snapshot(&snapshot));
         let restored = Snapshot {
@@ -1356,8 +1418,12 @@ mod tests {
         session.set_game_ocr(true);
         assert!(!session.feed.wants_game(previous));
         let now = Instant::now();
-        session.feed.state.lock().unwrap().frame =
-            Some(QuestionFrame::new(2, now, RgbaImage::new(8, 4)));
+        {
+            let mut state = session.feed.state.lock().unwrap();
+            let stamp = state.frames.stamp(2, now, (8, 4));
+            assert!(state.frames.record(stamp));
+            state.frame = Some(QuestionFrame::new(2, now, RgbaImage::new(8, 4)));
+        }
         let sample = GameObservation {
             seq: 2,
             ..Default::default()

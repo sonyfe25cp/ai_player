@@ -812,11 +812,9 @@ impl App {
     pub(in crate::desktop) fn poll_initiative(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
         let live = self.companion.live.clone();
-        let captured = self.session.is_some()
-            && self
-                .snapshot
-                .as_ref()
-                .is_some_and(|s| super::super::fresh(s));
+        let captured =
+            super::super::current_snapshot(self.session.as_ref(), self.snapshot.as_deref())
+                .is_some();
         let speaking = self.conversation_busy();
         let paused = !captured
             || speaking
@@ -1006,7 +1004,9 @@ impl App {
             })
             .collect::<Vec<_>>()
             .join(" · ");
-        if let Some(frame) = &self.snapshot {
+        if let Some(frame) =
+            super::super::current_snapshot(self.session.as_ref(), self.snapshot.as_deref())
+        {
             scene.extend(frame.result.matches.iter().take(6).map(|e| e.name.as_str()));
         }
         let options = self.companion.candidates(&binding, &notes, &scene, now);
