@@ -22,5 +22,6 @@
 | M2 | [`78ef57a`](https://github.com/sonyfe25cp/ai_player/commit/78ef57a98bde0e8f2d1e234b5c98165fa2c58696) `M2 WIP: anchor OpenAI realtime visual turns to confirmed speech`：历史单帧、媒体代号、写入前复核 | M2 工程基线通过：Linux 304/304、95.0680%；Windows 602/602、84.1945%、8 真实环境用例未执行；Pi 47/47、95.55% |
 | M3 | [`e13f39a`](https://github.com/sonyfe25cp/ai_player/commit/e13f39a2c8ac702c0404c8d418533de09cfca04e) `M3 WIP: pin knowledge scope and expose versioned provenance`：每轮版本固定、来源证据、同名歧义、端点 | Linux 307/307、95.1054%；Windows 605/605、84.2344%、8 真实环境用例未执行；Pi 49/49、95.53% |
 | M3 | [`e16df2b`](https://github.com/sonyfe25cp/ai_player/commit/e16df2b5450768220b80967f5a228b63a670e339) `M3 WIP: default to spoiler-safe retrieval and local disclosure`：标记剧透、默认安全检索、明确本机查看 | Linux 309/309、95.1377%；Windows 608/608、84.2807%、8 真实环境用例未执行；Pi 49/49、95.53% |
-| M3 | `M3 WIP: bind deterministic source cards to completed replies`：宿主检索来源与同一问答交付 | 待全平台 CI |
+| M3 | [`2867310`](https://github.com/sonyfe25cp/ai_player/commit/2867310986d6361177b2514aa5b863684a39e8c3) `M3 WIP: bind deterministic source cards to completed replies`：宿主检索来源与同一问答交付 | Linux 313/313、95.1922%；Windows lib 251/251，桌面 299 通过/1 失败/8 环境用例未执行，覆盖率未生成；Pi 49/49、95.53% |
+| M3 | `M3 WIP: deliver ordinary answer sources atomically`：普通问答引用与唯一终态同一事件；既有语音夹具断言仍保留 | 待全平台 CI |
 | M4–M6 | 尚未实现 | 待开发 |

@@ -176,8 +176,12 @@ enum Event {
     LocalAnswer(u64, String),
     Fallback(u64),
     Partial(u64, String),
-    Sources(u64, Vec<azeroth_companion::knowledge::Citation>),
-    Answer(u64, Turn, Result<String>),
+    Answer(
+        u64,
+        Turn,
+        Result<String>,
+        Vec<azeroth_companion::knowledge::Citation>,
+    ),
     FirstAudio(u64, Duration),
     Spoken(u64, Result<()>),
 }
@@ -194,7 +198,6 @@ struct PendingAnswer {
     voice_end: Option<Instant>,
     first: Option<Duration>,
     partial: String,
-    sources: Vec<azeroth_companion::knowledge::Citation>,
 }
 
 impl PendingAnswer {
@@ -211,7 +214,6 @@ impl PendingAnswer {
             voice_end: None,
             first: None,
             partial: String::new(),
-            sources: Vec::new(),
         }
     }
 }
@@ -462,19 +464,12 @@ impl App {
                         pending.partial = text;
                     }
                 }
-                Event::Sources(id, sources) => {
-                    if id == self.request_id
-                        && let Some(pending) = &mut self.pending_answer
-                    {
-                        pending.sources = sources;
-                    }
-                }
                 Event::Retry(id, attempt) => {
                     if id == self.request_id {
                         self.notice = format!("网络连接中断，正在重试（{attempt}/2）…");
                     }
                 }
-                Event::Answer(_, mut turn, result) => {
+                Event::Answer(_, mut turn, result, sources) => {
                     let pending = self.pending_answer.take();
                     let preliminary = pending.as_ref().and_then(|p| p.preliminary.as_ref());
                     let reviewed = preliminary.is_some();
@@ -551,8 +546,8 @@ impl App {
                             };
                             let completed = !answer.trim().is_empty();
                             self.caption(label, answer);
-                            if completed && let Some(pending) = pending.as_ref() {
-                                self.caption_sources(&pending.sources);
+                            if completed && pending.is_some() {
+                                self.caption_sources(&sources);
                             }
                         }
                         Err(error) => {
@@ -1104,6 +1099,9 @@ impl App {
         let hud_reader = self.hybrid.hud_reader();
         thread::spawn(move || {
             let mut answered_locally = false;
+            // The worker collects citations, delivering them atomically with
+            // the final answer rather than adding a separate UI mailbox event.
+            let mut answer_sources = Vec::new();
             let response = (|| -> Result<String> {
                 let (ocr_tx, ocr_rx) = mpsc::sync_channel(1);
                 let bytes = if let Some(frame) = attachment {
@@ -1259,7 +1257,8 @@ impl App {
                             }
                             QuestionEvent::Sources(sources) => {
                                 anyhow::ensure!(scope.upgrade().is_some(), "提问已取消。");
-                                Event::Sources(request_id, sources)
+                                answer_sources = sources;
+                                return Ok(());
                             }
                             QuestionEvent::Partial(text) => {
                                 anyhow::ensure!(scope.upgrade().is_some(), "提问已取消。");
@@ -1281,14 +1280,22 @@ impl App {
             })();
             let event = match response {
                 Ok(text) if answered_locally => Event::LocalAnswer(request_id, text),
-                other => Event::Answer(
-                    request_id,
-                    Turn {
-                        question,
-                        answer: String::new(),
-                    },
-                    other,
-                ),
+                other => {
+                    let sources = if other.is_ok() {
+                        answer_sources
+                    } else {
+                        Vec::new()
+                    };
+                    Event::Answer(
+                        request_id,
+                        Turn {
+                            question,
+                            answer: String::new(),
+                        },
+                        other,
+                        sources,
+                    )
+                }
             };
             let _ = tx.send(event);
             context.request_repaint();
@@ -1440,27 +1447,34 @@ mod tests {
         app.request_id = 2;
         app.begin_request();
         app.pending_answer = Some(PendingAnswer::new());
-        app.tx.send(Event::Sources(1, old.clone())).unwrap();
-        app.tx.send(Event::Sources(2, citations.clone())).unwrap();
-        app.poll(&ctx);
-        assert!(app.captions.is_empty());
-        assert_eq!(app.pending_answer.as_ref().unwrap().sources, citations);
         let turn = || Turn {
             question: "任务？".into(),
             answer: String::new(),
         };
+        // Even well-formed sources are dropped with a stale or failed answer.
         app.tx
-            .send(Event::Answer(2, turn(), Err(anyhow::anyhow!("取消"))))
+            .send(Event::Answer(1, turn(), Ok("旧回答".into()), old.clone()))
+            .unwrap();
+        app.poll(&ctx);
+        assert!(app.captions.is_empty());
+        app.tx
+            .send(Event::Answer(
+                2,
+                turn(),
+                Err(anyhow::anyhow!("取消")),
+                citations.clone(),
+            ))
             .unwrap();
         app.poll(&ctx);
         assert!(app.captions.is_empty() && app.history.is_empty());
         app.request_id = 3;
         app.begin_request();
         app.pending_answer = Some(PendingAnswer::new());
-        app.tx.send(Event::Sources(2, old)).unwrap();
-        app.tx.send(Event::Sources(3, citations)).unwrap();
         app.tx
-            .send(Event::Answer(3, turn(), Ok("真实回答".into())))
+            .send(Event::Answer(2, turn(), Ok("迟到的回答".into()), old))
+            .unwrap();
+        app.tx
+            .send(Event::Answer(3, turn(), Ok("真实回答".into()), citations))
             .unwrap();
         app.poll(&ctx);
         assert_eq!(app.history[0].answer, "真实回答");
@@ -1514,7 +1528,9 @@ mod tests {
             } else {
                 Ok("最终回答".into())
             };
-            app.tx.send(Event::Answer(id, turn, result)).unwrap();
+            app.tx
+                .send(Event::Answer(id, turn, result, Vec::new()))
+                .unwrap();
             app.tx
                 .send(Event::LocalPreview(id, "迟到的预读".into()))
                 .unwrap();

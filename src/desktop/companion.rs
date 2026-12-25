@@ -1489,6 +1489,7 @@ mod tests {
                     answer: String::new(),
                 },
                 Ok("旧回答".into()),
+                Vec::new(),
             ))
             .unwrap();
         app.poll(&ui);

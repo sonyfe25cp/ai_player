@@ -130,7 +130,12 @@ mod tests {
             answer: String::new(),
         };
         app.tx
-            .send(Event::Answer(app.request_id, turn, Ok(text.into())))
+            .send(Event::Answer(
+                app.request_id,
+                turn,
+                Ok(text.into()),
+                Vec::new(),
+            ))
             .unwrap();
         app.poll(&egui::Context::default());
     }

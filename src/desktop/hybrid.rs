@@ -742,7 +742,7 @@ mod tests {
         assert!(app.history.is_empty() && app.captions.len() == 1);
         release.notify_one();
         let answer = app.rx.recv_timeout(Duration::from_secs(6)).unwrap();
-        assert!(matches!(answer, Event::Answer(1, _, Ok(_))));
+        assert!(matches!(answer, Event::Answer(1, _, Ok(_), _)));
         app.tx.send(answer).unwrap();
         app.tx.send(Event::Preliminary(1, "迟到".into())).unwrap();
         app.poll(&ctx);
@@ -770,6 +770,7 @@ mod tests {
                     answer: String::new(),
                 },
                 Err(anyhow::anyhow!("上游中断")),
+                Vec::new(),
             ))
             .unwrap();
         app.poll(&ctx);
@@ -885,12 +886,12 @@ mod tests {
             let next = || app.rx.recv_timeout(Duration::from_secs(8)).unwrap();
             if remote {
                 assert!(matches!(next(), Event::Fallback(1)));
-                assert!(matches!(next(), Event::Answer(1, _, Ok(_))));
+                assert!(matches!(next(), Event::Answer(1, _, Ok(_), _)));
                 let body = rx.try_recv().unwrap();
                 assert_eq!(body["input"][0]["content"].as_array().unwrap().len(), 3);
                 assert!(!body.to_string().contains("雨林"));
             } else {
-                assert!(matches!(next(), Event::Answer(1, _, Err(_))));
+                assert!(matches!(next(), Event::Answer(1, _, Err(_), _)));
             }
             assert!(rx.try_recv().is_err());
         }

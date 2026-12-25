@@ -1925,7 +1925,17 @@ mod tests {
         let question = "我在玩哪个角色？";
         let sent_images_for = |app: App, expected: &str| -> Vec<RgbImage> {
             let response = app.rx.recv_timeout(Duration::from_secs(12)).unwrap();
-            assert!(matches!(response, Event::Answer(_, _, Ok(_))));
+            let Event::Answer(_, _, Ok(_), sources) = response else {
+                panic!("问答没有以单个成功的终态交付");
+            };
+            if expected.contains("阿拉希高地") {
+                assert!(
+                    sources
+                        .iter()
+                        .any(|s| s.game == azeroth_companion::model::GAME
+                            && s.revision == azeroth_companion::model::REVISION)
+                );
+            }
             let body = rx.try_recv().unwrap();
             let content = body["input"][0]["content"].as_array().unwrap();
             assert!(content[0]["text"].as_str().unwrap().contains(expected));
@@ -2073,7 +2083,7 @@ mod tests {
         app.ask(&ctx, question.into(), Some(frozen));
         let response = app.rx.recv_timeout(Duration::from_secs(12)).unwrap();
         assert!(
-            matches!(response, Event::Answer(_, _, Err(ref e)) if e.to_string().contains("画面已失效"))
+            matches!(response, Event::Answer(_, _, Err(ref e), _) if e.to_string().contains("画面已失效"))
         );
         assert!(rx.try_recv().is_err());
         server.abort();
@@ -2321,7 +2331,7 @@ mod tests {
                 Event::Network(1, _),
                 Event::Retry(1, 2),
                 Event::Network(1, _),
-                Event::Answer(1, _, Err(_))
+                Event::Answer(1, _, Err(_), _)
             ]
         ));
         server.join().unwrap();
