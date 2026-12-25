@@ -76,7 +76,7 @@ try {
         [IO.Compression.ZipFile]::ExtractToDirectory($archive, $dest)
     }
 
-    Write-Output '正在检查晓晓和晓伊的语音组件…'
+    Write-Output '正在检查微软在线语音组件…'
     $paths = @('python312.zip', '.', 'packages')
     [IO.File]::WriteAllLines((Join-Path $runtime 'python312._pth'), $paths, [Text.Encoding]::ASCII)
     $check = "import edge_tts, importlib.metadata as m; assert m.version('edge-tts') == '7.4.2'"
@@ -94,7 +94,7 @@ try {
         if ([IO.Directory]::Exists($backup)) { [IO.Directory]::Move($backup, $target) }
         throw
     }
-    Write-Output '晓晓和晓伊已安装。'
+    Write-Output '微软在线语音运行组件已安装；音色由服务在线提供。'
 } catch {
     Write-Output ('安装失败。' + $_.Exception.Message)
     exit 1

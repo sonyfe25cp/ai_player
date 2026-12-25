@@ -1,0 +1,36 @@
+name: Issue 1 voice quality
+on:
+  push:
+    branches: ["issue/1-voice-options"]
+permissions:
+  contents: read
+jobs:
+  quality:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Install Rust coverage tools
+        run: |
+          rustup update stable
+          rustup component add rustfmt llvm-tools-preview
+          cargo install cargo-llvm-cov --locked
+      - name: Verify formatting of changed Rust files
+        run: rustfmt --edition 2024 --check src/desktop/edge.rs src/desktop/narration.rs
+      - name: Pi build and test
+        run: |
+          npm --prefix agent ci --ignore-scripts --no-audit --no-fund
+          npm --prefix agent run build
+          npm --prefix agent test
+      - name: Windows voice preferences and consent regression
+        if: runner.os == 'Windows'
+        run: cargo test --locked --bin companion extra_edge_voices_keep_preferences_and_online_consent -- --test-threads=1
+      - name: Full Rust tests and coverage gate
+        run: |
+          cargo llvm-cov --locked --all-targets --fail-under-lines 70.01 -- --test-threads=1
