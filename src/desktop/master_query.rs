@@ -5,7 +5,7 @@ use super::{
     master_scan::{Survey, location},
 };
 use azeroth_companion::{model::GAME, orders::goal::master_title};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SEARCH_LIMIT: Duration = Duration::from_millis(1400);
 
@@ -62,12 +62,18 @@ impl App {
         })
     }
 
-    pub(super) fn start_master_query(&mut self, context: &egui::Context, query: Query) {
+    pub(super) fn start_master_query(
+        &mut self,
+        context: &egui::Context,
+        query: Query,
+        voice_end: Option<Instant>,
+    ) {
         self.begin_request();
         self.request_id += 1;
         self.notice = format!("正在本机核对「{}」姓名板…", query.role);
         let mut pending = PendingAnswer::new();
         pending.master_query = Some(query);
+        pending.voice_end = voice_end;
         self.pending_answer = Some(pending);
         context.request_repaint();
     }
@@ -189,7 +195,10 @@ mod tests {
         app.poll_master_query(&ctx);
         assert!(!app.busy() && app.pending_caption.is_none() && app.captions.len() == 1);
         app.auto_attach = true;
-        app.ask(&ctx, q.into(), None);
+        let ended = Instant::now();
+        app.caption("你 · 语音", q.into());
+        app.send_question(&ctx, q.into(), None, None, true, Some(ended));
+        assert_eq!(app.pending_answer.as_ref().unwrap().voice_end, Some(ended));
         app.cancel_agent_answer();
         app.poll_master_query(&ctx);
         assert!(!app.busy() && app.pending_caption.is_none() && app.captions.len() == 2);

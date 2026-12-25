@@ -46,9 +46,20 @@ struct Picture {
     displayed: Option<Arc<egui::ColorImage>>,
 }
 
-enum PendingReply {
+enum ReplyKind {
     Visual,
     Dialogue,
+}
+
+struct PendingReply {
+    kind: ReplyKind,
+    voice_end: Option<Instant>,
+}
+
+impl PendingReply {
+    fn new(kind: ReplyKind, voice_end: Option<Instant>) -> Self {
+        Self { kind, voice_end }
+    }
 }
 
 pub(super) struct Watch {
@@ -107,6 +118,10 @@ impl Watch {
         )
     }
 
+    fn take_player_reply(&mut self, automatic_moment: bool) -> Option<PendingReply> {
+        self.pending_reply.take().filter(|_| !automatic_moment)
+    }
+
     pub(super) fn responding(&self) -> bool {
         self.pending_reply.is_some()
     }
@@ -115,7 +130,10 @@ impl Watch {
         // Uploads are counted across the session, including interrupted turns.
         // Both transports omit the images for private dialogue.
         self.sent > 0
-            && !matches!(self.pending_reply, Some(PendingReply::Dialogue))
+            && !matches!(
+                self.pending_reply.as_ref().map(|p| &p.kind),
+                Some(ReplyKind::Dialogue)
+            )
             && !text.trim().is_empty()
     }
 
@@ -319,22 +337,28 @@ impl App {
         self.notice = "已停止在线解说。主动观察已切回本地。".into();
     }
 
-    pub(super) fn ask_live(&mut self, question: String, voice: bool) {
+    pub(super) fn ask_live(&mut self, question: String, voice: bool, voice_end: Option<Instant>) {
         let Some(live) = &self.watch.live else { return };
         let event = self.companion.event.is_some();
         let (binding, turn) = self.live_context(&question, voice);
         if self.watch.bailian() && turn.dialogue.is_some() {
             // Omni commits all buffered images. A private, text-only turn
             // must not inherit them or be added to the visual conversation.
+            if self.watch.responding() {
+                self.interrupt_agent();
+            }
             self.finish_question(false);
             self.notice = "百炼推流期间仅支持画面问答。纯文字闲聊请先停止推流。".into();
             return;
         }
-        let pending_reply = if turn.dialogue.is_some() && !event {
-            PendingReply::Dialogue
+        let kind = if turn.dialogue.is_some() && !event {
+            ReplyKind::Dialogue
         } else {
-            PendingReply::Visual
+            ReplyKind::Visual
         };
+        // Timing belongs to the accepted player question, not an automatic moment.
+        let pending_reply = PendingReply::new(kind, if event || !voice { None } else { voice_end });
+        self.watch.pending_reply = None;
         if let Some(shared) = &self.companion.live {
             shared.set_automatic(false);
             shared.replace(turn);
@@ -363,13 +387,24 @@ impl App {
         text: String,
         answer: bool,
     ) {
+        self.commentary_with_timing(context, who, text, answer, None);
+    }
+
+    fn commentary_with_timing(
+        &mut self,
+        context: &egui::Context,
+        who: &str,
+        text: String,
+        answer: bool,
+        voice_end: Option<Instant>,
+    ) {
         self.caption(who, text.clone());
         self.watch.last = Some((Instant::now(), text.clone()));
         if answer && self.narrator.previewing {
             self.stop_speech();
         }
         if (answer || self.watch.read_aloud) && self.mood == Mood::Idle {
-            self.say(context, text);
+            self.say_answer(context, text, voice_end.filter(|_| answer));
         }
     }
 
@@ -423,7 +458,9 @@ impl App {
                     }
                     self.watch.partial.clear();
                     let moment = self.companion.event.take();
-                    let answer = self.watch.pending_reply.take().is_some() && moment.is_none();
+                    let reply = self.watch.take_player_reply(moment.is_some());
+                    let answer = reply.is_some();
+                    let voice_end = reply.and_then(|p| p.voice_end);
                     if answer {
                         self.finish_question(true);
                         if let Some((question, binding)) = self.companion.live_question.take() {
@@ -456,7 +493,7 @@ impl App {
                     } else {
                         "溪灯  /  实时视觉"
                     };
-                    self.commentary(context, who, text, answer);
+                    self.commentary_with_timing(context, who, text, answer, voice_end);
                 }
                 Event::Quiet => {
                     self.watch.partial.clear();
@@ -611,13 +648,36 @@ mod tests {
     }
 
     #[test]
+    fn voice_end_is_consumed_only_by_its_player_reply() {
+        let mut watch = Watch::default();
+        let ended = Instant::now();
+        watch.pending_reply = Some(PendingReply::new(ReplyKind::Visual, Some(ended)));
+        assert_eq!(
+            watch.take_player_reply(false).unwrap().voice_end,
+            Some(ended)
+        );
+        assert!(watch.take_player_reply(false).is_none());
+        watch.pending_reply = Some(PendingReply::new(ReplyKind::Dialogue, Some(ended)));
+        watch.interrupt();
+        assert!(watch.take_player_reply(false).is_none());
+        watch.pending_reply = Some(PendingReply::new(ReplyKind::Visual, Some(ended)));
+        watch.reset_picture();
+        assert!(watch.take_player_reply(false).is_none());
+        watch.pending_reply = Some(PendingReply::new(ReplyKind::Visual, Some(ended)));
+        assert!(watch.take_player_reply(true).is_none());
+        assert!(watch.take_player_reply(false).is_none());
+        watch.pending_reply = Some(PendingReply::new(ReplyKind::Dialogue, None));
+        assert_eq!(watch.take_player_reply(false).unwrap().voice_end, None);
+    }
+
+    #[test]
     fn text_only_replies_cannot_verify_visual_capabilities_after_an_upload() {
         let mut watch = Watch::default();
         assert!(!watch.visual_reply("还没有画面"));
         watch.sent = 1;
-        watch.pending_reply = Some(PendingReply::Visual);
+        watch.pending_reply = Some(PendingReply::new(ReplyKind::Visual, None));
         watch.interrupt();
-        watch.pending_reply = Some(PendingReply::Dialogue);
+        watch.pending_reply = Some(PendingReply::new(ReplyKind::Dialogue, None));
         assert!(watch.responding());
         assert!(!watch.visual_reply("聊天回复"));
         watch.sent += 1;
@@ -626,7 +686,7 @@ mod tests {
         watch.interrupt();
         assert!(!watch.responding());
         assert!(watch.visual_reply("主动解说"));
-        watch.pending_reply = Some(PendingReply::Visual);
+        watch.pending_reply = Some(PendingReply::new(ReplyKind::Visual, None));
         assert!(!watch.visual_reply("  "));
         assert!(watch.visual_reply("画面问答"));
     }

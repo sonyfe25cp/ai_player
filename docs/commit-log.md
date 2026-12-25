@@ -13,5 +13,6 @@
 | M1 | [`bb83db6`](https://github.com/sonyfe25cp/ai_player/commit/bb83db68384cabef8774341720730aa173ca9195) `M1 WIP: scope perception sessions and add offline arena`：会话身份、读时校验、数值诊断、合成时序测试入口 | Linux 297/297、95.0638%；合成场景 15/15；质量门槛脚本 3/3；Windows 第二轮 lib 238/238，桌面 293 通过、1 失败、8 真实环境用例跳过，覆盖率未生成 |
 | M1 | [`965b878`](https://github.com/sonyfe25cp/ai_player/commit/965b8783f1b634743d309bb811f07c1464e8654f) `M1 WIP: validate frozen-frame provenance and repair OCR fixture`：冻结图发送前验证账本，修复测试夹具中的帧发布顺序 | Linux 297/297、95.0612%；Windows OCR 历史测试通过，冻结图跨会话夹具 1 项失败；未生成 Windows 覆盖率 |
 | M1 | [`9456903`](https://github.com/sonyfe25cp/ai_player/commit/9456903d41b1ad7af05b7368ec52bbd256363099) `M1 WIP: bind question attachments to exact capture identity`：同会话冻结图与跨会话拒绝的回归、帧身份传递 | M1 工程基线通过：Linux 297/297、95.0610%；Windows 591/591、84.1013%、8 真实环境用例未执行；Pi 47/47、95.55% |
-| M2 | `M2 WIP: opt-in voice rephrasing and latency telemetry`：最终转写的新问题优先、两阶段语音延迟统计 | 合成统计 2/2；全平台回归待验证 |
+| M2 | [`090f141`](https://github.com/sonyfe25cp/ai_player/commit/090f141b6233d2a3c1a7a3285f29436444960fe7) `M2 WIP: opt-in voice rephrasing and latency telemetry`：最终转写的新问题优先、两阶段语音延迟统计 | Linux 299/299、95.0762%；Windows 594/594、84.1222%、8 真实环境用例未执行；Pi 47/47、95.55% |
+| M2 | `M2 WIP: bind voice-onset timing to accepted replies`：在本机、普通问答、实时和定时路径直接传递语音结束时间，消费和清除待答状态 | 待全平台 CI |
 | M3–M6 | 尚未实现 | 待开发 |

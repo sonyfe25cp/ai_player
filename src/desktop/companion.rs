@@ -1037,7 +1037,7 @@ impl App {
                 _ => format!("【溪灯事件】{}", moment.prompt()),
             };
             self.companion.event = Some(moment);
-            self.ask_live(prompt, false);
+            self.ask_live(prompt, false, None);
         } else {
             let text = self.moment_line(&moment);
             self.remember_comment(&text, Some(&key));

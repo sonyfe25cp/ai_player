@@ -786,7 +786,7 @@ impl App {
             self.game_command(context, &question, request);
         } else {
             self.stop_speech();
-            self.send_question(context, question, attachment, None, false);
+            self.send_question(context, question, attachment, None, false, None);
         }
     }
 
@@ -799,6 +799,7 @@ impl App {
         attachment: Option<question_images::Frozen>,
         early: Option<hybrid::Early>,
         voice: bool,
+        voice_end: Option<Instant>,
     ) {
         self.control.forget_click();
         self.companion.prioritize_question();
@@ -817,12 +818,12 @@ impl App {
         self.first_audio = None;
         self.network.clear();
         if let Some(query) = master {
-            self.start_master_query(context, query);
+            self.start_master_query(context, query, voice_end);
             return;
         }
         if self.watch.live.is_some() {
             self.companion.event = None;
-            self.ask_live(question, voice);
+            self.ask_live(question, voice, voice_end);
             return;
         }
         // A manual preview is independent of OCR. Only attach recognition
@@ -913,7 +914,7 @@ impl App {
                 self.companion.remember(&answer);
             }
             self.caption("溪灯 · 本地", answer.clone());
-            self.say(context, answer);
+            self.say_answer(context, answer, voice_end);
             return;
         }
         let destination = remote.then(|| self.model_settings());
@@ -993,6 +994,7 @@ impl App {
             agent_context.tools_enabled = false;
         }
         let mut pending = PendingAnswer::new();
+        pending.voice_end = voice_end;
         pending.remote_capability = remote.then_some(if frame_stamp.is_some() {
             providers::Capability::Image
         } else {

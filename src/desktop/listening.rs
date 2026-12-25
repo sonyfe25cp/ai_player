@@ -831,7 +831,7 @@ impl App {
         self.input.question_busy || self.mood == Mood::Thinking || self.pending_answer.is_some()
     }
 
-    fn accept_transcript(&mut self, context: &egui::Context, text: String) {
+    fn accept_transcript(&mut self, context: &egui::Context, text: String, ended: Option<Instant>) {
         use azeroth_companion::orders::{GameRequest, Order};
 
         let local = self.input.local_only;
@@ -870,7 +870,7 @@ impl App {
             self.game_command(context, &text, request);
         } else if !local && !busy {
             let early = self.input.early.take();
-            self.send_question(context, text, None, early, true);
+            self.send_question(context, text, None, early, true, ended);
         } else {
             self.control.forget_click();
             // An unsent transcript is neither feedback nor evidence of silence.
@@ -1185,15 +1185,9 @@ impl App {
                                 .transcript
                                 .record_between(ended, Instant::now());
                         }
-                        let before = self.request_id;
                         self.input.early = early;
-                        self.accept_transcript(context, text);
+                        self.accept_transcript(context, text, ended);
                         self.input.early = None;
-                        if self.request_id != before
-                            && let Some(pending) = &mut self.pending_answer
-                        {
-                            pending.voice_end = ended;
-                        }
                     }
                     Err(error) if error.is::<playback_reference::OutputChanged>() && automatic => {
                         // Rearm on the new default endpoint with a fresh echo filter.
@@ -1789,10 +1783,13 @@ mod tests {
             }
             app.input.mode = mode;
             app.listening_cancel = Some(Arc::new(AtomicBool::new(false)));
+            let ended = Instant::now() - Duration::from_millis(50);
+            app.input_event(&ctx, InputEvent::SpeechEnded(ended));
             app.input_event(
                 &ctx,
                 InputEvent::Done(Ok(Outcome::Question(question.into()))),
             );
+            assert_eq!(app.pending_answer.as_ref().unwrap().voice_end, Some(ended));
             assert!(
                 app.captions[0]
                     .0
@@ -1814,7 +1811,7 @@ mod tests {
 
         let mut app = listener(Duration::ZERO);
         app.auto_attach = false;
-        app.accept_transcript(&ctx, question.into());
+        app.accept_transcript(&ctx, question.into(), None);
         assert!(sent_images(app).is_empty());
         for (age, enabled) in [(0, false), (4, true)] {
             let mut app = listener(Duration::from_secs(age));
