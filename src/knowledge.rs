@@ -84,6 +84,41 @@ pub struct SearchReport {
     pub matches: Vec<Evidence>,
 }
 
+/// A deterministic record of retrieved material, not proof of a model's
+/// factual claim. Only safe pack results can become model-turn citations.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Citation {
+    pub game: String,
+    pub version: String,
+    pub revision: String,
+    pub id: String,
+    pub name: String,
+    pub source: String,
+}
+
+impl SearchReport {
+    pub fn citations(&self) -> Vec<Citation> {
+        let Some(pack) = self
+            .pack
+            .as_ref()
+            .filter(|_| self.disclosure == Disclosure::Safe)
+        else {
+            return Vec::new();
+        };
+        self.matches
+            .iter()
+            .map(|item| Citation {
+                game: pack.game.clone(),
+                version: pack.version.clone(),
+                revision: pack.revision.clone(),
+                id: item.id.clone(),
+                name: item.name.clone(),
+                source: item.source.clone(),
+            })
+            .collect()
+    }
+}
+
 /// A turn keeps its own immutable pack reference. Reloading the registry
 /// cannot silently combine a different edition/revision with an old result.
 #[derive(Clone)]

@@ -377,7 +377,7 @@ mod tests {
             assert!(!session.ready && session.frames.is_empty());
             assert!(matches!(
                 events.queue.lock().unwrap().pop_front(),
-                Some((_, Event::Uploaded(WINDOW_FRAMES)))
+                Some((_, Event::Uploaded(WINDOW_FRAMES), _))
             ));
         };
         let server = async {

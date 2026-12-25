@@ -113,7 +113,7 @@ async fn verify(
         session.receive(data)?;
         let event = events.queue.lock().unwrap().pop_front();
         match event {
-            Some((_, Event::Ready)) => {
+            Some((_, Event::Ready, _)) => {
                 for (i, jpeg) in frames.iter_mut().enumerate() {
                     session.upload(Encoded {
                         seq: i as u64 + 1,
@@ -127,11 +127,11 @@ async fn verify(
                     Some("按先后顺序读出两张测试图，共十二个字母。".into());
                 session.schedule()?;
             }
-            Some((_, Event::Final(text))) if matches(&text, &expected) => {
+            Some((_, Event::Final(text), _)) if matches(&text, &expected) => {
                 let _ = timeout(Duration::from_millis(250), socket.close(None)).await;
                 return Ok(());
             }
-            Some((_, Event::Quiet | Event::Final(_))) => {
+            Some((_, Event::Quiet | Event::Final(_), _)) => {
                 bail!("未按顺序读对两张测试图，无法确认实时看图能力")
             }
             _ => {}

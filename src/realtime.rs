@@ -2,7 +2,10 @@
 //! The GUI owns the handle. A dropped handle cancels even the connection handshake.
 use crate::{
     assistant::Settings,
-    pi::{AutomaticPermit, Dialogue, Plan, Scene, SharedContext, Turn, TurnContext},
+    knowledge::Citation,
+    pi::{
+        AutomaticPermit, CompletedAnswer, Dialogue, Plan, Scene, SharedContext, Turn, TurnContext,
+    },
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -131,7 +134,7 @@ pub enum Event {
 
 // Coalesce partials if the window is occluded. A new question invalidates
 // already queued deltas and completions, not just future server events.
-type EventQueue = VecDeque<(Option<(u64, AutomaticPermit)>, Event)>;
+type EventQueue = VecDeque<(Option<(u64, AutomaticPermit)>, Event, Vec<Citation>)>;
 
 #[derive(Default)]
 struct Events {
@@ -142,18 +145,27 @@ struct Events {
 
 impl Events {
     fn push(&self, generation: Option<(u64, AutomaticPermit)>, event: Event) {
+        self.push_with_sources(generation, event, Vec::new());
+    }
+
+    fn push_with_sources(
+        &self,
+        generation: Option<(u64, AutomaticPermit)>,
+        event: Event,
+        sources: Vec<Citation>,
+    ) {
         let mut queue = self.queue.lock().unwrap();
         if matches!(&event, Event::Final(text) if text.is_empty())
             && let Some((current, _)) = &generation
         {
             // An upload notification may separate a provisional caption from
             // its final decision. Do not flash a queued draft after silence.
-            queue.retain(|(ticket, event)| {
+            queue.retain(|(ticket, event, _)| {
                 !matches!(event, Event::Partial(_))
                     || ticket.as_ref().is_none_or(|(id, _)| id != current)
             });
         }
-        if matches!(queue.back(), Some((_, Event::Partial(_)))) && generation.is_some() {
+        if matches!(queue.back(), Some((_, Event::Partial(_), _))) && generation.is_some() {
             queue.pop_back();
         }
         if queue.len() >= 32 {
@@ -161,11 +173,11 @@ impl Events {
             // occluded and frame upload notifications keep arriving.
             let index = queue
                 .iter()
-                .position(|(_, e)| matches!(e, Event::Uploaded(_) | Event::Partial(_)))
+                .position(|(_, e, _)| matches!(e, Event::Uploaded(_) | Event::Partial(_)))
                 .unwrap_or(0);
             queue.remove(index);
         }
-        queue.push_back((generation, event));
+        queue.push_back((generation, event, sources));
     }
 }
 
@@ -277,11 +289,16 @@ impl Live {
     }
 
     pub fn poll(&self) -> Option<Event> {
-        let current = self.directive.borrow().generation;
+        self.poll_with_sources().map(|(event, _)| event)
+    }
+
+    /// Sources travel atomically with their delivered answer. A consumer
+    /// never has to correlate an independent, possibly stale citation event.
+    pub fn poll_with_sources(&self) -> Option<(Event, Vec<Citation>)> {
         let mut queue = self.events.queue.lock().unwrap();
-        while let Some((ticket, event)) = queue.pop_front() {
+        while let Some((ticket, event, sources)) = queue.pop_front() {
             if let Some((generation, permit)) = ticket {
-                if generation != current || !permit.valid() {
+                if generation != self.directive.borrow().generation || !permit.valid() {
                     continue;
                 }
                 if matches!(event, Event::Final(_) | Event::Quiet) {
@@ -303,7 +320,7 @@ impl Live {
                     });
                 }
             }
-            return Some(event);
+            return Some((event, sources));
         }
         None
     }
@@ -641,7 +658,7 @@ struct Reply {
 
 enum AgentEvent {
     Planned(Plan),
-    Finished(String),
+    Finished(CompletedAnswer),
 }
 
 // The worker owns the child for the entire turn, including teardown. Closing
@@ -683,7 +700,8 @@ impl AgentJob {
                     && let Ok(text) = answer.blocking_recv()
                     && gate.valid()
                 {
-                    let _ = tx.blocking_send(turn.finish(&text).map(AgentEvent::Finished));
+                    let _ =
+                        tx.blocking_send(turn.finish_with_sources(&text).map(AgentEvent::Finished));
                 }
                 Ok(())
             };
@@ -891,9 +909,9 @@ impl<'a> Session<'a> {
                         AgentEvent::Planned(plan) => {
                             self.request_reply(Some(plan))?;
                         }
-                        AgentEvent::Finished(text) => {
+                        AgentEvent::Finished(answer) => {
                             let job = self.job.take().unwrap();
-                            self.publish(job.generation, job.question, text, job.permit, job.dialogue);
+                            self.publish_with_sources(job.generation, job.question, answer.text, job.permit, job.dialogue, answer.sources);
                         }
                     }
                 }
@@ -1284,6 +1302,18 @@ impl<'a> Session<'a> {
         permit: AutomaticPermit,
         dialogue: bool,
     ) {
+        self.publish_with_sources(generation, question, text, permit, dialogue, Vec::new());
+    }
+
+    fn publish_with_sources(
+        &mut self,
+        generation: u64,
+        question: Option<String>,
+        text: String,
+        permit: AutomaticPermit,
+        dialogue: bool,
+        sources: Vec<Citation>,
+    ) {
         if generation != self.directive.generation || !permit.valid() {
             return;
         }
@@ -1293,6 +1323,11 @@ impl<'a> Session<'a> {
             || (question.is_none() && self.last_cue == text);
         let text = (!quiet).then_some(text);
         let event = text.clone().map_or(Event::Quiet, Event::Final);
+        let sources = if !quiet && !dialogue && question.is_some() {
+            sources
+        } else {
+            Vec::new()
+        };
         self.events.delivered.store(false, Ordering::Release);
         self.delivery = Some(Delivery {
             generation,
@@ -1302,7 +1337,8 @@ impl<'a> Session<'a> {
             text: if dialogue { None } else { text },
             permit: permit.clone(),
         });
-        self.events.push(Some((generation, permit)), event);
+        self.events
+            .push_with_sources(Some((generation, permit)), event, sources);
     }
 
     fn receive(&mut self, mut data: Value) -> Result<()> {
@@ -1589,6 +1625,71 @@ mod tests {
     }
 
     #[test]
+    fn completed_sources_share_reply_generation_and_never_publish_on_quiet_or_automatic() {
+        let events = Arc::new(Events::default());
+        let (tx, _rx) = mpsc::channel(8);
+        let mut session = Session::new(tx, &events);
+        let (directive, _commands) = watch::channel(Directive::default());
+        let (stop, _stopped) = oneshot::channel();
+        let live = Live {
+            events: events.clone(),
+            directive,
+            agent: None,
+            bailian: false,
+            _stop: stop,
+        };
+        let sources = crate::knowledge::scope(crate::model::GAME)
+            .search("悬赏黑石氏族", 1)
+            .citations();
+        assert!(!sources.is_empty());
+        live.ask("旧问题".into()).unwrap();
+        session.directive = live.directive.borrow().clone();
+        session.publish_with_sources(
+            session.directive.generation,
+            Some("旧问题".into()),
+            "旧答".into(),
+            AutomaticPermit::default(),
+            false,
+            sources.clone(),
+        );
+        live.ask("新问题".into()).unwrap();
+        assert!(live.poll_with_sources().is_none());
+        session.directive = live.directive.borrow().clone();
+        let current = session.directive.generation;
+        session.publish_with_sources(
+            current,
+            Some("新问题".into()),
+            "新答".into(),
+            AutomaticPermit::default(),
+            false,
+            sources.clone(),
+        );
+        let (event, delivered) = live.poll_with_sources().unwrap();
+        assert!(matches!(event, Event::Final(text) if text == "新答"));
+        assert_eq!(delivered, sources);
+        session.publish_with_sources(
+            current,
+            Some("新问题".into()),
+            "略".into(),
+            AutomaticPermit::default(),
+            false,
+            sources.clone(),
+        );
+        assert!(matches!(live.poll_with_sources(), Some((Event::Quiet, refs)) if refs.is_empty()));
+        session.publish_with_sources(
+            current,
+            None,
+            "自动解说".into(),
+            AutomaticPermit::default(),
+            false,
+            sources,
+        );
+        assert!(
+            matches!(live.poll_with_sources(), Some((Event::Final(_), refs)) if refs.is_empty())
+        );
+    }
+
+    #[test]
     fn anchored_image_and_reply_share_revocable_epoch_and_capture_guard() {
         let events = Arc::new(Events::default());
         let (tx, mut rx) = mpsc::channel(8);
@@ -1753,8 +1854,11 @@ mod tests {
         events.push(None, Event::Uploaded(5));
         session.publish(0, Some("嗯".into()), String::new(), permit.clone(), true);
         let mut queue = events.queue.lock().unwrap();
-        assert!(matches!(queue.pop_front(), Some((_, Event::Uploaded(5)))));
-        assert!(matches!(queue.pop_front(), Some((_, Event::Final(t))) if t.is_empty()));
+        assert!(matches!(
+            queue.pop_front(),
+            Some((_, Event::Uploaded(5), _))
+        ));
+        assert!(matches!(queue.pop_front(), Some((_, Event::Final(t), _)) if t.is_empty()));
         assert!(queue.is_empty());
         drop(queue);
 
@@ -1763,7 +1867,11 @@ mod tests {
         session.publish(0, None, "略".into(), permit, false);
         let queue = events.queue.lock().unwrap();
         assert_eq!(queue.len(), 2);
-        assert!(queue.iter().all(|(_, event)| matches!(event, Event::Quiet)));
+        assert!(
+            queue
+                .iter()
+                .all(|(_, event, _)| matches!(event, Event::Quiet))
+        );
     }
 
     #[test]
@@ -1813,7 +1921,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             events.queue.lock().unwrap().pop_front(),
-            Some((_, Event::Quiet))
+            Some((_, Event::Quiet, _))
         ));
         session.schedule().unwrap();
         assert!(rx.try_recv().is_err());
@@ -1856,7 +1964,7 @@ mod tests {
         assert_eq!(events.usage.totals(), (1, 797));
         assert!(matches!(
             events.queue.lock().unwrap().pop_front(),
-            Some((_, Event::Quiet))
+            Some((_, Event::Quiet, _))
         ));
         assert!(rx.try_recv().is_err());
         assert!(session.active.is_none());

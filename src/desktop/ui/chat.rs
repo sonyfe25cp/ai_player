@@ -581,11 +581,26 @@ fn bubble(ui: &mut Ui, who: &str, text: &str) {
             .corner_radius(12)
             .show(ui, |ui| {
                 ui.set_max_width(max);
-                ui.add(
-                    Label::new(RichText::new(text).size(15.))
-                        .halign(Align::Min)
-                        .wrap(),
-                );
+                if who == crate::desktop::SOURCE_CAPTION {
+                    // This caption is constructed by the Rust retrieval host,
+                    // never from model text. Only actual pack source lines
+                    // become links; opening them is a deliberate player click.
+                    for (index, line) in text.lines().enumerate() {
+                        if index % 3 == 2
+                            && (line.starts_with("https://") || line.starts_with("http://"))
+                        {
+                            ui.hyperlink_to("查看来源 ↗", line).on_hover_text(line);
+                        } else {
+                            ui.add(Label::new(RichText::new(line).size(13.)).wrap());
+                        }
+                    }
+                } else {
+                    ui.add(
+                        Label::new(RichText::new(text).size(15.))
+                            .halign(Align::Min)
+                            .wrap(),
+                    );
+                }
             });
     });
 }

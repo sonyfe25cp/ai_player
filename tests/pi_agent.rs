@@ -311,6 +311,29 @@ async fn real_pi_resumes_after_streamed_tool_calls_then_focus_isolated_on_a_new_
     let (answer, events) = first.ask("qa", "接着刚刚的话说。").await.unwrap();
     assert_eq!(answer, "继续刚才的计划。");
     assert!(events.contains(&QuestionEvent::Partial("继续".into())));
+    let audits: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            QuestionEvent::Sources(sources) => Some(sources),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(audits.len(), 1);
+    assert!(
+        audits[0]
+            .iter()
+            .any(|s| s.id == "monster:blackrock-champion")
+    );
+    assert!(
+        audits[0]
+            .iter()
+            .all(|s| s.revision == azeroth_companion::model::REVISION
+                && s.source.starts_with("https://wuxianwow.com/"))
+    );
+    assert_eq!(
+        events.last(),
+        Some(&QuestionEvent::Sources(audits[0].clone()))
+    );
     assert_eq!(
         events
             .iter()
@@ -356,8 +379,13 @@ async fn real_pi_resumes_after_streamed_tool_calls_then_focus_isolated_on_a_new_
         vec![reply.to_string()],
     )
     .await;
-    let (answer, _) = second.ask("focus", "我几级？").await.unwrap();
+    let (answer, focused_events) = second.ask("focus", "我几级？").await.unwrap();
     assert_eq!(answer, "你现在 31 级。");
+    assert!(
+        !focused_events
+            .iter()
+            .any(|e| matches!(e, QuestionEvent::Sources(_)))
+    );
     let focused = second.next();
     assert!(focused.get("tools").is_none());
     assert_eq!(focused["messages"].as_array().unwrap().len(), 2);

@@ -446,10 +446,18 @@ impl PilotTurn {
     }
 }
 
+pub struct CompletedAnswer {
+    pub text: String,
+    pub sources: Vec<knowledge::Citation>,
+}
+
+const MAX_CITATIONS: usize = 4;
+
 pub struct Turn {
     worker: Worker,
     context: TurnContext,
     knowledge: knowledge::KnowledgeScope,
+    sources: Vec<knowledge::Citation>,
     plan: Plan,
     question: String,
     frames: usize,
@@ -503,6 +511,7 @@ impl Turn {
             worker,
             context,
             knowledge,
+            sources: Vec::new(),
             plan: Plan::default(),
             question: question.to_owned(),
             frames,
@@ -563,7 +572,22 @@ impl Turn {
                 "search_knowledge" if !self.focused => {
                     let query = args["query"].as_str().context("Pi 查询无效")?;
                     ensure!((1..=120).contains(&query.chars().count()), "知识查询过长");
-                    json!(self.knowledge.search(query, 2))
+                    let report = self.knowledge.search(query, 2);
+                    // Only host-retrieved records, never URLs invented by the
+                    // model or extracted from its answer; no ambient turns.
+                    if !self.question.trim().is_empty()
+                        && !self.question.trim_start().starts_with("【溪灯事件】")
+                    {
+                        for citation in report.citations() {
+                            if self.sources.len() >= MAX_CITATIONS {
+                                break;
+                            }
+                            if !self.sources.iter().any(|old| old.id == citation.id) {
+                                self.sources.push(citation);
+                            }
+                        }
+                    }
+                    json!(report)
                 }
                 "stream_completion" => {
                     self.step += 1;
@@ -641,11 +665,23 @@ impl Turn {
         );
         Ok(())
     }
-    pub fn finish(mut self, text: &str) -> Result<String> {
+    pub fn finish(self, text: &str) -> Result<String> {
+        Ok(self.finish_with_sources(text)?.text)
+    }
+
+    pub fn finish_with_sources(mut self, text: &str) -> Result<CompletedAnswer> {
         self.worker.reply(json!({"text":text}))?;
         let text = self.next()?.context("Pi 意外请求了更多推理")?;
         let Some(dialogue) = self.plan.dialogue else {
-            return Ok(text);
+            let sources = if matches!(
+                text.trim_matches([' ', '\n', '「', '」', '。', '“', '”']),
+                "" | "略"
+            ) {
+                Vec::new()
+            } else {
+                self.sources
+            };
+            return Ok(CompletedAnswer { text, sources });
         };
         let (body, concept) = dialogue::split_concept(&text, &self.context.memory);
         let (choice, answer) = dialogue.resolve(body);
@@ -659,7 +695,10 @@ impl Turn {
                 concept.filter(|_| !matches!(choice.action, Action::Quiet | Action::Finish)),
             );
         }
-        Ok(answer)
+        Ok(CompletedAnswer {
+            text: answer,
+            sources: Vec::new(),
+        })
     }
     pub fn interrupt(mut self) {
         let _ = self.worker.send(json!({"type":"interrupt"}));
@@ -773,6 +812,47 @@ mod tests {
         .unwrap();
         assert!(missing.plan().supplement.contains("unknown_game"));
         assert!(!missing.plan().supplement.contains("wuxianwow.com"));
+    }
+
+    #[test]
+    fn completed_citations_are_bounded_deduplicated_host_results_not_model_links() {
+        let context = TurnContext {
+            model: "test".into(),
+            ..Default::default()
+        };
+        let mut turn = Turn::begin(context.clone(), "qa", "悬赏黑石氏族", 0).unwrap();
+        turn.tools(&[
+            json!({"id":"a","name":"search_knowledge","arguments":{"query":"悬赏黑石氏族"}}),
+            json!({"id":"b","name":"search_knowledge","arguments":{"query":"黑石勇士"}}),
+            json!({"id":"c","name":"search_knowledge","arguments":{"query":"暴风城"}}),
+        ])
+        .unwrap();
+        let answer = turn
+            .finish_with_sources("参考 https://fabricated.example/link")
+            .unwrap();
+        assert!(answer.text.contains("fabricated.example"));
+        assert_eq!(answer.sources.len(), MAX_CITATIONS);
+        assert_eq!(
+            answer
+                .sources
+                .iter()
+                .filter(|s| s.id == "quest:128")
+                .count(),
+            1
+        );
+        assert!(answer.sources.iter().all(|s| s.game == crate::model::GAME
+            && s.revision == crate::model::REVISION
+            && !s.source.contains("fabricated.example")));
+        let skipped = Turn::begin(context.clone(), "qa", "悬赏黑石氏族", 0)
+            .unwrap()
+            .finish_with_sources("略")
+            .unwrap();
+        assert!(skipped.sources.is_empty());
+        let ambient = Turn::begin(context, "realtime", "【溪灯事件】悬赏黑石氏族任务", 1)
+            .unwrap()
+            .finish_with_sources("提示")
+            .unwrap();
+        assert!(ambient.sources.is_empty());
     }
 
     #[test]

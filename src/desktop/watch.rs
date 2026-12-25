@@ -16,10 +16,10 @@ pub(super) enum Connection {
 }
 
 impl Connection {
-    fn poll(&self) -> Option<Event> {
+    fn poll(&self) -> Option<(Event, Vec<azeroth_companion::knowledge::Citation>)> {
         match self {
-            Self::Realtime(s) => s.poll(),
-            Self::Timed(s) => s.poll(),
+            Self::Realtime(s) => s.poll_with_sources(),
+            Self::Timed(s) => s.poll_with_sources(),
         }
     }
 
@@ -452,7 +452,7 @@ impl App {
     }
 
     pub(super) fn poll_live(&mut self, context: &egui::Context) {
-        while let Some(event) = self.watch.live.as_ref().and_then(Connection::poll) {
+        while let Some((event, sources)) = self.watch.live.as_ref().and_then(Connection::poll) {
             match event {
                 Event::Ready => {
                     self.watch.ready = true;
@@ -517,6 +517,9 @@ impl App {
                         "溪灯  /  实时视觉"
                     };
                     self.commentary_with_timing(context, who, text, answer, voice_end);
+                    if answer {
+                        self.caption_sources(&sources);
+                    }
                 }
                 Event::Quiet => {
                     self.watch.partial.clear();

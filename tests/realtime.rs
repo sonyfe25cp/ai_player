@@ -176,6 +176,61 @@ async fn start() -> (Live, Socket, Arc<Mutex<Arc<VideoFrame>>>, Vec<u8>) {
 }
 
 #[tokio::test]
+async fn realtime_sources_arrive_only_with_their_completed_player_reply() {
+    timeout(Duration::from_secs(8), async {
+        let context = SharedContext::new(TurnContext {
+            model: "demo".into(),
+            ..Default::default()
+        });
+        context.manage_automatic();
+        let (live, mut ws, frames) = connect_with(Some(context)).await;
+        emit(&mut ws, json!({"type":"session.updated"})).await;
+        image_bytes(&receive(&mut ws).await);
+        *frames.lock().unwrap() = frame(70, [0, 255, 0, 255]);
+        live.ask("悬赏黑石氏族任务怎么做？".into()).unwrap();
+        let request = loop {
+            let packet = receive(&mut ws).await;
+            if packet["type"] == "response.create" {
+                break packet;
+            }
+        };
+        begin(&mut ws, &request, "cited", "先核对任务。").await;
+        loop {
+            match live.poll_with_sources() {
+                Some((Event::Partial(_), sources)) => {
+                    assert!(sources.is_empty());
+                    break;
+                }
+                Some((_, sources)) => assert!(sources.is_empty()),
+                None => sleep(Duration::from_millis(5)).await,
+            }
+        }
+        complete(&mut ws, "cited", "先核对任务。").await;
+        loop {
+            match live.poll_with_sources() {
+                Some((Event::Final(text), sources)) => {
+                    assert_eq!(text, "先核对任务。");
+                    assert!(
+                        sources.iter().any(|s| s.id == "quest:128"
+                            && s.source == "https://wuxianwow.com/quest/128")
+                    );
+                    assert!(
+                        sources
+                            .iter()
+                            .all(|s| s.revision == azeroth_companion::model::REVISION)
+                    );
+                    break;
+                }
+                Some((_, sources)) => assert!(sources.is_empty()),
+                None => sleep(Duration::from_millis(5)).await,
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn confirmed_speech_anchors_openai_visual_turn_and_restores_fresh_stream() {
     timeout(Duration::from_secs(8), async {
         let context = SharedContext::new(TurnContext {

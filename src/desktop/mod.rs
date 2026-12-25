@@ -162,6 +162,8 @@ pub fn run() -> eframe::Result {
     )
 }
 
+const SOURCE_CAPTION: &str = "本轮检索资料（非结论核验）";
+
 enum Event {
     Input(listening::InputEvent),
     Voices(Result<Vec<system_voice::Voice>>),
@@ -174,6 +176,7 @@ enum Event {
     LocalAnswer(u64, String),
     Fallback(u64),
     Partial(u64, String),
+    Sources(u64, Vec<azeroth_companion::knowledge::Citation>),
     Answer(u64, Turn, Result<String>),
     FirstAudio(u64, Duration),
     Spoken(u64, Result<()>),
@@ -191,6 +194,7 @@ struct PendingAnswer {
     voice_end: Option<Instant>,
     first: Option<Duration>,
     partial: String,
+    sources: Vec<azeroth_companion::knowledge::Citation>,
 }
 
 impl PendingAnswer {
@@ -207,6 +211,7 @@ impl PendingAnswer {
             voice_end: None,
             first: None,
             partial: String::new(),
+            sources: Vec::new(),
         }
     }
 }
@@ -457,6 +462,13 @@ impl App {
                         pending.partial = text;
                     }
                 }
+                Event::Sources(id, sources) => {
+                    if id == self.request_id
+                        && let Some(pending) = &mut self.pending_answer
+                    {
+                        pending.sources = sources;
+                    }
+                }
                 Event::Retry(id, attempt) => {
                     if id == self.request_id {
                         self.notice = format!("网络连接中断，正在重试（{attempt}/2）…");
@@ -537,7 +549,11 @@ impl App {
                             } else {
                                 "溪灯"
                             };
+                            let completed = !answer.trim().is_empty();
                             self.caption(label, answer);
+                            if completed && let Some(pending) = pending.as_ref() {
+                                self.caption_sources(&pending.sources);
+                            }
                         }
                         Err(error) => {
                             if assistant::vision_probe::is_unsupported(&error) {
@@ -665,6 +681,26 @@ impl App {
             self.captions.remove(0);
             self.pending_caption = self.pending_caption.and_then(|i| i.checked_sub(1));
         }
+    }
+
+    /// Sources are a separate local display, not appended to the spoken
+    /// answer or its model/memory history. They identify retrieved records
+    /// without asserting that every statement in the answer is proven.
+    fn caption_sources(&mut self, sources: &[azeroth_companion::knowledge::Citation]) {
+        if sources.is_empty() {
+            return;
+        }
+        let lines = sources
+            .iter()
+            .map(|item| {
+                format!(
+                    "{} · {}\n{} / {} / {}\n{}",
+                    item.name, item.id, item.game, item.version, item.revision, item.source
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.caption(SOURCE_CAPTION, lines);
     }
 
     // Other local captions can arrive during a slow request. Attach the
@@ -1221,6 +1257,10 @@ impl App {
                                 sent = prepare()?;
                                 Event::Retry(request_id, attempt)
                             }
+                            QuestionEvent::Sources(sources) => {
+                                anyhow::ensure!(scope.upgrade().is_some(), "提问已取消。");
+                                Event::Sources(request_id, sources)
+                            }
                             QuestionEvent::Partial(text) => {
                                 anyhow::ensure!(scope.upgrade().is_some(), "提问已取消。");
                                 if level_check.is_some() {
@@ -1385,6 +1425,55 @@ mod tests {
     use super::*;
     use azeroth_companion::realtime::VideoFrame;
     use egui::vec2;
+
+    #[test]
+    fn retrieved_sources_are_local_captions_only_for_a_successful_current_answer() {
+        let mut app = App::new();
+        let ctx = egui::Context::default();
+        app.speech = false;
+        let citations = azeroth_companion::knowledge::scope(azeroth_companion::model::GAME)
+            .search("悬赏黑石氏族", 1)
+            .citations();
+        let old = azeroth_companion::knowledge::scope(azeroth_companion::model::GAME)
+            .search("湖畔镇", 1)
+            .citations();
+        app.request_id = 2;
+        app.begin_request();
+        app.pending_answer = Some(PendingAnswer::new());
+        app.tx.send(Event::Sources(1, old.clone())).unwrap();
+        app.tx.send(Event::Sources(2, citations.clone())).unwrap();
+        app.poll(&ctx);
+        assert!(app.captions.is_empty());
+        assert_eq!(app.pending_answer.as_ref().unwrap().sources, citations);
+        let turn = || Turn {
+            question: "任务？".into(),
+            answer: String::new(),
+        };
+        app.tx
+            .send(Event::Answer(2, turn(), Err(anyhow::anyhow!("取消"))))
+            .unwrap();
+        app.poll(&ctx);
+        assert!(app.captions.is_empty() && app.history.is_empty());
+        app.request_id = 3;
+        app.begin_request();
+        app.pending_answer = Some(PendingAnswer::new());
+        app.tx.send(Event::Sources(2, old)).unwrap();
+        app.tx.send(Event::Sources(3, citations)).unwrap();
+        app.tx
+            .send(Event::Answer(3, turn(), Ok("真实回答".into())))
+            .unwrap();
+        app.poll(&ctx);
+        assert_eq!(app.history[0].answer, "真实回答");
+        assert_eq!(app.captions.len(), 2);
+        assert_eq!(app.captions[0].1, "真实回答");
+        assert_eq!(app.captions[1].0, "本轮检索资料（非结论核验）");
+        assert!(
+            app.captions[1]
+                .1
+                .contains("https://wuxianwow.com/quest/128")
+        );
+        assert!(!app.captions[1].1.contains("湖畔镇 · zone:lakeshire"));
+    }
 
     #[test]
     fn provisional_reads_never_commit_or_survive_a_finished_or_cancelled_question() {

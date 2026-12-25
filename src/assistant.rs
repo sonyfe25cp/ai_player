@@ -123,6 +123,8 @@ pub enum QuestionEvent {
     Failure(String),
     Headers,
     Partial(String),
+    /// Host-retrieved references delivered only after the completed turn.
+    Sources(Vec<crate::knowledge::Citation>),
 }
 
 // Only terminal reports count. A missing report is unknown, never an
@@ -392,7 +394,11 @@ pub fn ask_agent(
             },
         )?;
         if received.is_empty() {
-            return agent.finish(&answer);
+            let completed = agent.finish_with_sources(&answer)?;
+            if !completed.sources.is_empty() {
+                events(QuestionEvent::Sources(completed.sources))?;
+            }
+            return Ok(completed.text);
         }
         agent.tools(&received)?;
         calls = received;

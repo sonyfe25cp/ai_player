@@ -3,6 +3,7 @@
 //! observation. A subsequent interruption replaces the one pending question.
 use crate::{
     assistant::{self, Settings},
+    knowledge::Citation,
     pi::{AutomaticPermit, Scene, SharedContext, Turn, TurnContext},
     realtime::{COMPARISON_WINDOW, Event, VideoFrame, media, question_context, skip_completion},
 };
@@ -42,6 +43,7 @@ struct Queued {
     permit: AutomaticPermit,
     dialogue: bool,
     automatic: bool,
+    sources: Vec<Citation>,
 }
 
 struct State {
@@ -64,26 +66,52 @@ impl State {
     }
 
     fn enqueue(&mut self, event: Event, permit: AutomaticPermit, dialogue: bool, automatic: bool) {
+        self.enqueue_with_sources(event, permit, dialogue, automatic, Vec::new());
+    }
+
+    fn enqueue_with_sources(
+        &mut self,
+        event: Event,
+        permit: AutomaticPermit,
+        dialogue: bool,
+        automatic: bool,
+        sources: Vec<Citation>,
+    ) {
         if matches!(event, Event::Final(_) | Event::Quiet) {
             self.next_auto = Instant::now() + PERIOD;
         }
         if self.events.len() >= 16 {
             self.events.pop_front();
         }
+        let sources = if !dialogue
+            && !automatic
+            && matches!(&event, Event::Final(text) if !text.is_empty())
+        {
+            sources
+        } else {
+            Vec::new()
+        };
         self.events.push_back(Queued {
             event,
             permit,
             dialogue,
             automatic,
+            sources,
         });
     }
 
+    #[cfg(test)]
     fn poll(&mut self) -> Option<Event> {
+        self.poll_with_sources().map(|(event, _)| event)
+    }
+
+    fn poll_with_sources(&mut self) -> Option<(Event, Vec<Citation>)> {
         let Queued {
             event,
             permit,
             dialogue,
             automatic,
+            sources,
         } = loop {
             let entry = self.events.pop_front()?;
             if entry.permit.valid() {
@@ -108,7 +136,7 @@ impl State {
             };
             self.next_auto = Instant::now() + PERIOD * (1 << self.quiet);
         }
-        Some(event)
+        Some((event, sources))
     }
 
     fn auto_due(&self) -> bool {
@@ -201,6 +229,7 @@ impl Vision {
                     permit: AutomaticPermit::default(),
                     dialogue: false,
                     automatic: false,
+                    sources: Vec::new(),
                 }]),
             }),
             wake: Condvar::new(),
@@ -215,7 +244,11 @@ impl Vision {
     }
 
     pub fn poll(&self) -> Option<Event> {
-        self.0.state.lock().unwrap().poll()
+        self.poll_with_sources().map(|(event, _)| event)
+    }
+
+    pub fn poll_with_sources(&self) -> Option<(Event, Vec<Citation>)> {
+        self.0.state.lock().unwrap().poll_with_sources()
     }
 
     /// Number of service reports and total tokens reported in this session.
@@ -367,13 +400,15 @@ impl Session {
                     state.emit(Event::Failed(error.to_string()));
                 }
                 Ok(None) => {}
-                Ok(Some(Event::Final(text)))
+                Ok(Some((Event::Final(text), _)))
                     if skip_completion(&text, dialogue)
                         || (prompt.is_empty() && state.last_text == text) =>
                 {
                     state.enqueue(Event::Quiet, permit, false, prompt.is_empty())
                 }
-                Ok(Some(event)) => state.enqueue(event, permit, dialogue, prompt.is_empty()),
+                Ok(Some((event, sources))) => {
+                    state.enqueue_with_sources(event, permit, dialogue, prompt.is_empty(), sources)
+                }
             }
             self.wake.notify_all();
         }
@@ -387,14 +422,14 @@ impl Session {
         prompt: &str,
         permit: &AutomaticPermit,
         context: TurnContext,
-    ) -> Result<Option<Event>> {
+    ) -> Result<Option<(Event, Vec<Citation>)>> {
         self.frame()?;
         let started = Instant::now();
         let turn = Turn::begin(context, "timed", prompt, 0)?;
         ensure!(turn.plan().dialogue.is_some(), "定时接话模式已变更");
         self.frame()?;
         if started.elapsed() >= MAX_REPLY_AGE {
-            return Ok(Some(Event::Quiet));
+            return Ok(Some((Event::Quiet, Vec::new())));
         }
         {
             let state = self.state.lock().unwrap();
@@ -421,7 +456,7 @@ impl Session {
         permit: &AutomaticPermit,
         context: Option<TurnContext>,
         sample: Option<VoiceSample>,
-    ) -> Result<Option<Event>> {
+    ) -> Result<Option<(Event, Vec<Citation>)>> {
         let latest = self.frame()?;
         let sample = sample.filter(VoiceSample::valid);
         let frame = sample.as_ref().map(|s| s.frame.clone()).unwrap_or(latest);
@@ -468,7 +503,7 @@ impl Session {
         // consent, visibility and freshness immediately before dispatch.
         self.frame()?;
         if sample.as_ref().is_some_and(|s| !s.valid()) {
-            return Ok(Some(Event::Quiet));
+            return Ok(Some((Event::Quiet, Vec::new())));
         }
         ensure!(current.time.elapsed() <= MAX_FRAME_AGE, NO_VIDEO);
         let (prior, previous) = {
@@ -513,7 +548,7 @@ impl Session {
             .transpose()?;
         self.frame()?;
         if current.time.elapsed() > MAX_FRAME_AGE || sample.as_ref().is_some_and(|s| !s.valid()) {
-            return Ok(Some(Event::Quiet));
+            return Ok(Some((Event::Quiet, Vec::new())));
         }
         {
             let mut state = self.state.lock().unwrap();
@@ -524,7 +559,7 @@ impl Session {
                 return Ok(None);
             }
             if sample.as_ref().is_some_and(|s| !s.valid()) {
-                return Ok(Some(Event::Quiet));
+                return Ok(Some((Event::Quiet, Vec::new())));
             }
             // A historical speech sample is not the newest automatic scene.
             if state
@@ -560,10 +595,10 @@ impl Session {
         started: Instant,
         turn: Option<Turn>,
         text: String,
-    ) -> Result<Option<Event>> {
+    ) -> Result<Option<(Event, Vec<Citation>)>> {
         self.frame()?;
         if started.elapsed() >= MAX_REPLY_AGE {
-            return Ok(Some(Event::Quiet));
+            return Ok(Some((Event::Quiet, Vec::new())));
         }
         if let Some(turn) = turn {
             {
@@ -572,14 +607,14 @@ impl Session {
                     return Ok(None);
                 }
             }
-            let text = turn.finish(&text)?;
+            let completed = turn.finish_with_sources(&text)?;
             self.frame()?;
             if started.elapsed() >= MAX_REPLY_AGE {
-                return Ok(Some(Event::Quiet));
+                return Ok(Some((Event::Quiet, Vec::new())));
             }
-            return Ok(Some(Event::Final(text)));
+            return Ok(Some((Event::Final(completed.text), completed.sources)));
         }
-        Ok(Some(Event::Final(text)))
+        Ok(Some((Event::Final(text), Vec::new())))
     }
 }
 
@@ -641,6 +676,45 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn timed_sources_are_delivered_with_the_only_completed_generation() {
+        let (settings, mut requests) = gateway().await;
+        let context = SharedContext::new(TurnContext {
+            model: settings.model.clone(),
+            ..Default::default()
+        });
+        context.manage_automatic();
+        let vision = Vision::start_with_agent(
+            &settings,
+            false,
+            || Some(frame(Instant::now(), 42)),
+            context,
+        )
+        .unwrap();
+        assert!(matches!(event(&vision).await, Event::Ready));
+        vision.ask("悬赏黑石氏族任务怎么做？".into()).unwrap();
+        let (_, old) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        assert!(matches!(event(&vision).await, Event::Uploaded(_)));
+        vision.ask("湖畔镇地图在哪里？".into()).unwrap();
+        let (_, answer) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        assert!(matches!(event(&vision).await, Event::Uploaded(_)));
+        let _ = old.send("取消的问题".into());
+        answer.send("当前回答".into()).unwrap();
+        let (reply, sources) = timeout(WAIT, async {
+            loop {
+                if let Some(value) = vision.poll_with_sources() {
+                    break value;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(reply, Event::Final(text) if text == "当前回答"));
+        assert!(sources.iter().any(|s| s.id == "zone:lakeshire"));
+        assert!(!sources.iter().any(|s| s.id == "quest:128"));
     }
 
     #[tokio::test]
