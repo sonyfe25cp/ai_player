@@ -142,7 +142,14 @@ impl Watch {
     }
 
     pub fn status(&self) -> String {
-        if self.timed() {
+        if !self.timed()
+            && matches!(
+                self.pending_reply.as_ref().map(|p| &p.kind),
+                Some(ReplyKind::Dialogue)
+            )
+        {
+            "纯文字问答 · 暂停发送新画面".into()
+        } else if self.timed() {
             format!("定时看图  ·  已提交 {} 帧", self.sent)
         } else if !self.ready {
             "正在连接实时模型…".into()
@@ -573,7 +580,7 @@ impl App {
                     self.watch.provider.label()
                 ));
             } else {
-                ui.label("后台跳过相似画面，每轮最多引用 2 帧。画面提问时优先刷新清晰截图。");
+                ui.label("后台跳过相似画面，每轮最多引用 2 帧。纯文字问答期间暂停发送新画面，结束后按原许可恢复。");
             }
         } else {
             self.model_controls(ui);

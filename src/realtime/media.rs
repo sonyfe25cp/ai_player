@@ -183,6 +183,9 @@ impl Session<'_> {
     /// Decide before scaling, JPEG compression, Base64 and (for Omni) PCM.
     /// Compare against the last upload so gradual motion can accumulate.
     pub(super) fn select_frame(&mut self, frame: Arc<VideoFrame>) -> Option<Sample> {
+        if self.directive.private_context.is_some() {
+            return None;
+        }
         let omni = self.omni.is_some();
         if self
             .comparison

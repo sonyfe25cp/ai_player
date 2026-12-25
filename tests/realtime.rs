@@ -51,6 +51,47 @@ async fn receive(ws: &mut Socket) -> Value {
     }
 }
 
+async fn private_request(ws: &mut Socket) -> Value {
+    loop {
+        let event = receive(ws).await;
+        match event["type"].as_str() {
+            Some("conversation.item.delete") => {}
+            Some("response.create") => return event,
+            other => panic!("unexpected packet before private request: {other:?}"),
+        }
+    }
+}
+
+async fn visual_request(ws: &mut Socket) -> Value {
+    // After a private epoch a visual response must reference a new item,
+    // never a skipped queued image or a deleted previous-epoch image.
+    let mut fresh = Vec::new();
+    loop {
+        let event = receive(ws).await;
+        match event["type"].as_str() {
+            Some("conversation.item.create") => {
+                image_bytes(&event);
+                fresh.push(event["item"]["id"].clone());
+            }
+            Some("conversation.item.delete") => {
+                fresh.retain(|id| id != &event["item_id"]);
+            }
+            Some("response.create") => {
+                let references: Vec<_> = event["response"]["input"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|part| part["type"] == "item_reference")
+                    .collect();
+                assert!(!references.is_empty());
+                assert!(references.iter().all(|p| fresh.contains(&p["id"])));
+                return event;
+            }
+            other => panic!("unexpected visual packet: {other:?}"),
+        }
+    }
+}
+
 fn image_bytes(event: &Value) -> Vec<u8> {
     assert_eq!(event["type"], "conversation.item.create");
     let content = event["item"]["content"].as_array().unwrap();
@@ -182,7 +223,7 @@ async fn visual_question_upgrades_the_overview_and_references_only_the_detail() 
 }
 
 #[tokio::test]
-async fn dialogue_uses_only_text_while_authorized_frames_and_normal_questions_continue() {
+async fn dialogue_pauses_new_frames_until_delivered_then_normal_questions_continue() {
     timeout(Duration::from_secs(10), async {
         let normal = TurnContext {
             model: "demo".into(),
@@ -217,7 +258,7 @@ async fn dialogue_uses_only_text_while_authorized_frames_and_normal_questions_co
             ..normal.clone()
         });
         live.ask("这段低音挺好听的".into()).unwrap();
-        let request = receive(&mut ws).await;
+        let request = private_request(&mut ws).await;
         let response = &request["response"];
         assert_eq!(response["conversation"], "none");
         assert_eq!(response["max_output_tokens"], dialogue.max_tokens());
@@ -246,7 +287,7 @@ async fn dialogue_uses_only_text_while_authorized_frames_and_normal_questions_co
         expect_text(&live, false, "低音让节奏更稳。").await;
         assert!(choice.get().is_none());
         *frames.lock().unwrap() = frame(2, [0, 255, 0, 255]);
-        image_bytes(&receive(&mut ws).await);
+        assert!(timeout(Duration::from_millis(1200), ws.next()).await.is_err(), "private reply sent a new frame");
         complete(&mut ws, "chat", "[+深]低音让节奏更稳。你平时听什么？").await;
         expect_text(&live, true, "低音让节奏更稳。").await;
         let choice = choice.get().unwrap();
@@ -254,8 +295,9 @@ async fn dialogue_uses_only_text_while_authorized_frames_and_normal_questions_co
         assert_eq!(choice.interest, Interest::High);
 
         // An event cannot inherit the text-only marker or its private context.
+        *frames.lock().unwrap() = frame(3, [0, 255, 0, 255]);
         live.ask("【溪灯事件】现在升级了".into()).unwrap();
-        let event = receive(&mut ws).await;
+        let event = visual_request(&mut ws).await;
         assert_eq!(event["response"]["max_output_tokens"], 512);
         assert_eq!(event["response"]["input"][0]["type"], "item_reference");
         assert!(event.to_string().contains("之前的游戏回答"));
@@ -272,13 +314,14 @@ async fn dialogue_uses_only_text_while_authorized_frames_and_normal_questions_co
             ..context.snapshot()
         });
         live.ask("刚才那段再说说".into()).unwrap();
-        let chat = receive(&mut ws).await;
+        let chat = private_request(&mut ws).await;
         begin(&mut ws, &chat, "interrupted", "[-").await;
         context.replace(normal);
+        *frames.lock().unwrap() = frame(4, [0, 0, 255, 255]);
         live.ask("看看我的任务".into()).unwrap();
         assert_eq!(receive(&mut ws).await["type"], "response.cancel");
         complete(&mut ws, "interrupted", "[-静]").await;
-        let question = receive(&mut ws).await;
+        let question = visual_request(&mut ws).await;
         assert_eq!(question["response"]["input"][0]["type"], "item_reference");
         assert!(!question.to_string().contains("私人话题"));
         begin(&mut ws, &question, "last", "现在").await;
@@ -314,7 +357,7 @@ async fn streamed_silence_completes_the_question_without_caption_or_visual_histo
         emit(&mut ws, json!({"type":"session.updated"})).await;
         image_bytes(&receive(&mut ws).await);
         live.ask("音乐先不聊了".into()).unwrap();
-        let request = receive(&mut ws).await;
+        let request = private_request(&mut ws).await;
         assert!(!request.to_string().contains("item_reference"));
         begin(&mut ws, &request, "silent", "[-").await;
         emit(
@@ -335,7 +378,7 @@ async fn streamed_silence_completes_the_question_without_caption_or_visual_histo
 
         context.replace(normal);
         live.ask("这里有什么？".into()).unwrap();
-        let next = receive(&mut ws).await;
+        let next = visual_request(&mut ws).await;
         assert_eq!(next["response"]["input"][0]["type"], "item_reference");
         assert!(!next.to_string().contains("音乐先不聊了"));
         assert!(!next.to_string().contains("[-静]"));

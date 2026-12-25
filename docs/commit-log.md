@@ -16,5 +16,6 @@
 | M2 | [`090f141`](https://github.com/sonyfe25cp/ai_player/commit/090f141b6233d2a3c1a7a3285f29436444960fe7) `M2 WIP: opt-in voice rephrasing and latency telemetry`：最终转写的新问题优先、两阶段语音延迟统计 | Linux 299/299、95.0762%；Windows 594/594、84.1222%、8 真实环境用例未执行；Pi 47/47、95.55% |
 | M2 | [`bf7278c`](https://github.com/sonyfe25cp/ai_player/commit/bf7278cd59cfe456eb426630d41ad8e43ccfece1) `M2 WIP: bind voice-onset timing to accepted replies`：在本机、普通问答、实时和定时路径直接传递语音结束时间，消费和清除待答状态 | Linux 299/299、95.0762%；Windows 595/595、84.1331%、8 真实环境用例未执行；Pi 47/47、95.55% |
 | M2 | [`79e164f`](https://github.com/sonyfe25cp/ai_player/commit/79e164feb2548416b4146d1b6de63a646097cb26) `M2 WIP: anchor voice questions to validated capture samples`：本地单帧时间关联、最终转写及会话复核、同帧 OCR | Linux 299/299、95.0762%；Windows 595/595、84.1564%、8 真实环境用例未执行；Pi 47/47、95.55% |
-| M2 | `M2 WIP: opt-in verified voice barge-in during playback`：会话内实验插话、声纹/回声参考、播报代号与撤销 | 待全平台 CI 和真实设备验证 |
+| M2 | [`a1f4af6`](https://github.com/sonyfe25cp/ai_player/commit/a1f4af6dff61c32bcce1ab9743e6ce030933d02c) `M2 WIP: opt-in verified voice barge-in during playback`：会话内实验插话、声纹/回声参考、播报代号与撤销 | Linux 299/299、95.0762%；Windows 597/597、84.1274%、8 真实环境用例未执行；Pi 47/47、95.55% |
+| M2 | `M2 WIP: isolate realtime text turns from queued visual uploads`：媒体代号、固定私密上下文、写线程撤销、恢复新帧 | 待全平台 CI |
 | M3–M6 | 尚未实现 | 待开发 |

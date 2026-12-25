@@ -6,17 +6,19 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt, future::poll_fn};
 use image::RgbaImage;
 use reqwest::Url;
 use serde_json::{Value, json};
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     net::IpAddr,
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    task::Poll,
     thread,
     time::{Duration, Instant},
 };
@@ -129,11 +131,27 @@ impl Events {
 struct Directive {
     generation: u64,
     question: Option<String>,
+    media_epoch: u64,
+    private_context: Option<TurnContext>,
+}
+
+impl Directive {
+    fn set_private(&mut self, context: Option<TurnContext>) {
+        if self.private_context.is_some() != context.is_some() {
+            self.media_epoch += 1;
+        }
+        self.private_context = context;
+    }
+    fn media_allowed(&self, epoch: u64) -> bool {
+        self.private_context.is_none() && self.media_epoch == epoch
+    }
 }
 
 pub struct Live {
     events: Arc<Events>,
     directive: watch::Sender<Directive>,
+    agent: Option<SharedContext>,
+    bailian: bool,
     _stop: oneshot::Sender<()>,
 }
 
@@ -174,6 +192,7 @@ impl Live {
         let output = events.clone();
         let (directive, commands) = watch::channel(Directive::default());
         let (stop, stopped) = oneshot::channel();
+        let context = agent.clone();
         thread::Builder::new()
             .name("realtime".into())
             .spawn(move || {
@@ -196,6 +215,8 @@ impl Live {
         Ok(Self {
             events,
             directive,
+            agent: context,
+            bailian: provider.is_bailian(),
             _stop: stop,
         })
     }
@@ -216,6 +237,17 @@ impl Live {
                 if matches!(event, Event::Final(_) | Event::Quiet) {
                     permit.delivered(matches!(event, Event::Quiet));
                     self.events.delivered.store(true, Ordering::Release);
+                    // Resume authorized visual streaming only after this exact
+                    // private completion is delivered, never on an old response.
+                    self.directive.send_if_modified(|d| {
+                        if d.generation == generation && d.private_context.is_some() {
+                            d.question = None;
+                            d.set_private(None);
+                            true
+                        } else {
+                            false
+                        }
+                    });
                 }
             }
             return Some(event);
@@ -226,18 +258,28 @@ impl Live {
     pub fn ask(&self, question: String) -> Result<()> {
         ensure!(!question.trim().is_empty(), "请输入问题");
         ensure!(!self.directive.is_closed(), "实时连接已结束");
-        self.steer(Some(question.trim().chars().take(500).collect()));
+        let question: String = question.trim().chars().take(500).collect();
+        let private = self.agent.as_ref().and_then(|agent| {
+            let context = question_context(agent, &question);
+            context.dialogue.is_some().then_some(context)
+        });
+        ensure!(
+            !self.bailian || private.is_none(),
+            "百炼实时暂不支持隔离的纯文字闲聊"
+        );
+        self.steer(Some(question), private);
         Ok(())
     }
 
     pub fn interrupt(&self) {
-        self.steer(None);
+        self.steer(None, None);
     }
 
-    fn steer(&self, question: Option<String>) {
+    fn steer(&self, question: Option<String>, private: Option<TurnContext>) {
         self.directive.send_modify(|d| {
             d.generation += 1;
             d.question = question;
+            d.set_private(private);
         });
     }
 }
@@ -349,12 +391,20 @@ async fn run_socket(
     let events = session.events;
     let writer_commands = commands.clone();
     let writer = async {
+        let mut media = WriterMedia::default();
         while let Some(Packet {
             message,
             frame,
+            epoch,
+            deletion,
             dispatch,
         }) = rx.recv().await
         {
+            // A frame queued before a private turn but not yet written must
+            // not cross that boundary. A delete of a discarded item is a no-op.
+            if !media.allowed(epoch, deletion.as_deref(), &writer_commands.borrow()) {
+                continue;
+            }
             if let Some((_, captured)) = frame {
                 ensure!(
                     captured.elapsed() <= MAX_AGE && source().is_some(),
@@ -370,12 +420,53 @@ async fn run_socket(
                 }
             }
             let close = message.is_close();
-            timeout(Duration::from_secs(3), sink.send(message))
-                .await
-                .context("实时模型上行超时")?
-                .context("实时连接写入失败")?;
+            let written = timeout(Duration::from_secs(3), async {
+                if let Some(epoch) = epoch {
+                    // Wait for sink readiness without holding the directive.
+                    // The lock covers only the synchronous handoff, so a user
+                    // can revoke queued media even on a slow socket.
+                    let mut message = Some(message);
+                    let accepted = poll_fn(|cx| match Pin::new(&mut sink).poll_ready(cx) {
+                        Poll::Pending => Poll::Pending,
+                        Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(())) => {
+                            let directive = writer_commands.borrow();
+                            if !directive.media_allowed(epoch) {
+                                return Poll::Ready(Ok(false));
+                            }
+                            if frame.is_some_and(|(_, at)| at.elapsed() > MAX_AGE)
+                                || source().is_none()
+                            {
+                                return Poll::Ready(Err(Error::ConnectionClosed));
+                            }
+                            Poll::Ready(
+                                Pin::new(&mut sink)
+                                    .start_send(message.take().expect("one media handoff"))
+                                    .map(|()| true),
+                            )
+                        }
+                    })
+                    .await?;
+                    if accepted {
+                        sink.flush().await?;
+                    }
+                    Ok::<bool, Error>(accepted)
+                } else {
+                    sink.send(message).await?;
+                    Ok(true)
+                }
+            })
+            .await
+            .context("实时模型上行超时")?
+            .context("实时连接写入失败")?;
+            if !written {
+                continue;
+            }
             if let Some((count, _)) = frame {
-                events.push(None, Event::Uploaded(count));
+                events.push(None, Event::Uploaded(media.written(count, epoch)));
+            }
+            if let Some(id) = deletion {
+                media.sent.remove(&id);
             }
             if close {
                 break;
@@ -389,7 +480,7 @@ async fn run_socket(
         result = session.drive(stream, source, commands) => {
             result?;
             // Finish all queued frame writes before rotating the media window.
-            session.tx.try_send(Packet { message: Message::Close(None), frame: None, dispatch: None })
+            session.tx.try_send(Packet { message: Message::Close(None), frame: None, epoch: None, deletion: None, dispatch: None })
                 .map_err(|_| anyhow::anyhow!("实时连接拥堵，已停止推流"))?;
             writer.await
         },
@@ -399,7 +490,30 @@ async fn run_socket(
 struct Packet {
     message: Message,
     frame: Option<(u64, Instant)>,
+    epoch: Option<u64>,
+    deletion: Option<String>,
     dispatch: Option<Dispatch>,
+}
+
+#[derive(Default)]
+struct WriterMedia {
+    sent: HashSet<String>,
+    written_count: u64,
+}
+
+impl WriterMedia {
+    fn allowed(&self, epoch: Option<u64>, deletion: Option<&str>, directive: &Directive) -> bool {
+        epoch.is_none_or(|epoch| directive.media_allowed(epoch))
+            && deletion.is_none_or(|id| self.sent.contains(id))
+    }
+    fn written(&mut self, count: u64, epoch: Option<u64>) -> u64 {
+        if epoch.is_none() {
+            return count;
+        } // Omni cumulative session count
+        self.sent.insert(format!("view_{count}"));
+        self.written_count += 1;
+        self.written_count
+    }
 }
 
 // A queued response.create may wait behind an image. Spend the shared budget
@@ -578,7 +692,10 @@ impl<'a> Session<'a> {
         frame: Option<(u64, Instant)>,
         dispatch: Option<Dispatch>,
     ) -> Result<()> {
-        self.enqueue_message(Message::text(value.to_string()), frame, dispatch)
+        let deletion = (value["type"] == "conversation.item.delete")
+            .then(|| value["item_id"].as_str().map(str::to_owned))
+            .flatten();
+        self.enqueue_packet(Message::text(value.to_string()), frame, dispatch, deletion)
     }
 
     fn enqueue_message(
@@ -587,10 +704,23 @@ impl<'a> Session<'a> {
         frame: Option<(u64, Instant)>,
         dispatch: Option<Dispatch>,
     ) -> Result<()> {
+        self.enqueue_packet(message, frame, dispatch, None)
+    }
+
+    fn enqueue_packet(
+        &self,
+        message: Message,
+        frame: Option<(u64, Instant)>,
+        dispatch: Option<Dispatch>,
+        deletion: Option<String>,
+    ) -> Result<()> {
         self.tx
             .try_send(Packet {
                 message,
                 frame,
+                epoch: (frame.is_some() && self.omni.is_none())
+                    .then_some(self.directive.media_epoch),
+                deletion,
                 dispatch,
             })
             .map_err(|_| anyhow::anyhow!("实时连接拥堵，已停止推流"))
@@ -600,6 +730,27 @@ impl<'a> Session<'a> {
         self.send(json!({"type":"session.update","session":{
             "type":"realtime", "instructions":instructions, "output_modalities":["text"]
         }}))
+    }
+
+    fn apply_directive(&mut self, directive: Directive) -> Result<()> {
+        if self.directive.media_epoch != directive.media_epoch {
+            // Discard all remote references from the old epoch. The writer
+            // deletes only IDs that actually reached the server.
+            let ids: Vec<_> = self.frames.drain(..).map(|(id, _)| id).collect();
+            for id in ids {
+                self.send(json!({"type":"conversation.item.delete","item_id":id}))?;
+            }
+            self.last_sample = None;
+            self.comparison = None;
+            self.changed = false;
+            self.deferred = false;
+        }
+        self.job = None;
+        self.directive = directive;
+        self.next_auto = Instant::now() + Duration::from_secs(15);
+        self.refresh =
+            self.directive.private_context.is_none() && self.directive.question.is_some();
+        Ok(())
     }
 
     async fn drive(
@@ -620,12 +771,8 @@ impl<'a> Session<'a> {
                 biased;
                 changed = commands.changed() => {
                     if changed.is_err() { return Ok(()); }
-                    self.job = None;
-                    self.directive = commands.borrow_and_update().clone();
-                    self.next_auto = Instant::now() + Duration::from_secs(15);
-                    self.refresh = self.directive.question.as_deref().is_some_and(|prompt| {
-                        self.agent.as_ref().is_none_or(|agent| question_context(agent, prompt).dialogue.is_none())
-                    });
+                    let directive = commands.borrow_and_update().clone();
+                    self.apply_directive(directive)?;
                     if self.refresh && (self.omni.is_none()
                         || self.last_sample.as_ref().is_none_or(|s| s.time.elapsed() >= FRAME_PERIOD)) {
                         sample_at = Instant::now();
@@ -670,7 +817,7 @@ impl<'a> Session<'a> {
                     if let Some(reply) = &self.active {
                         ensure!(reply.started.elapsed() < Duration::from_secs(20), "实时解说超时，已停止推流");
                     }
-                    if encoding.is_none() && Instant::now() >= sample_at
+                    if self.directive.private_context.is_none() && encoding.is_none() && Instant::now() >= sample_at
                         && self.omni.as_ref().is_none_or(|omni| !omni.committing())
                         && (self.active.is_some() || self.job.as_ref().is_none_or(|job| job.reply.is_none() || job.dialogue))
                     {
@@ -684,7 +831,7 @@ impl<'a> Session<'a> {
                     encoding = None;
                     let (image, generation, prior) = result.context("视频编码线程异常")??;
                     // Recheck the window after CPU work, in case it was minimized.
-                    if generation == self.directive.generation && image.time.elapsed() <= MAX_AGE && source().is_some() {
+                    if self.directive.private_context.is_none() && generation == self.directive.generation && image.time.elapsed() <= MAX_AGE && source().is_some() {
                         self.upload(image)?;
                         self.deferred = prior;
                         self.refresh = prior;
@@ -716,6 +863,9 @@ impl<'a> Session<'a> {
     }
 
     fn upload(&mut self, frame: Encoded) -> Result<()> {
+        if self.directive.private_context.is_some() {
+            return Ok(());
+        }
         if self.omni.is_some() {
             return self.upload_omni(frame);
         }
@@ -860,9 +1010,15 @@ impl<'a> Session<'a> {
                 }
                 permit
             };
-            let context = question_context(
-                agent,
-                self.directive.question.as_deref().unwrap_or_default(),
+            let context = self.directive.private_context.clone().unwrap_or_else(|| {
+                question_context(
+                    agent,
+                    self.directive.question.as_deref().unwrap_or_default(),
+                )
+            });
+            ensure!(
+                context.dialogue.is_some() == self.directive.private_context.is_some(),
+                "实时问答范围已变更，请重新提问"
             );
             if context.dialogue.is_none() && self.frames.is_empty() {
                 return Ok(());
@@ -893,6 +1049,10 @@ impl<'a> Session<'a> {
         }
         let question = self.directive.question.take();
         let dialogue = plan.as_ref().and_then(|p| p.dialogue);
+        ensure!(
+            dialogue.is_some() == self.directive.private_context.is_some(),
+            "实时问答范围已变更，请重新提问"
+        );
         let mut prompt = json!({
             "本轮":question.as_deref().unwrap_or("只聊有意义的新变化，无变化或已聊过只输出略")
         });
@@ -1172,6 +1332,8 @@ mod tests {
         let live = Live {
             events: events.clone(),
             directive,
+            agent: None,
+            bailian: false,
             _stop: stop,
         };
         session.frames.push_back(("view_1".into(), Instant::now()));
@@ -1215,6 +1377,8 @@ mod tests {
         let live = Live {
             events: events.clone(),
             directive,
+            agent: None,
+            bailian: false,
             _stop: stop,
         };
         let context = SharedContext::default();
@@ -1233,6 +1397,108 @@ mod tests {
         session.schedule().unwrap();
         let request = json_packet(rx.try_recv().unwrap()).to_string();
         assert!(request.contains("继续") && !request.contains("刚刚被撤销"));
+    }
+
+    #[test]
+    fn private_context_is_pinned_and_only_current_completion_resumes_media() {
+        let context = SharedContext::new(TurnContext {
+            dialogue: Some(Dialogue {
+                ask: false,
+                close: false,
+            }),
+            observed: json!({"screen":"must not be forwarded"}),
+            memory: "private topic".into(),
+            ..TurnContext::default()
+        });
+        let events = Arc::new(Events::default());
+        let (directive, _commands) = watch::channel(Directive::default());
+        let (stop, _stopped) = oneshot::channel();
+        let live = Live {
+            events: events.clone(),
+            directive,
+            agent: Some(context.clone()),
+            bailian: false,
+            _stop: stop,
+        };
+        live.ask("第一句".into()).unwrap();
+        let issued = live.directive.borrow().clone();
+        assert!(issued.private_context.as_ref().unwrap().observed.is_null());
+        assert!(!issued.private_context.as_ref().unwrap().tools_enabled);
+        context.replace(TurnContext {
+            memory: "changed topic".into(),
+            ..context.snapshot()
+        });
+        assert_eq!(
+            issued.private_context.as_ref().unwrap().memory,
+            "private topic"
+        );
+        live.ask("第二句".into()).unwrap();
+        let current = live.directive.borrow().clone();
+        assert_eq!(issued.media_epoch, current.media_epoch);
+        events.push(
+            Some((issued.generation, AutomaticPermit::default())),
+            Event::Final("旧回答".into()),
+        );
+        assert!(live.poll().is_none());
+        assert!(live.directive.borrow().private_context.is_some());
+        events.push(
+            Some((current.generation, AutomaticPermit::default())),
+            Event::Final("新回答".into()),
+        );
+        assert!(matches!(live.poll(), Some(Event::Final(_))));
+        let resumed = live.directive.borrow();
+        assert!(resumed.private_context.is_none() && resumed.question.is_none());
+        assert!(resumed.media_epoch > current.media_epoch);
+        assert_eq!(resumed.generation, current.generation);
+    }
+
+    #[test]
+    fn private_media_epochs_discard_queued_frames_and_only_delete_written_items() {
+        let events = Events::default();
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut session = Session::new(tx, &events);
+        let mut writer = WriterMedia::default();
+        let context = TurnContext {
+            dialogue: Some(Dialogue {
+                ask: false,
+                close: false,
+            }),
+            ..TurnContext::default()
+        };
+        assert_eq!(writer.written(1, Some(0)), 1);
+        session.frames.push_back(("view_1".into(), Instant::now()));
+        session.frames.push_back(("view_2".into(), Instant::now()));
+        let mut private = Directive::default();
+        private.generation = 1;
+        private.question = Some("聊音乐".into());
+        private.set_private(Some(context));
+        session.apply_directive(private.clone()).unwrap();
+        assert!(!writer.allowed(Some(0), None, &private));
+        assert!(!writer.allowed(Some(private.media_epoch), None, &private));
+        let first = rx.try_recv().unwrap();
+        let second = rx.try_recv().unwrap();
+        assert!(writer.allowed(first.epoch, first.deletion.as_deref(), &private));
+        assert!(!writer.allowed(second.epoch, second.deletion.as_deref(), &private));
+        assert!(session.frames.is_empty() && !session.refresh);
+        assert!(
+            session
+                .select_frame(Arc::new(VideoFrame {
+                    time: Instant::now(),
+                    seq: 3,
+                    preview: RgbaImage::new(2, 2)
+                }))
+                .is_none()
+        );
+        writer.sent.remove(first.deletion.as_ref().unwrap());
+        let mut resumed = private.clone();
+        resumed.generation += 1;
+        resumed.question = Some("看任务".into());
+        resumed.set_private(None);
+        session.apply_directive(resumed.clone()).unwrap();
+        assert!(!writer.allowed(Some(0), None, &resumed));
+        assert!(writer.allowed(Some(resumed.media_epoch), None, &resumed));
+        assert_eq!(writer.written(3, Some(resumed.media_epoch)), 2);
+        assert!(session.refresh);
     }
 
     #[tokio::test]
@@ -1255,6 +1521,9 @@ mod tests {
         let mut session = Session::new(tx, &events);
         session.agent = Some(context.clone());
         session.directive.question = Some("今天就聊到这里吧".into());
+        session
+            .directive
+            .set_private(Some(question_context(&context, "今天就聊到这里吧")));
         session.schedule().unwrap();
         assert!(session.job.is_none());
         session.ready = true;
