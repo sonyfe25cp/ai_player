@@ -57,6 +57,37 @@ fn authorized_sandbox_exercises_the_actual_offline_entry() {
     }
 }
 
+#[test]
+fn long_session_cli_reports_actual_buffer_occupancy_and_virtual_not_wall_time() {
+    let result = Command::new(env!("CARGO_BIN_EXE_xideng-arena"))
+        .arg("long-session")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["schema"], "xideng-arena/1");
+    assert_eq!(report["scenario"], "long-session");
+    assert_eq!(report["synthetic"], true);
+    assert_eq!(report["clock"], "virtual_seconds_not_wall_time");
+    assert_eq!(report["total"], 15);
+    assert_eq!(report["passed"], 15);
+    assert_eq!(report["metrics"]["virtual_seconds"], 7200);
+    assert_eq!(report["metrics"]["accepted_frames"], 7194);
+    assert_eq!(report["metrics"]["accepted_recognitions"], 7193);
+    assert_eq!(report["metrics"]["accepted_timeline_samples"], 7192);
+    assert_eq!(report["metrics"]["peak"]["frames"], 96);
+    assert_eq!(report["metrics"]["peak"]["recognition_timings"], 96);
+    assert_eq!(report["metrics"]["peak"]["timeline_events"], 32);
+    assert_eq!(report["metrics"]["peak"]["narration_entries"], 32);
+    assert_eq!(report["metrics"]["peak"]["voice_timings"], 96);
+    assert!(!report.to_string().contains("fixture-role"));
+}
+
 fn run_sandbox_session(effect: &str, script: &str) -> Vec<Value> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_xideng-arena"))
         .args(["sandbox-session", effect])

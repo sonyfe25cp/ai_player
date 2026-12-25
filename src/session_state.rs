@@ -86,6 +86,15 @@ impl FrameLedger {
         self.capture_id
     }
 
+    /// Read-only actual buffer occupancy for offline continuity diagnostics.
+    pub fn retained_frames(&self) -> usize {
+        self.recent.len()
+    }
+
+    pub fn retained_recognition_samples(&self) -> usize {
+        self.recognition_delays.len()
+    }
+
     pub fn stats(&self) -> CaptureStats {
         let mut delays = self.recognition_delays.iter().copied().collect::<Vec<_>>();
         delays.sort_unstable();

@@ -188,6 +188,11 @@ pub struct Timeline {
 }
 
 impl Timeline {
+    /// Actual stored events, not the truncated or freshness-filtered view.
+    pub fn retained_events(&self) -> usize {
+        self.events.len()
+    }
+
     pub fn reset(&mut self) {
         *self = Self::default();
     }

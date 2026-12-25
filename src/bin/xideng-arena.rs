@@ -3,7 +3,7 @@ fn main() -> anyhow::Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args == ["--help"] {
         println!(
-            "xideng-arena [capture-provenance|authorized-sandbox|sandbox-session [apply|no-change|reject]]\nRuns deterministic synthetic scenarios. No game inputs or models.\nsandbox-session commands: approve blue|green TTL, observe, propose blue|green, submit, verify, tick MS, cancel, status, quit."
+            "xideng-arena [capture-provenance|authorized-sandbox|long-session|sandbox-session [apply|no-change|reject]]\nRuns deterministic synthetic scenarios. No game inputs or models.\nsandbox-session commands: approve blue|green TTL, observe, propose blue|green, submit, verify, tick MS, cancel, status, quit."
         );
         return Ok(());
     }
@@ -21,6 +21,16 @@ fn main() -> anyhow::Result<()> {
             std::io::stdout().lock(),
             effect,
         )?;
+        return Ok(());
+    }
+    if args == ["long-session"] {
+        let report = azeroth_companion::continuity::long_session()
+            .map_err(|error| anyhow::anyhow!("synthetic continuity setup rejected: {error:?}"))?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        anyhow::ensure!(
+            report.passed == report.total,
+            "synthetic continuity regression"
+        );
         return Ok(());
     }
     let report = match args.as_slice() {

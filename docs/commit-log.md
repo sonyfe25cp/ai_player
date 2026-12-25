@@ -29,4 +29,5 @@
 | M4 | [`767fcca`](https://github.com/sonyfe25cp/ai_player/commit/767fccadba609b2e5bddbfbaacb740b3a801db6a) `M4 WIP: share explicit one-turn observation evidence with ordinary QA`：本机事实与模型单轮共享有界证据 | M4 工程基线通过：Linux 320/320、95.3260%；Windows 624/624、84.6705%、8 真实环境用例未执行；Pi 49/49、95.53% |
 | M5 | [`f065c1d`](https://github.com/sonyfe25cp/ai_player/commit/f065c1d9090a6c5c0f77db3ac9882e44dee76d8b) `M5 WIP: verify bounded authorization in an offline sandbox`：两色棋盘、单次授权与独立结果证据 | Linux 325/325、95.3853%；Windows 629/629、84.8030%、8 真实环境用例未执行；Pi 49/49、95.53% |
 | M5 | [`5ac03f2`](https://github.com/sonyfe25cp/ai_player/commit/5ac03f20d1f4dec72eadf43630ad638269fd7de6) `M5 WIP: expose inspectable receipts in a bounded sandbox session`：结构化回执及 stdin 交互入口 | M5 沙盒工程基线通过：Linux 333/333、95.4455%；Windows 637/637、84.9082%、8 真实环境用例未执行；Pi 49/49、95.53% |
-| M6 | `M6 WIP: isolate versioned read-only game adapters`：固定包识别、适配器能力查询与独立沙盒读回 | 待全平台 CI |
+| M6 | [`d8683f2`](https://github.com/sonyfe25cp/ai_player/commit/d8683f2815854527c5290ce08ff427e66582cc3a) `M6 WIP: isolate versioned read-only game adapters`：固定包识别、适配器能力查询与独立沙盒读回 | Linux 337/337、95.5642%；Windows 641/641、85.0492%、8 真实环境用例未执行；Pi 49/49、95.53% |
+| M6 | `M6 WIP: replay two virtual hours and document release gates`：长会话元数据占用与验收清单 | 待全平台 CI |

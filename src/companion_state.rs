@@ -135,6 +135,10 @@ pub struct CompanionState {
 }
 
 impl CompanionState {
+    pub fn retained_narration(&self) -> usize {
+        self.spoken.len()
+    }
+
     /// Keep recent topics across reconnects, never compare frames across them.
     pub fn reset_capture(&mut self) {
         self.last = None;

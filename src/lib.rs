@@ -4,6 +4,7 @@ pub mod assistant;
 pub mod cc_switch;
 pub mod coach;
 pub mod companion_state;
+pub mod continuity;
 pub mod game;
 pub mod knowledge;
 pub mod memory;

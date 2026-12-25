@@ -20,6 +20,10 @@ pub struct LatencySummary {
 }
 
 impl LatencyWindow {
+    pub fn retained_samples(&self) -> usize {
+        self.values_ms.len()
+    }
+
     pub fn record_between(&mut self, start: Instant, end: Instant) -> bool {
         let Some(elapsed) = end.checked_duration_since(start) else {
             return false;
