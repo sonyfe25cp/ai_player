@@ -27,5 +27,6 @@
 | M4 | [`a23ded6`](https://github.com/sonyfe25cp/ai_player/commit/a23ded60004c30db149eab8d1adb755ec113f774) `M4 WIP: retain bounded confirmed scene transitions`：本机连续观测时间线、作用域和未知边界 | Linux 317/317、95.2891%；Windows 618/618、84.4749%、8 真实环境用例未执行；Pi 49/49、95.53% |
 | M4 | [`1503270`](https://github.com/sonyfe25cp/ai_player/commit/15032706a12b4c76599d80a29938360a3f54b8b3) `M4 WIP: answer explicit recent-observation questions locally`：统一面板和本机快速复盘的当前样本边界 | Linux 318/318、95.3153%；Windows 621/621、84.5615%、8 真实环境用例未执行；Pi 49/49、95.53% |
 | M4 | [`767fcca`](https://github.com/sonyfe25cp/ai_player/commit/767fccadba609b2e5bddbfbaacb740b3a801db6a) `M4 WIP: share explicit one-turn observation evidence with ordinary QA`：本机事实与模型单轮共享有界证据 | M4 工程基线通过：Linux 320/320、95.3260%；Windows 624/624、84.6705%、8 真实环境用例未执行；Pi 49/49、95.53% |
-| M5 | `M5 WIP: verify bounded authorization in an offline sandbox`：两色棋盘、单次授权与独立结果证据 | 待全平台 CI |
+| M5 | [`f065c1d`](https://github.com/sonyfe25cp/ai_player/commit/f065c1d9090a6c5c0f77db3ac9882e44dee76d8b) `M5 WIP: verify bounded authorization in an offline sandbox`：两色棋盘、单次授权与独立结果证据 | Linux 325/325、95.3853%；Windows 629/629、84.8030%、8 真实环境用例未执行；Pi 49/49、95.53% |
+| M5 | `M5 WIP: expose inspectable receipts in a bounded sandbox session`：结构化回执及 stdin 交互入口 | 待全平台 CI |
 | M6 | 尚未实现 | 待开发 |

@@ -1,13 +1,15 @@
 //! Offline authorization/receipt experiment for a two-tile synthetic board.
 //! This module is deliberately incapable of OS input, game-client access,
 //! network calls or model invocation. Its clock and actuator are fixture-only.
+use serde::Serialize;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_PERMIT_MS: u64 = 5_000;
 const MAX_READING_MS: u64 = 500;
 static NEXT_BOARD: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Tile {
     Blue,
     Green,
@@ -22,7 +24,8 @@ pub enum FixtureEffect {
     Reject,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum State {
     Idle,
     Authorized,
@@ -57,7 +60,8 @@ impl State {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Reject {
     TimeRegressed,
     InvalidDuration,
@@ -70,6 +74,78 @@ pub enum Reject {
     StaleReading,
     AlreadySatisfied,
     AdapterRejected,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    NoApproval,
+    ExplicitApproval,
+    AcceptedProposal,
+    AdapterAcknowledged,
+    NoObservedChange,
+    IndependentlyVerified,
+    AlreadySatisfied,
+    ProposalReadingStale,
+    AdapterRejected,
+    RevokedBeforeSubmission,
+    RevokedAfterSubmission,
+    ExpiredBeforeSubmission,
+    ExpiredAfterSubmission,
+}
+
+/// Public evidence is deliberately distinct from the opaque reading token.
+/// It cannot be passed back to the verifier as authorization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct ObservationEvidence {
+    pub sequence: u64,
+    pub observed_at_ms: u64,
+    pub selected: Tile,
+}
+
+/// Immutable view of the current/last attempt, retained after terminal states.
+/// Every timestamp is virtual fixture time, not wall-clock timing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Receipt {
+    pub state: State,
+    pub reason: Reason,
+    pub target: Option<Tile>,
+    pub approved_at_ms: Option<u64>,
+    pub expires_at_ms: Option<u64>,
+    pub proposed_at_ms: Option<u64>,
+    pub baseline: Option<ObservationEvidence>,
+    pub submitted_at_ms: Option<u64>,
+    pub checked_after: Option<ObservationEvidence>,
+    pub verified_at_ms: Option<u64>,
+    pub finished_at_ms: Option<u64>,
+}
+
+impl Default for Receipt {
+    fn default() -> Self {
+        Self {
+            state: State::Idle,
+            reason: Reason::NoApproval,
+            target: None,
+            approved_at_ms: None,
+            expires_at_ms: None,
+            proposed_at_ms: None,
+            baseline: None,
+            submitted_at_ms: None,
+            checked_after: None,
+            verified_at_ms: None,
+            finished_at_ms: None,
+        }
+    }
+}
+
+impl Receipt {
+    pub fn submission_accepted(&self) -> bool {
+        self.submitted_at_ms.is_some()
+    }
+
+    pub fn independently_verified(&self) -> bool {
+        self.state == State::Verified && self.verified_at_ms.is_some()
+    }
 }
 
 /// Opaque handles minted only by the fixture. Copying a handle does not grant
@@ -89,6 +165,16 @@ pub struct Reading {
     at: u64,
     selected: Tile,
 }
+impl Reading {
+    pub fn evidence(self) -> ObservationEvidence {
+        ObservationEvidence {
+            sequence: self.seq,
+            observed_at_ms: self.at,
+            selected: self.selected,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Proposal {
     permit: Permit,
@@ -105,7 +191,7 @@ pub struct Sandbox {
     board: u64,
     generation: u64,
     now: u64,
-    state: State,
+    receipt: Receipt,
     selected: Tile,
     effect: FixtureEffect,
     permit: Option<Permit>,
@@ -137,7 +223,7 @@ impl Sandbox {
             board,
             generation: 0,
             now: 0,
-            state: State::Idle,
+            receipt: Receipt::default(),
             selected: Tile::Blue,
             effect,
             permit: None,
@@ -150,7 +236,19 @@ impl Sandbox {
     }
 
     pub fn state(&self) -> State {
-        self.state
+        self.receipt.state
+    }
+
+    pub fn receipt(&self) -> Receipt {
+        self.receipt
+    }
+
+    pub fn latest_evidence(&self) -> Option<ObservationEvidence> {
+        self.last_read.map(Reading::evidence)
+    }
+
+    pub fn clock_ms(&self) -> u64 {
+        self.now
     }
 
     /// Counts accepted simulated submissions only. Never treated as proof of
@@ -166,14 +264,14 @@ impl Sandbox {
         }
         self.now = now;
         if self.permit.is_some_and(|p| now >= p.deadline) {
-            let terminal = if self.state == State::Submitted {
-                State::Unknown
+            let (terminal, reason) = if self.state() == State::Submitted {
+                (State::Unknown, Reason::ExpiredAfterSubmission)
             } else {
-                State::Expired
+                (State::Expired, Reason::ExpiredBeforeSubmission)
             };
-            self.finish(terminal);
+            self.finish(terminal, reason);
         }
-        Ok(self.state)
+        Ok(self.state())
     }
 
     /// Represents an explicit approval in the synthetic fixture. Exactly one
@@ -181,7 +279,7 @@ impl Sandbox {
     /// cannot be silently replaced.
     pub fn approve(&mut self, now: u64, target: Tile, ttl_ms: u64) -> Result<Permit, Reject> {
         self.advance(now)?;
-        if self.state.active() {
+        if self.state().active() {
             return Err(Reject::Busy);
         }
         let deadline = now
@@ -200,7 +298,14 @@ impl Sandbox {
             deadline,
         };
         self.permit = Some(permit);
-        self.state = State::Authorized;
+        self.receipt = Receipt {
+            state: State::Authorized,
+            reason: Reason::ExplicitApproval,
+            target: Some(target),
+            approved_at_ms: Some(now),
+            expires_at_ms: Some(deadline),
+            ..Receipt::default()
+        };
         Ok(permit)
     }
 
@@ -256,7 +361,7 @@ impl Sandbox {
     ) -> Result<Proposal, Reject> {
         self.advance(now)?;
         self.check_permit(permit)?;
-        if self.state != State::Authorized {
+        if self.state() != State::Authorized {
             return Err(Reject::WrongPhase);
         }
         if target != permit.target {
@@ -266,13 +371,16 @@ impl Sandbox {
         if before.at < permit.issued {
             return Err(Reject::StaleReading);
         }
+        self.receipt.baseline = Some(before.evidence());
         if before.selected == target {
-            self.finish(State::Blocked);
+            self.finish(State::Blocked, Reason::AlreadySatisfied);
             return Err(Reject::AlreadySatisfied);
         }
         let proposal = Proposal { permit, before };
         self.proposal = Some(proposal);
-        self.state = State::Proposed;
+        self.receipt.state = State::Proposed;
+        self.receipt.reason = Reason::AcceptedProposal;
+        self.receipt.proposed_at_ms = Some(now);
         Ok(proposal)
     }
 
@@ -281,18 +389,18 @@ impl Sandbox {
     pub fn submit(&mut self, now: u64, proposal: Proposal) -> Result<State, Reject> {
         self.advance(now)?;
         self.check_permit(proposal.permit)?;
-        if self.state != State::Proposed || self.proposal != Some(proposal) {
+        if self.state() != State::Proposed || self.proposal != Some(proposal) {
             return Err(Reject::WrongPhase);
         }
         if let Err(error) = self.check_reading(proposal.before) {
-            self.finish(State::Blocked);
+            self.finish(State::Blocked, Reason::ProposalReadingStale);
             return Err(error);
         }
         match self.effect {
             FixtureEffect::Apply => self.selected = proposal.permit.target,
             FixtureEffect::NoChange => {}
             FixtureEffect::Reject => {
-                self.finish(State::Failed);
+                self.finish(State::Failed, Reason::AdapterRejected);
                 return Err(Reject::AdapterRejected);
             }
         }
@@ -305,8 +413,10 @@ impl Sandbox {
             at: now,
             last_read_seq: self.read_seq,
         });
-        self.state = State::Submitted;
-        Ok(self.state)
+        self.receipt.state = State::Submitted;
+        self.receipt.reason = Reason::AdapterAcknowledged;
+        self.receipt.submitted_at_ms = Some(now);
+        Ok(self.state())
     }
 
     /// Require a genuinely later, current observation after submission.
@@ -321,16 +431,20 @@ impl Sandbox {
         self.check_permit(proposal.permit)?;
         let submission = self
             .submission
-            .filter(|s| self.state == State::Submitted && s.proposal == proposal)
+            .filter(|s| self.state() == State::Submitted && s.proposal == proposal)
             .ok_or(Reject::WrongPhase)?;
         self.check_reading(after)?;
         if after.seq <= submission.last_read_seq || after.at <= submission.at {
             return Err(Reject::StaleReading);
         }
+        self.receipt.checked_after = Some(after.evidence());
         if after.selected == proposal.permit.target && after.selected != proposal.before.selected {
-            self.finish(State::Verified);
+            self.receipt.verified_at_ms = Some(now);
+            self.finish(State::Verified, Reason::IndependentlyVerified);
+        } else {
+            self.receipt.reason = Reason::NoObservedChange;
         }
-        Ok(self.state)
+        Ok(self.state())
     }
 
     /// Emergency stop/takeover revokes the grant synchronously in this fixture.
@@ -339,19 +453,23 @@ impl Sandbox {
         // Stop must still work if a caller supplies a regressed clock.
         // Keep the monotonic clock rather than refusing the emergency stop.
         self.advance(now.max(self.now))?;
-        match self.state {
-            State::Authorized | State::Proposed => self.finish(State::Cancelled),
-            State::Submitted => self.finish(State::Unknown),
+        match self.state() {
+            State::Authorized | State::Proposed => {
+                self.finish(State::Cancelled, Reason::RevokedBeforeSubmission)
+            }
+            State::Submitted => self.finish(State::Unknown, Reason::RevokedAfterSubmission),
             _ => {}
         }
-        Ok(self.state)
+        Ok(self.state())
     }
 
-    fn finish(&mut self, state: State) {
+    fn finish(&mut self, state: State, reason: Reason) {
         self.permit = None;
         self.proposal = None;
         self.submission = None;
-        self.state = state;
+        self.receipt.state = state;
+        self.receipt.reason = reason;
+        self.receipt.finished_at_ms = Some(self.now);
     }
 }
 
@@ -365,6 +483,66 @@ mod tests {
         let before = board.observe(20).unwrap();
         let plan = board.propose(30, permit, Tile::Green, before).unwrap();
         (board, permit, before, plan)
+    }
+
+    #[test]
+    fn terminal_receipt_retains_only_valid_independent_evidence() {
+        let (mut board, _, before, plan) = planned(FixtureEffect::Apply);
+        let proposed = board.receipt();
+        assert_eq!(proposed.baseline, Some(before.evidence()));
+        assert!(!proposed.submission_accepted() && !proposed.independently_verified());
+        assert_eq!(proposed.proposed_at_ms, Some(30));
+        board.submit(40, plan).unwrap();
+        assert!(board.receipt().submission_accepted());
+        assert!(!board.receipt().independently_verified());
+        assert_eq!(board.receipt().checked_after, None);
+        let same_tick = board.observe(40).unwrap();
+        assert_eq!(board.verify(40, plan, same_tick), Err(Reject::StaleReading));
+        assert_eq!(board.receipt().checked_after, None);
+        let later = board.observe(41).unwrap();
+        board.verify(42, plan, later).unwrap();
+        let verified = board.receipt();
+        assert!(verified.independently_verified());
+        assert_eq!(verified.reason, Reason::IndependentlyVerified);
+        assert_eq!(verified.submitted_at_ms, Some(40));
+        assert_eq!(verified.verified_at_ms, Some(42));
+        assert_eq!(verified.finished_at_ms, Some(42));
+        assert_eq!(verified.checked_after, Some(later.evidence()));
+        assert_eq!(board.verify(43, plan, later), Err(Reject::NoPermit));
+        assert_eq!(board.receipt(), verified);
+        let json = serde_json::to_string(&verified).unwrap();
+        assert!(
+            !json.contains("generation") && !json.contains("board") && !json.contains("permit")
+        );
+        board.approve(44, Tile::Blue, 100).unwrap();
+        let next = board.receipt();
+        assert_eq!(next.baseline, None);
+        assert_eq!(next.checked_after, None);
+        assert!(!next.submission_accepted() && !next.independently_verified());
+    }
+
+    #[test]
+    fn timeout_and_revocation_keep_acknowledgement_without_inventing_verification() {
+        let (mut board, _, _, plan) = planned(FixtureEffect::NoChange);
+        board.submit(40, plan).unwrap();
+        let after = board.observe(41).unwrap();
+        board.verify(42, plan, after).unwrap();
+        assert_eq!(board.receipt().reason, Reason::NoObservedChange);
+        board.advance(1010).unwrap();
+        let receipt = board.receipt();
+        assert_eq!(receipt.reason, Reason::ExpiredAfterSubmission);
+        assert_eq!(receipt.checked_after, Some(after.evidence()));
+        assert!(receipt.submission_accepted() && !receipt.independently_verified());
+        let (mut board, _, _, plan) = planned(FixtureEffect::Apply);
+        board.submit(40, plan).unwrap();
+        board.revoke(41).unwrap();
+        assert_eq!(board.receipt().reason, Reason::RevokedAfterSubmission);
+        assert_eq!(board.receipt().checked_after, None);
+        assert_eq!(board.receipt().verified_at_ms, None);
+        let (mut board, _, _, _) = planned(FixtureEffect::Apply);
+        board.revoke(31).unwrap();
+        assert_eq!(board.receipt().reason, Reason::RevokedBeforeSubmission);
+        assert!(!board.receipt().submission_accepted());
     }
 
     #[test]
@@ -487,6 +665,9 @@ mod tests {
             Err(Reject::AlreadySatisfied)
         );
         assert_eq!(board.state(), State::Blocked);
+        assert_eq!(board.receipt().reason, Reason::AlreadySatisfied);
+        assert_eq!(board.receipt().baseline, Some(after.evidence()));
+        assert!(!board.receipt().submission_accepted());
         assert_eq!(board.submitted_count(), 1);
     }
 }

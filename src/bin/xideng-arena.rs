@@ -3,8 +3,24 @@ fn main() -> anyhow::Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args == ["--help"] {
         println!(
-            "xideng-arena [capture-provenance|authorized-sandbox]\nRuns deterministic synthetic scenarios. No game inputs or models."
+            "xideng-arena [capture-provenance|authorized-sandbox|sandbox-session [apply|no-change|reject]]\nRuns deterministic synthetic scenarios. No game inputs or models.\nsandbox-session commands: approve blue|green TTL, observe, propose blue|green, submit, verify, tick MS, cancel, status, quit."
         );
+        return Ok(());
+    }
+    if args.first().is_some_and(|name| name == "sandbox-session") {
+        use azeroth_companion::sandbox::FixtureEffect;
+        let effect = match &args[1..] {
+            [] => FixtureEffect::Apply,
+            [name] if name == "apply" => FixtureEffect::Apply,
+            [name] if name == "no-change" => FixtureEffect::NoChange,
+            [name] if name == "reject" => FixtureEffect::Reject,
+            _ => anyhow::bail!("unknown sandbox fixture"),
+        };
+        azeroth_companion::sandbox_session::run_session(
+            std::io::stdin().lock(),
+            std::io::stdout().lock(),
+            effect,
+        )?;
         return Ok(());
     }
     let report = match args.as_slice() {

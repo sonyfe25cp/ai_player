@@ -11,6 +11,7 @@ pub mod orders;
 pub mod pi;
 pub mod realtime;
 pub mod sandbox;
+pub mod sandbox_session;
 pub mod session_state;
 pub mod timeline;
 pub mod vision;
