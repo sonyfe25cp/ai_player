@@ -617,6 +617,42 @@ mod tests {
     }
 
     #[test]
+    fn extra_edge_voices_keep_preferences_and_online_consent() -> Result<()> {
+        let mut n = Narrator::new();
+        n.edge_installed = true;
+        n.installed = true;
+        let mut ids = std::collections::HashSet::new();
+        assert_eq!(edge::VOICES.len(), 8);
+        assert_eq!(edge::VOICES[0].0, "zh-CN-XiaoxiaoNeural");
+        assert_eq!(edge::VOICES[1].0, "zh-CN-XiaoyiNeural");
+        for &(id, label) in edge::VOICES {
+            assert!(ids.insert(id));
+            assert!(!label.is_empty());
+            n.prefs = Preferences::restore(None, true, true);
+            n.prefs.engine = Engine::Edge;
+            n.prefs.edge = id.to_owned();
+            n.prefs = Preferences::restore(Some(&serde_json::to_vec(&n.prefs)?), true, true);
+            assert_eq!(n.prefs.edge, id);
+            assert!(!n.prefs.allow_edge);
+            let (speaker, sample) = n.utterance("zh-CN", None);
+            assert!(matches!(speaker, Speaker::Edge(voice) if voice == id));
+            assert_eq!(sample, SAMPLE);
+            assert!(matches!(
+                n.utterance("zh-CN", Some("游戏任务".into())).0,
+                Speaker::Qwen(..)
+            ));
+            n.prefs.allow_edge = true;
+            assert!(
+                matches!(n.utterance("zh-CN", Some("游戏任务".into())).0, Speaker::Edge(voice) if voice == id)
+            );
+        }
+        n.prefs.edge = "unlisted-voice".into();
+        n.prefs = Preferences::restore(Some(&serde_json::to_vec(&n.prefs)?), true, true);
+        assert_eq!(n.prefs.edge, "zh-CN-XiaoxiaoNeural");
+        Ok(())
+    }
+
+    #[test]
     fn spoken_lines_skip_visual_labels_and_keep_meaningful_pauses() {
         assert_eq!(
             spoken_text("看到  还差两只怪\n建议  先**回蓝**。"),

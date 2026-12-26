@@ -27,6 +27,12 @@ use symphonia::{
 pub(super) const VOICES: &[(&str, &str)] = &[
     ("zh-CN-XiaoxiaoNeural", "晓晓  ·  亲切女声"),
     ("zh-CN-XiaoyiNeural", "晓伊  ·  活泼女声"),
+    ("zh-CN-liaoning-XiaobeiNeural", "晓北  ·  东北口音"),
+    ("zh-CN-shaanxi-XiaoniNeural", "晓妮  ·  陕西口音"),
+    ("zh-TW-HsiaoChenNeural", "曉臻  ·  台湾华语"),
+    ("zh-TW-HsiaoYuNeural", "曉雨  ·  台湾华语"),
+    ("zh-HK-HiuGaaiNeural", "曉佳  ·  香港粤语"),
+    ("zh-HK-HiuMaanNeural", "曉曼  ·  香港粤语"),
 ];
 
 const SYNTHESIZE: &str = r#"
