@@ -38,13 +38,20 @@ use windows::{
 };
 use windows_capture::window::Window;
 
-/// Player input supersedes the current order, without revoking the window binding.
-#[derive(Debug)]
-pub(super) struct PlayerInput(&'static str);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PlayerInput {
+    Keyboard(&'static str),
+    Mouse,
+    ViewChanged,
+}
 
 impl std::fmt::Display for PlayerInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+        f.write_str(match self {
+            Self::Keyboard(reason) => reason,
+            Self::Mouse => "玩家正在使用鼠标",
+            Self::ViewChanged => "场景目标已变化",
+        })
     }
 }
 
@@ -96,7 +103,7 @@ struct HeldKeys {
     movement: Option<HeldKey>,
     turn: Option<HeldKey>,
     // A brief takeover must still cancel the plan when the UI wakes up.
-    interrupted: bool,
+    interrupted: Option<PlayerInput>,
     // Only start_forward grants renewal. A timed W must still end on schedule.
     forward_limit: Option<Instant>,
 }
@@ -173,7 +180,14 @@ impl GameWindow {
                     // Release on time even if rendering or OCR stops making progress.
                     let mut slot = active_key.lock().unwrap_or_else(|e| e.into_inner());
                     if slot.holding() && (!focused(hwnd) || IsIconic(hwnd).as_bool()) {
-                        signal.store(true, Ordering::Release);
+                        if GetForegroundWindow() == hwnd
+                            && !IsIconic(hwnd).as_bool()
+                            && mouse_button_down(pressed)
+                        {
+                            slot.interrupted = Some(PlayerInput::Mouse);
+                        } else {
+                            signal.store(true, Ordering::Release);
+                        }
                     }
                     let stopping = signal.load(Ordering::Acquire);
                     if !slot.watch(Instant::now(), stopping, pressed, send_batch) {
@@ -228,17 +242,18 @@ impl GameWindow {
 
     fn check_input(&self) -> Result<()> {
         let hwnd = HWND(self.window.as_raw_hwnd());
-        ensure!(
-            focused(hwnd) && self.is_foreground(),
-            "游戏窗口失去焦点或有其他控件正在接收输入"
-        );
         ensure!(!self.stop_requested(), "已急停游戏操作");
+        ensure!(self.is_foreground(), "游戏窗口失去焦点");
         self.check_interruption()?;
-        ensure!(
-            !conflicting_input(pressed),
-            PlayerInput("玩家正在使用修饰键或鼠标按键")
-        );
+        if let Some(input) = conflicting_input(pressed) {
+            return Err(input.into());
+        }
+        ensure!(focused(hwnd), "有其他控件正在接收输入");
         Ok(())
+    }
+
+    pub(super) fn mouse_in_use(&self) -> bool {
+        mouse_button_down(pressed)
     }
 
     pub(super) fn check_interruption(&self) -> Result<()> {
@@ -263,8 +278,9 @@ impl GameWindow {
         slot.check_interruption()?;
         ensure!(
             !slot.other_movement(pressed),
-            PlayerInput("玩家正在使用移动按键")
+            PlayerInput::Keyboard("玩家正在使用移动按键")
         );
+        ensure!(!self.mouse_in_use(), PlayerInput::Mouse);
         ensure!(
             !self.stop_requested() && focused(HWND(self.window.as_raw_hwnd())),
             "已急停或游戏失去焦点"
@@ -304,7 +320,7 @@ impl GameWindow {
         self.held
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .interrupted = false;
+            .interrupted = None;
     }
 
     pub(super) fn cursor(&self, width: u32, height: u32) -> Result<(u32, u32)> {
@@ -322,7 +338,7 @@ impl GameWindow {
         let events: &[INPUT] = match action {
             Action::Key(name) => {
                 let key = virtual_key(name).context("不支持此游戏按键")?;
-                ensure!(!pressed(key), PlayerInput("玩家正在使用该按键"));
+                ensure!(!pressed(key), PlayerInput::Keyboard("玩家正在使用该按键"));
                 &key_events(key)
             }
             Action::Move {
@@ -354,7 +370,7 @@ impl GameWindow {
                 let bounds = frame_bounds(hwnd, width, height)?;
                 check_position(hwnd, frame_point(bounds, x, y)?)?;
                 let current = frame_pixel(bounds, cursor_position(hwnd)?)?;
-                ensure!(on_target(current, (x, y)), "鼠标已偏离目标，未点击");
+                ensure!(on_target(current, (x, y)), PlayerInput::Mouse);
                 &click_events(matches!(action, Action::RightClick { .. }))
             }
         };
@@ -362,6 +378,7 @@ impl GameWindow {
             !self.stop_requested() && unsafe { GetForegroundWindow() == hwnd },
             "已急停或游戏失去焦点"
         );
+        ensure!(!self.mouse_in_use(), PlayerInput::Mouse);
         send_events(events, send_batch)
     }
 }
@@ -429,14 +446,20 @@ impl HeldKeys {
         down: impl Fn(VIRTUAL_KEY) -> bool,
         send: impl FnMut(&[INPUT]) -> u32,
     ) -> bool {
-        if self.holding() && (conflicting_input(&down) || self.other_movement(down)) {
-            self.interrupted = true;
+        if self.holding() {
+            if self.other_movement(&down) {
+                self.interrupted = Some(PlayerInput::Keyboard("玩家已接管移动"));
+            } else if let Some(input) = conflicting_input(down) {
+                self.interrupted = Some(input);
+            }
         }
-        self.release(now, stopping || self.interrupted, send)
+        self.release(now, stopping || self.interrupted.is_some(), send)
     }
 
     fn check_interruption(&self) -> Result<()> {
-        ensure!(!self.interrupted, PlayerInput("玩家已接管移动"));
+        if let Some(input) = self.interrupted {
+            return Err(input.into());
+        }
         Ok(())
     }
 
@@ -560,21 +583,21 @@ fn receives_input(hwnd: HWND, gui: &GUITHREADINFO) -> bool {
         && gui.hwndCaret.is_invalid()
 }
 
-fn conflicting_input(down: impl FnMut(VIRTUAL_KEY) -> bool) -> bool {
-    [
-        VK_CONTROL,
-        VK_MENU,
-        VK_SHIFT,
-        VK_LWIN,
-        VK_RWIN,
-        VK_LBUTTON,
-        VK_RBUTTON,
-        VK_MBUTTON,
-        VK_XBUTTON1,
-        VK_XBUTTON2,
-    ]
-    .into_iter()
-    .any(down)
+fn conflicting_input(mut down: impl FnMut(VIRTUAL_KEY) -> bool) -> Option<PlayerInput> {
+    if [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
+        .into_iter()
+        .any(&mut down)
+    {
+        Some(PlayerInput::Keyboard("玩家正在使用修饰键"))
+    } else {
+        mouse_button_down(down).then_some(PlayerInput::Mouse)
+    }
+}
+
+fn mouse_button_down(down: impl FnMut(VIRTUAL_KEY) -> bool) -> bool {
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+        .into_iter()
+        .any(down)
 }
 
 pub(super) fn valid_key(name: &str) -> bool {
@@ -736,7 +759,7 @@ fn frame_bounds(hwnd: HWND, width: u32, height: u32) -> Result<RECT> {
 fn cursor_position(hwnd: HWND) -> Result<POINT> {
     let mut screen = POINT::default();
     unsafe { GetCursorPos(&mut screen)? };
-    check_position(hwnd, screen)?;
+    check_position(hwnd, screen).map_err(|_| PlayerInput::Mouse)?;
     Ok(screen)
 }
 
@@ -851,11 +874,11 @@ mod tests {
         ] {
             assert!(!valid_key(invalid));
         }
-        assert!(!conflicting_input(|_| false));
+        assert_eq!(conflicting_input(|_| false), None);
         for held in [
             VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_LBUTTON, VK_RBUTTON,
         ] {
-            assert!(conflicting_input(|key| key == held));
+            assert!(conflicting_input(|key| key == held).is_some());
         }
     }
 
@@ -1000,7 +1023,13 @@ mod tests {
                 assert!(!keys.holding());
                 assert!(keys.watch(now, false, |_| false, |_| panic!("replayed input")));
             }
-            assert!(window.check_interruption().unwrap_err().is::<PlayerInput>());
+            let error = window.check_interruption().unwrap_err();
+            let input = error.downcast_ref::<PlayerInput>().unwrap();
+            if takeover == VK_RBUTTON {
+                assert_eq!(*input, PlayerInput::Mouse);
+            } else {
+                assert!(matches!(input, PlayerInput::Keyboard(_)));
+            }
             window.end_order();
             assert!(window.check_interruption().is_ok());
             assert!(!window.stopped.load(Ordering::Acquire));

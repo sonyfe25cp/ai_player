@@ -177,8 +177,10 @@ pub(super) fn send(
             .try_clone()
             .context("无法构建模型请求，请检查服务地址或密钥格式")
     };
-    let template = if !matches!(delivery, Delivery::Once | Delivery::Timed { .. })
-        && delivery.dialogue().is_none()
+    let template = if !matches!(
+        delivery,
+        Delivery::Once | Delivery::Pilot | Delivery::Timed { .. }
+    ) && delivery.dialogue().is_none()
     {
         Some(clone_request(&request)?)
     } else {

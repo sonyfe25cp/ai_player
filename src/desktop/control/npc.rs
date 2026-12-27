@@ -34,6 +34,11 @@ pub(super) enum Outcome {
 }
 
 impl LocalClick {
+    pub fn refresh_view(&mut self) {
+        self.survey.reset();
+        self.hover = None;
+    }
+
     pub fn from_order(order: Order, text: &str) -> Result<Option<Self>, &'static str> {
         let (name, subject) = match order {
             Order::ClickMaster(_) => {

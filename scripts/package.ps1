@@ -1,6 +1,11 @@
 ﻿# Windows PowerShell 5.1 / PowerShell 7
-[CmdletBinding()]
-param([switch]$PushOnly)
+[CmdletBinding(DefaultParameterSetName = 'Release')]
+param(
+    [Parameter(Mandatory, ParameterSetName = 'Push')]
+    [switch]$PushOnly,
+    [Parameter(Mandatory, ParameterSetName = 'Local')]
+    [switch]$LocalOnly
+)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -9,6 +14,8 @@ $expectedRemote = 'https://github.com/sonyfe25cp/ai_player.git'
 $sources = @(
     '.gitignore', 'Cargo.toml', 'Cargo.lock', 'LICENSE-sonora', 'VERSION', '打包.cmd',
     'README.md', 'CHANGELOG.md', 'docs/index.html', 'docs/roadmap.md', 'docs/quality.md',
+    'docs/authorized-sandbox.md', 'docs/continuity-benchmark.md', 'docs/game-adapters.md',
+    'docs/knowledge-api.md', 'docs/release-readiness.md', 'docs/timeline.md',
     'docs/commit-log.md', '.github/workflows/quality.yml', 'scripts/check-coverage.py', 'scripts/test_check_coverage.py',
     'scripts/package.ps1', 'scripts/install-voices.ps1', 'scripts/install-edge-voices.ps1',
     'scripts/install-sensevoice.ps1', 'scripts/install-speaker.ps1',
@@ -158,6 +165,25 @@ function Remove-StagedWowSkillKit([string]$bundle) {
     }
 }
 
+function Copy-ReleaseTools([string]$build, [string]$bundle) {
+    foreach ($name in @('wow.exe', 'xideng-arena.exe', 'recognition-server.exe')) {
+        $binary = Join-Path $build $name
+        if ((Get-Item -LiteralPath $binary).Length -eq 0) { throw "工具产物为空：$name" }
+        [IO.File]::Copy($binary, (Join-Path $bundle $name))
+    }
+    Copy-WowSkillKit $bundle
+
+    # The portable knowledge directory is resolved relative to recognition-server.exe.
+    $knowledge = [IO.Directory]::CreateDirectory((Join-Path $bundle 'knowledge')).FullName
+    [IO.File]::Copy((Join-Path $root 'data\examples\cloud-harbor.json'), (Join-Path $knowledge 'cloud-harbor.json'))
+
+    $arena = Join-Path $bundle 'xideng-arena.exe'
+    foreach ($scenario in @('capture-provenance', 'authorized-sandbox', 'long-session')) {
+        & $arena $scenario | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "离线竞技场校验失败：$scenario" }
+    }
+}
+
 function Build-Companion([string]$version, [string]$stage) {
     $compiler = Get-ResourceCompiler
     $numbers = $version.Replace('.', ',') + ',0,0'
@@ -204,11 +230,9 @@ END
             }
         }
     if ($LASTEXITCODE -ne 0 -or !$binary) { throw 'Release 编译失败，未生成新版本。' }
-    & cargo build --release --locked --target-dir $packageTarget --bin wow
+    & cargo build --release --locked --target-dir $packageTarget --bin wow --bin xideng-arena --bin recognition-server
     if ($LASTEXITCODE -ne 0) { throw '离线游戏工具编译失败。' }
-    $bundle = Join-Path $stage 'pi'
-    [IO.File]::Copy((Join-Path $packageTarget 'release\wow.exe'), (Join-Path $bundle 'wow.exe'))
-    Copy-WowSkillKit $bundle
+    Copy-ReleaseTools (Join-Path $packageTarget 'release') (Join-Path $stage 'pi')
     $staged = Join-Path $stage 'companion.exe'
     [IO.File]::Copy($binary, $staged)
     $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($staged)
@@ -227,12 +251,14 @@ Push-Location -LiteralPath $root
 try {
     [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
     if (!(Test-Path -LiteralPath '.git')) { throw '请在项目的 Git 工作目录中打包。' }
-    $remotes = @(Invoke-ProjectGit remote get-url --push --all origin)
-    if ($remotes.Count -ne 1 -or $remotes[0] -ne $expectedRemote) {
-        throw 'Git 远端地址不匹配，已停止以免误传源码。'
+    if (!$LocalOnly) {
+        $remotes = @(Invoke-ProjectGit remote get-url --push --all origin)
+        if ($remotes.Count -ne 1 -or $remotes[0] -ne $expectedRemote) {
+            throw 'Git 远端地址不匹配，已停止以免误传源码。'
+        }
+        $branch = Invoke-ProjectGit branch --show-current
+        if (!$branch) { throw '请先切换到要提交的 Git 分支。' }
     }
-    $branch = Invoke-ProjectGit branch --show-current
-    if (!$branch) { throw '请先切换到要提交的 Git 分支。' }
     $target = [IO.Directory]::CreateDirectory((Join-Path $root 'target')).FullName
     try {
         $lock = [IO.File]::Open((Join-Path $target 'package.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
@@ -247,18 +273,17 @@ try {
         if ($minor -gt 65535) { $major++; $minor = 0 }
         if ($major -gt 65535) { throw '版本已超过 Windows 版本号范围。' }
         $version = "$major.$minor"
-        $dist = [IO.Directory]::CreateDirectory((Join-Path $root 'dist')).FullName
+        $output = if ($LocalOnly) { "dist\local-$version" } else { 'dist' }
+        $dist = [IO.Directory]::CreateDirectory((Join-Path $root $output)).FullName
         $file = Join-Path $dist "溪灯-$version.exe"
         $runtime = Join-Path $dist "pi-$version"
         if ((Test-Path -LiteralPath $file) -or (Test-Path -LiteralPath $runtime)) {
             throw "溪灯 $version 的 EXE 或 Pi 目录已存在，请检查 VERSION，旧包不会被覆盖。"
         }
         $stage = [IO.Directory]::CreateDirectory((Join-Path $target ("pack-" + [guid]::NewGuid().ToString('N')))).FullName
-        Write-Host "[1/3] 构建并测试 Pi，编译并校验溪灯 $version"
+        Write-Host "构建并测试 Pi，编译并校验溪灯 $version"
         Build-PiRuntime $stage
         Build-Companion $version $stage
-        $versionFile = Join-Path $root 'VERSION'
-        [IO.File]::WriteAllText((Join-Path $stage 'VERSION'), "$version`n", [Text.Encoding]::ASCII)
         $stagedRuntime = Join-Path $stage 'pi'
         if ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($stagedRuntime)) -ne $stage -or
             [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($runtime)) -ne $dist) {
@@ -267,23 +292,28 @@ try {
         [IO.Directory]::Move($stagedRuntime, $runtime)
         try {
             [IO.File]::Move((Join-Path $stage 'companion.exe'), $file)
-            try {
-                Move-Item -LiteralPath (Join-Path $stage 'VERSION') -Destination $versionFile -Force
-            } catch {
-                [IO.File]::Move($file, (Join-Path $stage 'companion.exe'))
-                throw
+            if (!$LocalOnly) {
+                try {
+                    $versionFile = Join-Path $root 'VERSION'
+                    [IO.File]::WriteAllText((Join-Path $stage 'VERSION'), "$version`n", [Text.Encoding]::ASCII)
+                    Move-Item -LiteralPath (Join-Path $stage 'VERSION') -Destination $versionFile -Force
+                } catch {
+                    [IO.File]::Move($file, (Join-Path $stage 'companion.exe'))
+                    throw
+                }
             }
         } catch {
             [IO.Directory]::Move($runtime, $stagedRuntime)
             throw
         }
         Write-Host "已生成 $file 和 $runtime，分发时请保留两者。" -ForegroundColor Green
-        Write-Host "[2/3] 提交源码和版本号"
+        if ($LocalOnly) { return }
+        Write-Host "提交源码和版本号"
         $include = $sources | ForEach-Object { ":(top,glob)$_" }
         Invoke-ProjectGit add -A -- @include
         Invoke-ProjectGit commit --only -m "build: Xideng $version" -- @include
     }
-    Write-Host "[3/3] 推送源码到 GitHub · $branch"
+    Write-Host "推送源码到 GitHub · $branch"
     Send-ProjectCode
     Write-Host '完成。仅源码和构建所需文件已推送。' -ForegroundColor Green
 } catch {
@@ -294,8 +324,14 @@ try {
         $bundle = Join-Path $stage 'pi'
         if ([IO.Directory]::Exists($bundle)) {
             Remove-StagedWowSkillKit $bundle
-            foreach ($name in @('node.exe', 'worker.cjs', 'NOTICE.txt', 'LICENSE-node.txt', 'wow.exe')) {
+            foreach ($name in @('node.exe', 'worker.cjs', 'NOTICE.txt', 'LICENSE-node.txt', 'wow.exe',
+                    'xideng-arena.exe', 'recognition-server.exe')) {
                 [IO.File]::Delete((Join-Path $bundle $name))
+            }
+            $knowledge = Join-Path $bundle 'knowledge'
+            if ([IO.Directory]::Exists($knowledge)) {
+                [IO.File]::Delete((Join-Path $knowledge 'cloud-harbor.json'))
+                [IO.Directory]::Delete($knowledge)
             }
             [IO.Directory]::Delete($bundle)
         }

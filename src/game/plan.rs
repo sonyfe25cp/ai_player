@@ -104,6 +104,26 @@ impl Plan {
         matches!(self.current(), Stage::TurnIn)
     }
 
+    pub fn hunt_target(&self) -> Option<&str> {
+        if matches!(self.current(), Stage::Hunt) {
+            self.verifier.named_target.as_deref()
+        } else {
+            None
+        }
+    }
+
+    pub fn matches_hunt_target(&self, selected: &str) -> bool {
+        self.hunt_target().is_some() && !self.verifier.conflicts(selected)
+    }
+
+    pub fn related_hunt_targets(&self) -> &'static [&'static str] {
+        if self.hunt_target().is_some() {
+            self.verifier.related_hunt_targets()
+        } else {
+            &[]
+        }
+    }
+
     pub fn needs_destination(&self) -> bool {
         !self.seeking_flight_master()
             && matches!(self.current(), Stage::Flight { destination: None })
@@ -282,6 +302,7 @@ impl Plan {
         if self.awaiting_hand_in()
             || self.arrival_pending()
             || (matches!(self.current(), Stage::Hunt) && self.verifier.awaiting_total())
+            || (self.hunt_target().is_some() && self.verifier.waiting_for_empty_target_bar())
         {
             return actions;
         }
@@ -374,6 +395,15 @@ impl Plan {
                 Flight { .. } | FlightReady if self.no_fare => "按你的要求停在航线图，不购买航程。",
                 _ if self.awaiting_hand_in() => "已点完成，禁止重复交付。",
                 _ if self.verifier.boarded => "已点击航点，禁止重复操作。",
+                Attack | Cast { .. }
+                    if self.hunt_target().is_some()
+                        && self
+                            .observation()
+                            .and_then(|s| s.target.as_deref())
+                            .is_some_and(|name| self.verifier.conflicts(name)) =>
+                {
+                    "当前选中的目标与委托怪物名称不符，请重新选中目标。"
+                }
                 _ => "当前阶段或观察结果不允许该动作。",
             });
         }

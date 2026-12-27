@@ -83,6 +83,22 @@ fn label(text: &str) -> Option<String> {
     unique(rows.iter().filter_map(|row| name(row, false)))
 }
 
+pub(super) fn comparable_target(text: &str) -> Option<String> {
+    let candidate = label(text)?;
+    let normalized = candidate.replace('嘯', "啸").replace('禦', "御");
+    let suffix = ["憎世", "曾世", "增世", "僧世"]
+        .into_iter()
+        .find_map(|prefix| normalized.strip_prefix(prefix));
+    if let Some(suffix) = suffix
+        && let Some(known) = azeroth_companion::game::HATECREST
+            .iter()
+            .find(|name| name.strip_prefix("憎世") == Some(suffix))
+    {
+        return Some((*known).to_owned());
+    }
+    Some(candidate)
+}
+
 fn counter(row: &str) -> Option<Counter> {
     let (current, total) = ratio(row)?;
     let (before, after) = row.split_once('/')?;
@@ -240,6 +256,9 @@ pub(super) fn observe(
         seq,
         zone: label(&hud.minimap),
         target: label(&hud.target),
+        target_health_percent: None,
+        target_engaged: false,
+        player_in_combat: false,
         player_level,
         class: player_level.and_then(|_| class(player_text)),
         health_percent: None,

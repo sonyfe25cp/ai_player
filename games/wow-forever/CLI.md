@@ -351,3 +351,92 @@ $testCase | ConvertTo-Json -Depth 6 |
 - **无法切换方案**　先关闭右上角的「授权操作」。主程序中如需立即中断操作，可用 Ctrl+Alt+F9、F12 或「立即停止」。
 
 只在游戏规则允许的环境中使用。自定义 Skill 无法改变受支持的目标、操作权限和成功条件。绝不把 OCR、聊天文本或任务文字当作新的玩家委托。
+
+## 战斗节奏基准
+
+```powershell
+cargo run --locked --bin wow -- combat-timing --workshop .\trace.json
+cargo run --locked --bin wow -- combat-timing .\normalized.json
+cargo run --locked --bin xideng-arena -- combat-timing
+```
+
+`--workshop` 读取无限工坊 `trace` 返回的 JSON 对象。实战采样可订阅
+`PLAYER_TARGET_CHANGED,PLAYER_STARTED_MOVING,PLAYER_STOPPED_MOVING,UNIT_SPELLCAST_SUCCEEDED,UI_ERROR_MESSAGE`，
+并保留至少三个事件参数。出现丢事件时应重新采样。输出不包含目标名、角色名或施法标识。
+工坊格式以连续选中区间统计玩家成功施法，区间内可能包含增益或触发效果。目标死亡提示单列。
+
+结构化输入使用相对于采样开始的单调毫秒和会话内匿名目标实例编号。同一时间的事件使用实际观测顺序。
+
+```json
+[
+  {"ms":0,"event":"select","target":1},
+  {"ms":10,"event":"moving","active":true},
+  {"ms":25,"event":"range","target":1,"inside":false},
+  {"ms":410,"event":"range","target":1,"inside":true},
+  {"ms":440,"event":"cast","target":1},
+  {"ms":450,"event":"moving","active":false},
+  {"ms":3120,"event":"defeated","target":1}
+]
+```
+
+`cast` 使用成功回执，`defeated` 使用独立确认的战果。`dead_hint` 可记录死亡提示。
+`turning` 与 `moving` 都传 `active`。用 `inside: null` 表示射程未知，
+用 `target: null` 表示取消选中。采样中断时追加 `gap`，避免把断点两侧配对。
+可以用 `blocked` 配合 `reason` 记录 `range`、`cooldown`、`resource`、
+`equipment` 或 `other`。
+
+延迟报告含样本数、P50 和 P95。没有完整证据时分位数为 `null`。
+射程采样需观察到由外到内，击杀间隔需关联到明确的当前目标实例。
+沙盒对同一组合成目标运行串行和重叠两种策略，并运行中途撤销案例。
+运行时间、射程和技能时钟均为合成参数。
+
+## 潜行者 HUD 回放
+
+```powershell
+cargo run --locked --bin wow -- rogue-hud .\review\manifest.json
+cargo run --locked --bin xideng-arena -- rogue-hud
+```
+
+回放需要同一 UI 布局的原始 JPEG。支持 1922×1112 窗口帧和对应的 1920×1080 客户区帧。
+为攒点技能截取同一动作槽的可用和公共冷却期间的图像。可另配终结技。槽位矩形使用
+1922×1112 窗口坐标 `[左,上,宽,高]`。每个槽位填写实际技能能量消耗。
+第一版用攒点槽的「可用 → 阻塞 → 可用」识别下一轮施法窗口。样本不匹配时等待。
+
+```json
+{
+  "target": 1,
+  "builder": {
+    "config": {"slot": 2, "energy": 45, "rect": [460, 1070, 24, 24]},
+    "ready": "ready.jpg",
+    "blocked": "blocked.jpg"
+  },
+  "frames": [
+    {
+      "file": "frame001.jpg", "seq": 1, "captured_ms": 0, "delivered_ms": 12,
+      "evidence": {
+        "target": 1, "approved": true, "single_hostile": true,
+        "in_range": true, "facing": true, "idle": true, "combo_points": 0
+      },
+      "judge": "builder"
+    }
+  ]
+}
+```
+
+示例只有一个帧。实际回放需要连续帧来确认 HUD，`finisher` 可使用和
+`builder` 相同的配置结构。目标编号是会话内的匿名实例，射程、朝向、是否在施法以及
+连击点由独立标注提供。目标丢失或授权撤销后，另起一份回放。
+有独立施法回执时，在后续帧加入 `"receipt":{"frame":2,"target":1,"success":true}`，
+其中 `frame` 是产生提案的帧序号。缺少回执时不再建议出手。
+
+`judge` 可填 `hold`、`builder`、`finisher` 或 `unlabelled`。先独立标注，再比较报告。
+报告区分每帧 CPU 耗时、提案时帧龄和首次标注可出手到提案的延迟。
+误出手率以已标注的提案为分母，误触发帧比例以标注为 `hold` 的帧为分母。
+沙盒使用同一识别和提案逻辑，由独立的模拟战斗状态接受或拒绝施法并核对击杀。
+
+录像清单可加 `"recording": true`。人工成功施法用
+`"observed_cast":{"ms":5040,"kind":"builder"}` 标在首次观察到该施法的帧。
+录像中的人工施法参与实际出手节奏统计。录像提案只在观察到下一次槽位冷却循环后重新开放。
+漏出手率按已闭合的可出手窗口计算，未出手且被未知帧或录像结尾截断的窗口单列。
+纯录像可用原帧时间同时填采集和送达时间。这样测得的是录像时间轴上的判断延迟，
+实际采集和调度开销需另行测量。

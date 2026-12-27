@@ -59,6 +59,10 @@ impl Survey {
         }
     }
 
+    pub fn reset(&mut self) {
+        *self = Self::new(self.subject.clone());
+    }
+
     #[cfg(test)]
     pub fn submit_reading(&mut self, frame: &QuestionFrame, hit: FlightMaster) {
         let (tx, result) = mpsc::sync_channel(1);

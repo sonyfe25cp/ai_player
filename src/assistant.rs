@@ -184,6 +184,7 @@ impl Usage {
 
 enum Delivery<'a> {
     Once,
+    Pilot,
     Timed {
         usage: &'a Usage,
         automatic: bool,
@@ -575,27 +576,6 @@ pub(crate) fn ask_frames_metered(
     )
 }
 
-fn complete<'a>(
-    settings: &Settings,
-    instructions: &str,
-    history: &[Turn],
-    text: String,
-    images: impl IntoIterator<Item = &'a [u8]>,
-    allow_remote_http: bool,
-) -> Result<String> {
-    // Game actions and timed observations must never be replayed after a
-    // cancellation or a change in the scene.
-    send_completion(
-        settings,
-        instructions,
-        history,
-        text,
-        images,
-        allow_remote_http,
-        Delivery::Once,
-    )
-}
-
 fn complete_with_retries<'a>(
     settings: &Settings,
     instructions: &str,
@@ -651,12 +631,23 @@ fn send_completion<'a>(
     } else {
         json!({"model":model,"stream":false})
     };
+    let pilot = matches!(delivery, Delivery::Pilot);
+    let qwen_flash = !responses
+        && pilot
+        && model
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name == "qwen3.8-flash" || name.starts_with("qwen3.8-flash-"));
+    if qwen_flash {
+        options["enable_thinking"] = json!(false);
+        options["response_format"] = json!({"type": "json_object"});
+    }
     let round = if let Delivery::Agent { plan, calls, .. } = &delivery {
         pi_transport::prepare(responses, plan, calls)?
     } else {
         pi_transport::Round::default()
     };
-    let limit = if delivery.automatic() && !reasoning_model(model) {
+    let limit = if qwen_flash || (delivery.automatic() && !reasoning_model(model)) {
         Some(256)
     } else {
         delivery.dialogue().map(crate::pi::Dialogue::max_tokens)
@@ -685,6 +676,9 @@ fn send_completion<'a>(
         .post(url)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(body);
+    if pilot {
+        request = request.timeout(Duration::from_secs(16));
+    }
     if responses {
         request = request.header(reqwest::header::ACCEPT, "text/event-stream");
     }

@@ -61,11 +61,19 @@ pub(super) struct Pilot {
     history: Vec<String>,
     requests: usize,
     stale: u8,
+    rejected: u8,
+    rejected_reason: Option<&'static str>,
+    retry_after: Option<Instant>,
     unchanged: u8,
+    previous_target_health: Option<u8>,
+    last_combat_key: Option<(String, Instant)>,
+    last_combat_select: Option<Instant>,
+    opening_target: Option<String>,
     last: Option<Arc<VideoFrame>>,
     started: Instant,
     sample_after: Instant,
     last_sample: Option<Instant>,
+    hunt_target_probe: bool,
     stage_start: Instant,
     stage_requests: usize,
     recovery: &'static str,
@@ -87,6 +95,19 @@ impl Model {
             Action::Flight { x, y, .. } => (25..=900).contains(x) && (65..=915).contains(y),
             _ => true,
         }
+    }
+
+    fn configured_cast(&self, spell: &str) -> Option<Action> {
+        self.spells.split(['，', ',', '\n']).find_map(|entry| {
+            let (key, name) = entry.split_once('=')?;
+            if name.trim() != spell {
+                return None;
+            }
+            let action = Action::Cast {
+                slot: key.trim().parse().ok()?,
+            };
+            self.allows(&action).then_some(action)
+        })
     }
 }
 
@@ -133,11 +154,19 @@ impl Pilot {
             history: vec![],
             requests: 0,
             stale: 0,
+            rejected: 0,
+            rejected_reason: None,
+            retry_after: None,
             unchanged: 0,
+            previous_target_health: None,
+            last_combat_key: None,
+            last_combat_select: None,
+            opening_target: None,
             last: None,
             started: Instant::now(),
             sample_after: Instant::now(),
             last_sample: None,
+            hunt_target_probe: false,
             stage_start: Instant::now(),
             stage_requests: 0,
             recovery: "",
@@ -217,6 +246,15 @@ impl Pilot {
         self.approach_note = Some("地标模糊、重复或画面延迟，未按键。请换角度或用短步微调。");
     }
 
+    pub fn refresh_view(&mut self, after: Instant) {
+        self.pending = None;
+        self.survey = Survey::default();
+        self.sample_after = after;
+        self.stale = 0;
+        self.unchanged = 0;
+        self.last = None;
+    }
+
     /// Local terminal evidence takes precedence over a slow proposal or
     /// a pending pointer path. No new model request is needed for a receipt.
     pub fn terminal(&mut self) -> Option<Decision> {
@@ -257,9 +295,41 @@ impl Pilot {
             !matches!(action, Action::Approach { .. }) || self.approach_note.is_none(),
             "当前地标无法跟踪，请先调整位置或方向"
         );
+        if self.plan.hunt_target().is_some() {
+            let sample = self.fresh_sample();
+            let selected = sample.and_then(|o| o.target.as_deref());
+            let selected_ok = selected.is_some_and(|name| self.plan.matches_hunt_target(name));
+            if matches!(action, Action::Target | Action::Point { .. })
+                && selected_ok
+                && sample.is_some_and(|o| o.target_health_percent != Some(0))
+            {
+                return Err(pilot::RejectedProposal("同族活怪已选中，请靠近或攻击").into());
+            }
+            if matches!(action, Action::Attack | Action::Cast { .. }) {
+                ensure!(
+                    selected_ok,
+                    pilot::RejectedProposal("尚未核实选中指定怪物，请重新选怪")
+                );
+            }
+            if matches!(action, Action::Approach { .. })
+                || matches!(action, Action::Move { key, .. } if key == "W")
+            {
+                ensure!(
+                    selected.is_none_or(|name| self.plan.matches_hunt_target(name)),
+                    pilot::RejectedProposal("目标框显示的是其他怪物，请重新选怪")
+                );
+            }
+        }
         self.plan
             .validate(action)
             .map_err(|why| anyhow::anyhow!(why))
+    }
+
+    fn fresh_sample(&self) -> Option<&Observation> {
+        self.plan.observation().filter(|_| {
+            self.last_sample
+                .is_some_and(|t| t > self.sample_after && t.elapsed() <= Duration::from_secs(2))
+        })
     }
 
     pub fn briefing(&self) -> String {
@@ -309,9 +379,17 @@ impl Pilot {
         self.stage_requests = self.requests;
         self.sample_after = self.stage_start;
         self.last_sample = None;
+        self.hunt_target_probe = false;
         self.recovery = "";
         self.approach_note = None;
         self.unchanged = 0;
+        self.previous_target_health = None;
+        self.last_combat_key = None;
+        self.last_combat_select = None;
+        self.opening_target = None;
+        self.rejected = 0;
+        self.rejected_reason = None;
+        self.retry_after = None;
         self.last = None;
         true
     }
@@ -323,19 +401,48 @@ impl Pilot {
         } else {
             Some(model.class.as_str())
         };
+        let sample = self.fresh_sample();
+        let selected = sample.and_then(|o| o.target.as_deref());
+        let named = self.plan.hunt_target();
+        let target_verified = selected.is_some_and(|name| self.plan.matches_hunt_target(name));
+        let keep_target =
+            target_verified && sample.is_some_and(|o| o.target_health_percent != Some(0));
+        let needs_opening_move = keep_target
+            && self.last_combat_key.is_none()
+            && sample.is_some_and(|o| !o.target_engaged)
+            && self.plan.result().is_none_or(|r| !r.retryable);
+        let wrong_target = named.is_some() && selected.is_some() && !target_verified;
         let mut allowed = self.plan.allowed_actions();
+        let pursuing = target_verified
+            && self
+                .last_combat_key
+                .as_ref()
+                .is_some_and(|(last, _)| selected == Some(last.as_str()))
+            && sample.is_some_and(|o| {
+                matches!(o.target_health_percent, Some(1..=30))
+                    && !matches!(
+                        o.error.as_deref(),
+                        Some("法力值不足" | "能量不足" | "怒气不足" | "技能还没有准备好")
+                    )
+            })
+            && allowed.contains(&"move");
+        let hunt_needs_search = self.hunt_target_probe
+            && self.plan.hunt_target().is_some()
+            && sample.is_some_and(|o| o.target.is_none())
+            && allowed.contains(&"move");
         allowed.retain(|name| match *name {
-            "approach" => self.approach_note.is_none(),
+            "approach" => self.approach_note.is_none() && !wrong_target,
             "npc" if self.checking_master() => self.survey.current().is_some(),
             "map" => model.map,
             "journal" => model.journal,
             "interact" => model.interact && !self.checking_master(),
+            "attack" | "cast" if named.is_some() && !target_verified => false,
             "cast" => !model.slots.is_empty(),
+            "target" | "point" if keep_target => false,
+            "wait" if needs_opening_move => false,
+            "target" | "wait" if hunt_needs_search => false,
+            "target" | "wait" if pursuing => false,
             _ => true,
-        });
-        let sample = self.plan.observation().filter(|_| {
-            self.last_sample
-                .is_some_and(|t| t > self.sample_after && t.elapsed() <= Duration::from_secs(2))
         });
         let mut state = serde_json::json!({
             "skill": self.skill(),
@@ -343,6 +450,7 @@ impl Pilot {
             "observation": sample,
             "result": self.plan.result(),
             "上次受阻后的核对建议":self.recovery,
+            "上一条模型动作被拒绝的原因": self.rejected_reason,
             "当前阶段与操作顺序": self.plan.guidance_with(class,&model.skills),
             "当前进度摘要（仅作参考，以最新画面为准）": self.progress,
             "前一次已结束的任务（仅供指代消解，不要继续执行）": self.previous,
@@ -357,6 +465,26 @@ impl Pilot {
         });
         if self.checking_master() {
             state["飞行管理员定位"] = self.master_hint();
+        }
+        if let Some(name) = named {
+            state["本机解析的本阶段怪物全名"] = name.into();
+            if !self.plan.related_hunt_targets().is_empty() {
+                state["本阶段可作为同族目标的已知敌对 NPC"] =
+                    serde_json::json!(self.plan.related_hunt_targets());
+                state["同族战斗要求"] = "优先找原目标。原目标不在时，名单内同族敌对活怪也可以击杀。当前选中的同族敌怪正在近身交战时，优先还击并核对实际击杀名。".into();
+            }
+            if pursuing {
+                state["残血目标追击"] = "保持已选中的目标。若它转身远离或出现超距、朝向提示，立即看当前画面：偏左用 A、偏右用 D 短转向，正前方有安全地面时用 W 短步追近。避开水面、悬崖和额外怪群。进入射程继续施放已配置技能，不要原地等目标逃掉，也不要换怪。".into();
+            }
+            if wrong_target {
+                state["找怪建议"] = "当前目标框全名与委托不符。不要朝当前目标前进、攻击或施法。改用 Tab 切换，或用 point 选中画面中可确认的同名活怪。必要时先转向检查周围。".into();
+            } else if hunt_needs_search {
+                state["找怪建议"] = "选怪后新画面仍没有读到目标框。若画面有同名活怪，可点选；否则先沿安全方向小幅转向或短步移动扩大视野。区域不明时，先核对地图或任务日志，关上面板再移动。".into();
+            } else if keep_target {
+                state["找怪建议"] = "当前目标框已经选中委托怪物或允许的同族敌怪。保留选中。若不在射程，按画面先转向对准并接近；已可攻击就使用技能。".into();
+            } else if sample.is_none_or(|s| s.target.is_none()) {
+                state["找怪建议"] = "当前没有读到目标框。结合画面、所在区域和同名任务核对。场景暂时只有尸体或没有活怪时，在附近安全区域搜索。".into();
+            }
         }
         if let Some(note) = self.approach_note {
             state["本机移动反馈"] = note.into();
@@ -377,18 +505,67 @@ impl Pilot {
         if self.arrival_pending() {
             return "已停下，等待再次核对目的地".into();
         }
+        if self.rejected > 0 {
+            return format!(
+                "{} · {}，正在用新画面重新判断",
+                self.plan.label(),
+                self.rejected_reason.unwrap_or("模型动作无效")
+            );
+        }
         let last = self
             .history
             .last()
             .map(String::as_str)
             .unwrap_or("观察游戏画面");
         let progress: String = self.progress.chars().take(72).collect();
+        if let Some(name) = self
+            .fresh_sample()
+            .and_then(|o| o.target.as_deref())
+            .filter(|name| self.plan.matches_hunt_target(name))
+        {
+            return format!(
+                "{} · 已选中「{name}」 · {last}  {progress}",
+                self.plan.label()
+            );
+        }
         format!("{} · {last}  {progress}", self.plan.label())
     }
 
     /// Record a step only once the OS accepted it, including the final click
     /// for a multi-frame pointer path. Never remember a proposed but stale step.
     pub fn record(&mut self, decision: Decision) {
+        if matches!(decision.action, Action::Attack | Action::Cast { .. }) {
+            if let Some(sample) = self
+                .fresh_sample()
+                .filter(|sample| !sample.player_in_combat)
+            {
+                self.opening_target = sample.target.clone();
+            }
+            self.last_combat_key = self
+                .fresh_sample()
+                .and_then(|seen| Some((seen.target.clone()?, Instant::now())));
+        }
+        if (matches!(
+            decision.action,
+            Action::Move { .. } | Action::Approach { .. }
+        ) && self.plan.result().is_some_and(|result| result.retryable)
+            && !self.incoming_combat())
+            || matches!(decision.action, Action::Target | Action::Point { .. })
+        {
+            self.opening_target = None;
+        }
+        if matches!(decision.action, Action::Target)
+            && self
+                .fresh_sample()
+                .is_some_and(|sample| sample.player_in_combat)
+        {
+            self.last_combat_select = Some(Instant::now());
+        }
+        match decision.action {
+            Action::Target => self.hunt_target_probe = true,
+            Action::Wait => {}
+            _ => self.hunt_target_probe = false,
+        }
         if !matches!(
             decision.action,
             Action::Wait | Action::Airborne | Action::FlightReady
@@ -436,6 +613,84 @@ impl Pilot {
         self.history.push(label);
     }
 
+    fn reject_proposal(&mut self, reason: &'static str) -> Option<Decision> {
+        self.pending = None;
+        self.rejected += 1;
+        self.rejected_reason = Some(reason);
+        self.retry_after = Some(Instant::now());
+        (self.rejected >= 3).then(|| Decision {
+            action: Action::Stop {
+                reason: format!("{reason}，连续三次未拿到可执行动作。"),
+            },
+            progress: String::new(),
+        })
+    }
+
+    pub fn incoming_combat(&self) -> bool {
+        !self.plan.related_hunt_targets().is_empty()
+            && self
+                .fresh_sample()
+                .is_some_and(|o| o.player_in_combat && o.dead != Some(true))
+    }
+
+    fn defend_current_target(&self, model: &Model) -> Option<Decision> {
+        let sample = self.fresh_sample()?;
+        if !self.incoming_combat() || sample.dialog.is_some() || sample.error.is_some() {
+            return None;
+        }
+        let selected = sample
+            .target
+            .as_deref()
+            .filter(|name| self.plan.matches_hunt_target(name));
+        let Some(name) =
+            selected.filter(|_| sample.target_engaged && sample.target_health_percent != Some(0))
+        else {
+            if sample.target_health_percent == Some(0)
+                || self
+                    .last_combat_select
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+            {
+                return None;
+            }
+            self.validate(&Action::Target).ok()?;
+            return Some(Decision {
+                action: Action::Target,
+                progress: "角色已被攻击，正在选中近身敌怪".into(),
+            });
+        };
+        if self.last_combat_key.as_ref().is_some_and(|(previous, at)| {
+            previous == name && at.elapsed() < Duration::from_millis(1300)
+        }) {
+            return None;
+        }
+        let action = model.configured_cast("邪恶攻击").unwrap_or(Action::Attack);
+        self.validate(&action).ok()?;
+        Some(Decision {
+            action,
+            progress: format!("正还击近身敌怪「{name}」"),
+        })
+    }
+
+    fn open_on_selected_target(&self, model: &Model) -> Option<Decision> {
+        let sample = self.fresh_sample()?;
+        let name = sample.target.as_deref()?;
+        if self.plan.related_hunt_targets().is_empty()
+            || sample.player_in_combat
+            || sample.dialog.is_some()
+            || sample.error.is_some()
+            || !matches!(sample.target_health_percent, Some(1..=100))
+            || self.opening_target.as_deref() == Some(name)
+        {
+            return None;
+        }
+        let action = model.configured_cast("投掷").unwrap_or(Action::Attack);
+        self.validate(&action).ok()?;
+        Some(Decision {
+            action,
+            progress: format!("向已选中的活怪「{name}」发起攻击"),
+        })
+    }
+
     pub fn propose(
         &mut self,
         model: &Model,
@@ -451,6 +706,13 @@ impl Pilot {
         // Wait for local evidence without requesting another action.
         if self.plan.awaiting_hand_in() || self.arrival_pending() {
             return Ok(None);
+        }
+        if let Some(decision) = self
+            .defend_current_target(model)
+            .or_else(|| self.open_on_selected_target(model))
+        {
+            self.pending = None;
+            return Ok(Some(decision));
         }
         // Never advance a queued turn while waiting for the independent
         // capture that settles the newly detected title.
@@ -470,10 +732,14 @@ impl Pilot {
         }
         if let Some(task) = &self.pending {
             let decision = match task.rx.try_recv() {
-                Ok(result) => result?,
+                Ok(Ok(decision)) => decision,
+                Ok(Err(error)) => match error.downcast::<pilot::RejectedProposal>() {
+                    Ok(rejected) => return Ok(self.reject_proposal(rejected.0)),
+                    Err(error) => return Err(error),
+                },
                 Err(mpsc::TryRecvError::Empty) => {
                     ensure!(
-                        task.frame.time.elapsed() < Duration::from_secs(12),
+                        task.frame.time.elapsed() < Duration::from_secs(22),
                         "看图决策超时"
                     );
                     return Ok(None);
@@ -491,8 +757,16 @@ impl Pilot {
                 | Action::Approach { x, y } => Some((*x, *y)),
                 _ => None,
             };
+            let max_age = if matches!(
+                decision.action,
+                Action::Approach { .. } | Action::Move { .. }
+            ) {
+                Duration::from_secs(18)
+            } else {
+                Duration::from_secs(10)
+            };
             if task.size != size
-                || task.frame.time.elapsed() > Duration::from_secs(10)
+                || task.frame.time.elapsed() > max_age
                 // A moving landscape is expected in flight. Airborne can
                 // only schedule another observation, never issue input.
                 || (!matches!(decision.action, Action::Airborne)
@@ -507,23 +781,40 @@ impl Pilot {
                 model.allows(&decision.action),
                 "模型动作超出了已配置按键、技能槽或场景范围"
             );
-            if let Err(reason) = self.plan.validate(&decision.action) {
+            if let Err(reason) = self.validate(&decision.action) {
+                if let Some(rejected) = reason.downcast_ref::<pilot::RejectedProposal>() {
+                    return Ok(self.reject_proposal(rejected.0));
+                }
                 return Ok(Some(Decision {
                     progress: self.progress.clone(),
                     action: Action::Stop {
-                        reason: reason.into(),
+                        reason: reason.to_string(),
                     },
                 }));
             }
+            self.rejected = 0;
+            self.rejected_reason = None;
             self.stale = 0;
             if !matches!(
                 decision.action,
                 Action::Done { .. } | Action::Airborne | Action::FlightReady
             ) {
-                if self
-                    .last
-                    .as_ref()
-                    .is_some_and(|last| difference(&last.preview, &frame.preview, None) < 3)
+                let target_health = self
+                    .plan
+                    .observation()
+                    .and_then(|o| o.target_health_percent);
+                let hp_changed = matches!(
+                    decision.action,
+                    Action::Attack | Action::Cast { .. } | Action::Wait
+                ) && target_health
+                    .zip(self.previous_target_health)
+                    .is_some_and(|(now, previous)| now.abs_diff(previous) >= 2);
+                self.previous_target_health = target_health;
+                if !hp_changed
+                    && self
+                        .last
+                        .as_ref()
+                        .is_some_and(|last| difference(&last.preview, &frame.preview, None) < 3)
                 {
                     self.unchanged += 1;
                     ensure!(
@@ -536,6 +827,16 @@ impl Pilot {
                 self.last = Some(frame.clone());
             }
             return Ok(Some(decision));
+        }
+        if self.retry_after.is_some_and(|time| frame.time <= time) {
+            return Ok(None);
+        }
+        self.retry_after = None;
+        if self.plan.hunt_target().is_some()
+            && self.fresh_sample().is_none()
+            && self.sample_after.elapsed() < Duration::from_secs(3)
+        {
+            return Ok(None);
         }
         // Give the first OCR sample a chance to establish a baseline.
         // Avoid waiting indefinitely on layouts where OCR is unavailable.
@@ -670,6 +971,29 @@ target: turn-in-quest
     }
 
     #[test]
+    fn a_manual_view_change_discards_the_pending_reply_without_resetting_the_goal() {
+        let mut ai = Pilot::new("移动到湖畔镇".into(), String::new());
+        let tx = simulated(&mut ai, &frame(0));
+        let cancelled = ai.pending.as_ref().unwrap().cancelled.clone();
+        let deadline = ai.deadline();
+        let after = Instant::now();
+
+        ai.refresh_view(after);
+
+        assert!(cancelled.load(Ordering::Acquire) && !ai.waiting_for_model());
+        assert!(
+            tx.send(Ok(Decision {
+                action: Action::Jump,
+                progress: String::new()
+            }))
+            .is_err()
+        );
+        assert_eq!(ai.goal, "移动到湖畔镇");
+        assert_eq!(ai.deadline(), deadline);
+        assert_eq!(ai.sample_after, after);
+    }
+
+    #[test]
     fn navigation_cancels_a_pending_move_on_first_zone_reading_and_waits_locally() {
         for confirmed in [true, false] {
             let mut ai = Pilot::new("移动到湖畔镇".into(), String::new());
@@ -770,6 +1094,210 @@ target: turn-in-quest
         assert!(ai.briefing().contains("湖畔镇"));
         assert!(ai.goal.contains("去坐飞机，再去交任务"));
         assert!(ai.destination_reply("暴风城").is_none());
+    }
+
+    #[test]
+    fn confirmed_live_target_starts_with_configured_throw_without_a_model() {
+        let mut ai = Pilot::new("杀掉憎世战士".into(), String::new());
+        let sample = |seq| Observation {
+            seq,
+            target: Some("憎世尖啸者".into()),
+            target_health_percent: Some(100),
+            ..Default::default()
+        };
+        let at = ai.sample_after + Duration::from_millis(1);
+        ai.observe(at, sample(1));
+        let mut model = model();
+        model.slots = "234".into();
+        model.spells = "2=邪恶攻击，4=投掷".into();
+        let decision = ai.open_on_selected_target(&model).unwrap();
+        assert_eq!(decision.action, Action::Cast { slot: 4 });
+        ai.record(decision);
+        ai.observe(
+            ai.sample_after.max(at) + Duration::from_millis(1),
+            sample(2),
+        );
+        assert!(ai.open_on_selected_target(&model).is_none());
+    }
+
+    #[test]
+    fn a_confirmed_living_relative_is_kept_instead_of_reselecting() {
+        let mut ai = Pilot::new("杀掉憎世战士".into(), String::new());
+        ai.observe(
+            ai.sample_after + Duration::from_millis(1),
+            Observation {
+                seq: 1,
+                target: Some("憎世尖啸者".into()),
+                target_health_percent: Some(100),
+                ..Default::default()
+            },
+        );
+        let state: serde_json::Value = serde_json::from_str(&ai.state(&model())).unwrap();
+        let allowed = state["allowed_actions"].as_array().unwrap();
+        assert!(!allowed.contains(&"target".into()) && !allowed.contains(&"point".into()));
+        assert!(allowed.contains(&"approach".into()) && allowed.contains(&"attack".into()));
+        assert!(ai.validate(&Action::Target).is_err());
+    }
+
+    #[test]
+    fn an_injured_selected_opponent_remains_the_pursuit_target_after_range_error() {
+        let mut ai = Pilot::new("杀掉憎世战士".into(), String::new());
+        let sample = |seq, hp, error: Option<&str>| Observation {
+            seq,
+            target: Some("憎世御浪者".into()),
+            target_health_percent: Some(hp),
+            error: error.map(str::to_owned),
+            ..Default::default()
+        };
+        let at = ai.sample_after + Duration::from_millis(1);
+        ai.observe(at, sample(1, 32, None));
+        ai.record(Decision {
+            action: Action::Attack,
+            progress: String::new(),
+        });
+        ai.observe(
+            ai.sample_after.max(at) + Duration::from_millis(1),
+            sample(2, 22, Some("距离太远")),
+        );
+        let state: serde_json::Value = serde_json::from_str(&ai.state(&model())).unwrap();
+        assert_eq!(
+            state["allowed_actions"],
+            serde_json::json!(["stop", "move"])
+        );
+        assert!(state["残血目标追击"].as_str().unwrap().contains("短步追近"));
+    }
+
+    #[test]
+    fn a_live_fighting_relative_gets_the_configured_attack_without_waiting_for_a_model() {
+        let mut ai = Pilot::new("杀掉憎世战士".into(), String::new());
+        let at = ai.sample_after + Duration::from_millis(1);
+        let seen = |seq, target: &str, hp| Observation {
+            seq,
+            target: Some(target.into()),
+            target_engaged: true,
+            player_in_combat: true,
+            target_health_percent: Some(hp),
+            health_percent: Some(80),
+            ..Default::default()
+        };
+        ai.observe(at, seen(1, "憎世御浪者", 100));
+        let mut configured = model();
+        configured.spells = "2=邪恶攻击".into();
+        let decision = ai.defend_current_target(&configured).unwrap();
+        assert_eq!(decision.action, Action::Cast { slot: 2 });
+        ai.record(decision);
+        ai.observe(at + Duration::from_millis(1), seen(2, "憎世御浪者", 100));
+        assert!(ai.defend_current_target(&model()).is_none());
+        ai.observe(at + Duration::from_millis(2), seen(3, "其他怪物", 75));
+        assert!(matches!(
+            ai.defend_current_target(&model()).unwrap().action,
+            Action::Target
+        ));
+    }
+
+    #[test]
+    fn a_failed_target_key_leads_to_a_local_search_or_panel_check() {
+        let mut ai = Pilot::new("杀掉憎世战士".into(), String::new());
+        let model = model();
+        let read_state =
+            |ai: &Pilot| serde_json::from_str::<serde_json::Value>(&ai.state(&model)).unwrap();
+        ai.record(Decision {
+            action: Action::Target,
+            progress: String::new(),
+        });
+        let first = ai.sample_after + Duration::from_millis(1);
+        ai.observe(
+            first,
+            Observation {
+                seq: 1,
+                ..Default::default()
+            },
+        );
+        let state = read_state(&ai);
+        let allowed = state["allowed_actions"].as_array().unwrap();
+        assert!(allowed.contains(&"move".into()));
+        assert!(!allowed.contains(&"wait".into()) && !allowed.contains(&"target".into()));
+        assert!(state["找怪建议"].as_str().unwrap().contains("任务日志"));
+
+        ai.record(Decision {
+            action: Action::Move {
+                key: "D".into(),
+                ms: 200,
+            },
+            progress: String::new(),
+        });
+        let next = ai.sample_after.max(first) + Duration::from_millis(1);
+        ai.observe(
+            next,
+            Observation {
+                seq: 2,
+                ..Default::default()
+            },
+        );
+        assert!(
+            read_state(&ai)["allowed_actions"]
+                .as_array()
+                .unwrap()
+                .contains(&"target".into())
+        );
+    }
+
+    #[test]
+    fn spoken_hunt_exposes_attack_for_the_corrected_selected_target() {
+        for goal in ["杀掉长牙奔跑者。", "杀掉长鸭奔跑疹。"] {
+            let mut ai = Pilot::new(goal.into(), String::new());
+            let model = model();
+            let state =
+                |ai: &Pilot| serde_json::from_str::<serde_json::Value>(&ai.state(&model)).unwrap();
+            let selected = |seq, name: &str| Observation {
+                seq,
+                target: Some(name.into()),
+                ..Default::default()
+            };
+            ai.observe(Instant::now(), selected(1, "长牙嚎叫者"));
+            assert_eq!(state(&ai)["skill"], "hunt-monster");
+            assert_eq!(state(&ai)["本机解析的本阶段怪物全名"], "长牙奔跑者");
+            assert!(
+                !state(&ai)["allowed_actions"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&"attack".into())
+            );
+            assert!(ai.validate(&Action::Attack).is_err());
+            assert!(ai.validate(&Action::Cast { slot: 2 }).is_err());
+
+            ai.observe(Instant::now(), selected(2, "长牙奔跑者"));
+            assert!(
+                state(&ai)["allowed_actions"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&"attack".into())
+            );
+            let view = frame(20);
+            simulated(&mut ai, &view)
+                .send(Ok(Decision {
+                    action: Action::Attack,
+                    progress: String::new(),
+                }))
+                .unwrap();
+            let decision = ai
+                .propose(&model, 0, &view, SIZE, &Default::default())
+                .unwrap()
+                .unwrap();
+            assert_eq!(decision.action, Action::Attack);
+            ai.validate(&decision.action).unwrap();
+            ai.record(decision);
+            assert!(ai.terminal().is_none());
+            ai.observe(
+                Instant::now(),
+                Observation {
+                    seq: 3,
+                    kill: Some("长牙奔跑者".into()),
+                    ..Default::default()
+                },
+            );
+            assert!(matches!(ai.terminal().unwrap().action, Action::Done { .. }));
+        }
     }
 
     #[test]

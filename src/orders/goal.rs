@@ -297,7 +297,7 @@ fn objective(body: &str) -> Option<Stage> {
     let target = strip(action, NEARBY);
     if starts(
         target,
-        "杀怪 打怪 刷怪 清怪 找怪打 击杀 击败 杀死 打死 消灭",
+        "杀怪 打怪 刷怪 清怪 找怪打 击杀 击败 杀死 杀掉 打死 打掉 消灭",
     ) || (starts(target, "杀 打 清 刷")
         && !starts(target, "打开 打听 打字")
         && contains(target, "怪 敌人 野兽 只"))

@@ -1,6 +1,5 @@
 //! Paired player bars in the 1922 × 1112 mage layout, including window chrome.
 use azeroth_companion::realtime::VideoFrame;
-use image::RgbaImage;
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
@@ -8,67 +7,9 @@ use std::{
 
 const WINDOW: Duration = Duration::from_secs(2);
 
-#[derive(Clone, Copy, PartialEq)]
-enum Pixel {
-    Health,
-    Mana,
-    Empty,
-    Other,
-}
-
-fn classify([r, g, b, _]: [u8; 4]) -> Pixel {
-    if g >= 105 && g.saturating_sub(r) >= 35 && g.saturating_sub(b) >= 60 {
-        Pixel::Health
-    } else if b >= 115 && b.saturating_sub(g) >= 35 && b.saturating_sub(r) >= 65 {
-        Pixel::Mana
-    } else if (10..=78).contains(&r) && g <= 60 && b <= 45 && r + 4 >= g && g + 5 >= b {
-        Pixel::Empty
-    } else {
-        Pixel::Other
-    }
-}
-
-pub(super) fn read(image: &RgbaImage) -> Option<[u8; 2]> {
-    let (w, h) = image.dimensions();
-    if w < 800 || (w as f32 / h as f32 - 1922.0 / 1112.0).abs() > 0.035 {
-        return None;
-    }
-    let x = |n: u32| (w * n + 961) / 1922;
-    let y = |n: u32| (h * n + 556) / 1112;
-    let columns = x(518) + 1..x(638) - 1;
-    let width = columns.len();
-    let pixel = |x, y| classify(image.get_pixel(x, y).0);
-    // A continuous patch spanning both rows is not a pair of bars.
-    if columns
-        .clone()
-        .filter(|&x| matches!(pixel(x, y(821)), Pixel::Health | Pixel::Mana))
-        .count()
-        > width / 8
-    {
-        return None;
-    }
-    let bar = |color, rows: std::ops::Range<u32>| {
-        let (mut filled, mut empty) = (0, 0);
-        for x in columns.clone() {
-            let count = |kind| rows.clone().filter(|&y| pixel(x, y) == kind).count();
-            if count(color) * 3 >= rows.len() * 2 {
-                if empty > 0 {
-                    return None;
-                } // fill must be contiguous and left-aligned
-                filled += 1;
-            } else if count(Pixel::Empty) * 3 >= rows.len() * 2 {
-                empty += 1;
-            }
-        }
-        // A completely empty or covered bar cannot establish the player's identity.
-        (filled >= 3 && width - filled - empty <= width / 12)
-            .then_some((100 * filled / width) as u8)
-    };
-    Some([
-        bar(Pixel::Health, y(809)..y(818))?,
-        bar(Pixel::Mana, y(825)..y(831))?,
-    ])
-}
+pub(super) use azeroth_companion::game::hud::{
+    native_player_health, player_in_combat, read, target_engaged, target_health,
+};
 
 #[derive(Default)]
 pub(super) struct Vitals {
@@ -167,7 +108,7 @@ impl Vitals {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::{Rgba, imageops};
+    use image::{Rgba, RgbaImage, imageops};
 
     fn sample(hp: u32, mp: u32) -> RgbaImage {
         let mut image = RgbaImage::new(1922, 1112);

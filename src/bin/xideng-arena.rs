@@ -3,8 +3,18 @@ fn main() -> anyhow::Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args == ["--help"] {
         println!(
-            "xideng-arena [capture-provenance|authorized-sandbox|long-session|sandbox-session [apply|no-change|reject]]\nRuns deterministic synthetic scenarios. No game inputs or models.\nsandbox-session commands: approve blue|green TTL, observe, propose blue|green, submit, verify, tick MS, cancel, status, quit."
+            "xideng-arena [capture-provenance|authorized-sandbox|combat-timing|rogue-hud|long-session|sandbox-session [apply|no-change|reject]]\nRuns deterministic synthetic scenarios. No game inputs or models.\nsandbox-session commands: approve blue|green TTL, observe, propose blue|green, submit, verify, tick MS, cancel, status, quit."
         );
+        return Ok(());
+    }
+    if args == ["combat-timing"] {
+        let report = azeroth_companion::game::combat_timing::arena::compare()?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    if args == ["rogue-hud"] {
+        let report = azeroth_companion::game::rogue_hud::arena::run()?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
     if args.first().is_some_and(|name| name == "sandbox-session") {

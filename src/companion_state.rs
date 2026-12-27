@@ -203,7 +203,21 @@ impl CompanionState {
         {
             self.player.candidate = None;
         }
-        if let Some(reading) = player.filter(|p| p.level > 0 && !p.name.trim().is_empty()) {
+        if let Some(mut reading) = player
+            .filter(|p| p.level > 0 && !p.name.trim().is_empty())
+            .cloned()
+        {
+            if let Some((confirmed, _)) = &self.player.confirmed
+                && confirmed
+                    .name
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .eq(reading.name.chars().filter(|c| !c.is_whitespace()))
+            {
+                // A translucent nameplate can shift the OCR word boundary
+                // even when all name glyphs agree. Keep the established scope.
+                reading.name.clone_from(&confirmed.name);
+            }
             let regression = self.player.confirmed.as_ref().is_some_and(|(p, seen)| {
                 p.name == reading.name
                     && p.level > reading.level
@@ -462,6 +476,20 @@ mod tests {
         assert_eq!(r.see(17, "", higher), None);
         assert_eq!(r.see(19, "", higher), None);
         assert_eq!(r.state.player(r.at(19)).unwrap().level, 27);
+    }
+
+    #[test]
+    fn nameplate_spacing_does_not_change_the_current_character() {
+        let mut r = Replay::new();
+        for (t, name) in [(0, "临 风"), (2, "临 风"), (4, "临风"), (6, "临风")] {
+            assert_eq!(r.see(t, "", Some((name, 46))), None);
+        }
+        assert_eq!(r.state.character(r.at(6)), Some("临 风"));
+        assert_eq!(r.see(8, "", Some(("清风", 46))), None);
+        assert_eq!(
+            r.see(10, "", Some(("清风", 46))),
+            Some(Moment::CharacterChanged)
+        );
     }
 
     #[test]

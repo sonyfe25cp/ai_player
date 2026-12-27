@@ -55,12 +55,14 @@ pub(super) struct Verifier {
     pub action_id: u64,
     before: Option<Observation>,
     attack_target: Option<String>,
-    named_target: Option<String>,
+    pub(super) named_target: Option<String>,
     attack_id: u64,
     attack_kind: Option<&'static str>,
+    saw_live_attack_target: bool,
     // Never add a delayed progress update to the banner for the same kill.
     counter_base: Option<super::Counter>,
     banners: u32,
+    zero_bars: u32,
     stable_zone: u8,
     // A repeated kill banner or tracker count may be sampled many times.
     pending_kill: bool,
@@ -138,7 +140,7 @@ fn quantity(text: &str) -> Option<u32> {
 fn opponent(clause: &str) -> Option<String> {
     let s = compact(clause);
     let mut rest = [
-        "击杀", "击败", "消灭", "打死", "杀死", "杀", "打", "刷", "清",
+        "击杀", "击败", "消灭", "打死", "打掉", "杀死", "杀掉", "杀", "打", "刷", "清",
     ]
     .iter()
     .find_map(|v| s.split_once(v).map(|(_, tail)| tail))?;
@@ -149,6 +151,13 @@ fn opponent(clause: &str) -> Option<String> {
         rest = rest.strip_prefix(prefix).unwrap_or(rest);
     }
     let name = rest.trim_matches(['「', '」', '《', '》', '“', '”', '吧', '啊', '啦', '呀']);
+    // Correct only complete, known speech transcriptions.
+    // HUD labels and kill receipts still have to use the canonical name.
+    let name = match name {
+        "长鸭奔跑疹" => "长牙奔跑者",
+        "曾氏战士" => "憎世战士",
+        _ => name,
+    };
     if matches!(
         name,
         "" | "怪" | "任务怪" | "怪物" | "敌人" | "怪兽" | "野兽" | "小怪" | "附近的怪" | "几只怪"
@@ -158,6 +167,17 @@ fn opponent(clause: &str) -> Option<String> {
         Some(name.into())
     }
 }
+
+// Named members of the Hatecrest naga family in Feralas (NPC 5331–5337).
+pub const HATECREST: &[&str] = &[
+    "憎世战士",
+    "憎世御浪者",
+    "憎世毒蛇守卫",
+    "憎世侍从",
+    "憎世尖啸者",
+    "憎世巫师",
+    "憎世海妖",
+];
 
 fn navigation_goal(clause: &str) -> Option<String> {
     let text = compact(clause);
@@ -218,7 +238,13 @@ impl Verifier {
                 self.pending_kill = true;
                 self.attack_id = self.action_id + 1;
                 self.attack_kind = Some(action.name());
-                self.attack_target = self.sample.as_ref().and_then(|o| o.target.clone());
+                let selected = self.sample.as_ref().and_then(|o| o.target.clone());
+                self.saw_live_attack_target &= self.attack_target == selected;
+                self.attack_target = selected;
+                self.saw_live_attack_target |= self.attack_target.is_some()
+                    && self.sample.as_ref().is_some_and(|sample| {
+                        matches!(sample.target_health_percent, Some(1..=100))
+                    });
                 if self.counter_base.is_none()
                     && let Some(s) = &self.sample
                 {
@@ -274,6 +300,13 @@ impl Verifier {
         if self.last.is_some()
             && let Some(err) = &now.error
             && self.before.as_ref().and_then(|s| s.error.as_ref()) != Some(err)
+            && !self.waiting_for_empty_target_bar()
+            && !(matches!(stage, Stage::Hunt)
+                && matches!(self.last, Some(Action::Cast { .. } | Action::Attack))
+                && matches!(
+                    err.as_str(),
+                    "法力值不足" | "能量不足" | "怒气不足" | "技能还没有准备好"
+                ))
         {
             let recoverable = matches!(stage, Stage::Hunt)
                 && matches!(self.last, Some(Action::Cast { .. } | Action::Attack))
@@ -439,9 +472,35 @@ impl Verifier {
     }
 
     pub fn conflicts(&self, target: &str) -> bool {
-        self.named_target
-            .as_ref()
-            .is_some_and(|name| !same(name, target))
+        self.named_target.as_ref().is_some_and(|name| {
+            !same(name, target)
+                && !self
+                    .related_hunt_targets()
+                    .iter()
+                    .any(|other| same(other, target))
+        })
+    }
+
+    pub(super) fn related_hunt_targets(&self) -> &'static [&'static str] {
+        if !self.total_goal
+            && self.wanted == Some(1)
+            && self
+                .named_target
+                .as_deref()
+                .is_some_and(|name| HATECREST.contains(&name))
+        {
+            HATECREST
+        } else {
+            &[]
+        }
+    }
+
+    pub(super) fn waiting_for_empty_target_bar(&self) -> bool {
+        self.pending_kill
+            && self.saw_live_attack_target
+            && self.sample.as_ref().is_some_and(|sample| {
+                sample.target == self.attack_target && sample.target_health_percent == Some(0)
+            })
     }
 
     fn relevant(&self, name: &str) -> bool {
@@ -454,6 +513,7 @@ impl Verifier {
     }
 
     fn hunt(&mut self, now: &Observation, old: Option<&Observation>) {
+        self.saw_live_attack_target &= now.target == self.attack_target;
         let mut observed = self.kills;
         if let Some(base) = &self.counter_base
             && self.relevant(&base.name)
@@ -477,10 +537,41 @@ impl Verifier {
             self.banners += 1;
             observed = observed.max(self.banners);
         }
+        // Two independent readings of the same continuously selected bar
+        // reaching zero can corroborate a kill even if no toast is shown.
+        if self.saw_live_attack_target
+            && now.target_health_percent == Some(0)
+            && now.target.as_deref().is_some_and(|name| {
+                self.attack_target
+                    .as_deref()
+                    .is_some_and(|target| same(name, target))
+                    && self.relevant(name)
+                    && old.is_some_and(|prev| {
+                        prev.target_health_percent == Some(0)
+                            && prev
+                                .target
+                                .as_deref()
+                                .is_some_and(|target| same(name, target))
+                    })
+            })
+        {
+            self.saw_live_attack_target = false;
+            self.zero_bars += 1;
+            observed = observed.max(self.zero_bars);
+        }
         if observed > self.kills {
             self.kills = observed;
+            self.saw_live_attack_target = false;
             self.pending_kill = false;
-            let line = format!("本阶段已核实新增击杀 {} 只", self.kills);
+            let line = if let Some(name) = self
+                .attack_target
+                .as_ref()
+                .filter(|name| !self.related_hunt_targets().is_empty() && self.relevant(name))
+            {
+                format!("本阶段已核实击杀「{name}」")
+            } else {
+                format!("本阶段已核实新增击杀 {} 只", self.kills)
+            };
             self.result = Some(Outcome::new(
                 self.attack_id,
                 self.attack_kind.unwrap_or("attack"),

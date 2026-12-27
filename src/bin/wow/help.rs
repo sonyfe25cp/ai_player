@@ -20,6 +20,8 @@ const INDEX: &str = r#"溪灯 · 离线 Skill 开发工具
   wow quest inspect <观测文件>                    查看面板、追踪和交付
   wow replay <回放文件>…                          回放一份或多份事件记录
   wow verify <单个回放文件>                       回放并检查文件中的 expected
+  wow combat-timing [--workshop] <事件文件>        统计本机战斗节奏、动作重叠和阻塞
+  wow rogue-hud <回放清单>                        从本地 HUD 帧回放潜行者单怪判断
 
 快捷检查（参数详见 wow help dry-run）
   wow quest complete --title "雾中回音"
@@ -153,6 +155,13 @@ pub fn topic<'a>(args: &'a [&'a str]) -> Option<&'a [&'a str]> {
     }
 }
 
+const COMBAT_TIMING: &str = r#"wow combat-timing <结构化事件文件>
+wow combat-timing --workshop <无限工坊 trace JSON>
+
+每份最多 1 MiB。输出成功施法、移动与视角重叠、阻塞原因及延迟的 P50/P95。
+工坊记录用连续选中区间配对，死亡提示单列。缺少证据的延迟返回 null。
+结构化事件格式和合成沙盒用法见 CLI.md 的「战斗节奏基准」。"#;
+
 pub fn print(topic: &[&str]) -> Result<()> {
     let page = match topic {
         [] => INDEX,
@@ -170,6 +179,10 @@ pub fn print(topic: &[&str]) -> Result<()> {
         | ["quest", "complete"]
         | ["flight", "select"] => DRY_RUN,
         ["replay" | "verify"] => REPLAY,
+        ["combat-timing"] => COMBAT_TIMING,
+        ["rogue-hud"] => {
+            "wow rogue-hud <回放清单>\n读取清单及同目录 JPEG，输出建议与质量统计。字段和校准方法见 CLI.md 的「潜行者 HUD 回放」。"
+        }
         _ => bail!("未知帮助主题，请运行 wow --help 查看命令清单"),
     };
     println!("{page}");

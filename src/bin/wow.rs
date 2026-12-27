@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use azeroth_companion::{
     assistant::pilot,
-    game::{Observation, Plan, replay, skills},
+    game::{Observation, Plan, combat_timing, replay, rogue_hud, skills},
     orders::goal,
 };
 use serde_json::{Value, json};
@@ -236,6 +236,19 @@ fn run(args: &[&str]) -> Result<Value> {
             dry_run(goal, step, rest.first().copied())
         }
         ["replay" | "verify", path] => replay_one(path),
+        ["combat-timing", path] => Ok(serde_json::to_value(combat_timing::from_json(
+            &read_local(path, 1024 * 1024)?,
+        )?)?),
+        ["combat-timing", "--workshop", path] => Ok(serde_json::to_value(
+            combat_timing::from_workshop(&read_local(path, 1024 * 1024)?)?,
+        )?),
+        ["rogue-hud", path] => {
+            let root = local_path(path)?.parent().context("缺少回放目录")?;
+            Ok(serde_json::to_value(rogue_hud::replay::run(
+                &read_local(path, 1024 * 1024)?,
+                root,
+            )?)?)
+        }
         ["replay", files @ ..] if (2..=32).contains(&files.len()) => files
             .iter()
             .map(|f| replay_one(f))

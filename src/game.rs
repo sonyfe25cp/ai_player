@@ -1,13 +1,16 @@
 //! Shared by the foreground controller, Pi and the offline CLI. This module
 //! never owns a window, a model credential or an input handle.
+pub mod combat_timing;
+pub mod hud;
 mod plan;
 pub mod replay;
+pub mod rogue_hud;
 pub mod skills;
 mod verify;
 use crate::assistant::pilot::Action;
 pub use plan::Plan;
 use serde::{Deserialize, Serialize};
-pub use verify::{Outcome, Status};
+pub use verify::{HATECREST, Outcome, Status};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -24,6 +27,12 @@ pub struct Observation {
     pub seq: u64,
     pub zone: Option<String>,
     pub target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_health_percent: Option<u8>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub target_engaged: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub player_in_combat: bool,
     pub player_level: Option<u8>,
     pub health_percent: Option<u8>,
     pub mana_percent: Option<u8>,
@@ -155,6 +164,7 @@ impl Observation {
             self.seq > 0
                 && self.tracker.len() <= 32
                 && self.health_percent.is_none_or(|n| n <= 100)
+                && self.target_health_percent.is_none_or(|n| n <= 100)
                 && self.mana_percent.is_none_or(|n| n <= 100),
             "观测帧号、追踪项数量或生命法力百分比无效"
         );

@@ -175,6 +175,7 @@ struct Running {
     issued: Instant,
     // None means we are waiting for the user to return to the game.
     after: Option<Instant>,
+    adjusting_view: bool,
     ai: Option<Pilot>,
     npc: Option<LocalClick>,
     click: Option<Click>,
@@ -185,22 +186,20 @@ struct Running {
 }
 
 const SLOT_DISABLED: &str = "该技能槽未获授权，未发送按键。请在「游戏按键」里核对允许的技能槽。";
+const MODEL_REQUIRED: &str = "请在「设置 → 模型接入」配置看图模型，接入后重新打开「授权操作」。";
+const VIEW_SETTLE: Duration = Duration::from_millis(150);
 
 impl Running {
     fn new(
         order: Order,
         text: &str,
         previous: &str,
-        use_ai: bool,
+        has_vision_model: bool,
         focused: bool,
         keys: &Keys,
     ) -> Result<Self, &'static str> {
         match order {
-            Order::Goal if !use_ai => {
-                return Err(
-                    "当前只支持本机单步操作。请先关闭右上角的「授权操作」，接入看图模型并在「设置 → 游戏操作」勾选「AI 看图执行」，再打开授权并重说指令。",
-                );
-            }
+            Order::Goal if !has_vision_model => return Err(MODEL_REQUIRED),
             Order::Interact if keys.interact.trim().is_empty() => {
                 return Err("请先在游戏按键里设置与目标互动键。");
             }
@@ -223,6 +222,7 @@ impl Running {
             order,
             issued: now,
             after: focused.then_some(now),
+            adjusting_view: false,
             ai,
             npc: LocalClick::from_order(order, text)?,
             click: None,
@@ -230,6 +230,25 @@ impl Running {
             last_dialog: None,
             follow_until: None,
         })
+    }
+
+    fn pause_for_view_change(&mut self, now: Instant) {
+        self.after = Some(now + VIEW_SETTLE);
+        if self.adjusting_view {
+            return;
+        }
+        self.adjusting_view = true;
+        self.click = None;
+        self.follow_until = None;
+        if let Some(npc) = &mut self.npc {
+            npc.refresh_view();
+        }
+        if let Some(ai) = &mut self.ai {
+            if self.travel.take().is_some() {
+                ai.approach_finished("视角调整");
+            }
+            ai.refresh_view(now);
+        }
     }
 }
 
@@ -292,16 +311,11 @@ impl Aim {
         } = self
         {
             ensure!(*initial == size, "场景尺寸已改变，已取消点选");
-            if starting {
-                ensure!(
-                    original.time.elapsed() < Duration::from_secs(1),
-                    "场景画面已过期，未移动鼠标"
-                );
-            }
             ensure!(
-                pilot::difference(&original.preview, &video.preview, Some(*point)) <= 22
+                (!starting || original.time.elapsed() < Duration::from_secs(1))
+                    && pilot::difference(&original.preview, &video.preview, Some(*point)) <= 22
                     && pilot::difference(&original.preview, &video.preview, None) <= 36,
-                "场景目标已变化，已取消点选"
+                PlayerInput::ViewChanged
             );
         }
         Ok(())
@@ -343,7 +357,7 @@ impl Click {
         {
             ensure!(
                 master.still_visible(&captured.original),
-                "NPC 姓名板已移动或消失，未点击"
+                PlayerInput::ViewChanged
             );
         }
         if let Aim::Flight(boarding) = &self.aim {
@@ -424,7 +438,6 @@ impl Click {
 
 pub(super) struct Control {
     keys: Keys,
-    use_ai: bool,
     armed: Option<Armed>,
     experience: std::collections::BTreeMap<&'static str, Experience>,
     status: String,
@@ -438,7 +451,6 @@ impl Default for Control {
             .unwrap_or_default();
         Self {
             keys,
-            use_ai: false,
             armed: None,
             experience: Default::default(),
             status: String::new(),
@@ -457,8 +469,7 @@ fn current(session: &Session) -> Result<QuestionFrame> {
 impl App {
     pub(super) fn toggle_control(&mut self) {
         if self.control.enabled() {
-            // Keep the selected vision mode only for this capture and model.
-            self.disarm_control("已关闭授权，原指令不会恢复。");
+            self.disable_control("已关闭授权，原指令不会恢复。");
         } else if let Err(error) = self.enable_control() {
             self.control.status = format!("未能授权操作 · {error}");
             self.caption("溪灯  /  游戏操作", self.control.status.clone());
@@ -472,58 +483,58 @@ impl App {
         );
         self.control.keys.validate()?;
         let profile = self.control.keys.profile()?;
-        let model = if self.control.use_ai {
-            let (settings, http) = self.model_settings()?;
-            assistant::endpoint_for(&settings.endpoint, http)?;
-            ensure!(!settings.model.trim().is_empty(), "请填写视觉模型名");
-            let keys = &self.control.keys;
-            Some(Model {
-                settings,
-                http,
-                slots: keys.slots.clone(),
-                spells: keys.spells.clone(),
-                class: keys.class.clone(),
-                language: self.options.language,
-                skills: self.skill_library.selection(),
-                interact: !keys.interact.trim().is_empty(),
-                attack: keys.attack.clone(),
-                map: !keys.map.trim().is_empty(),
-                journal: !keys.journal.trim().is_empty(),
-            })
-        } else {
-            None
-        };
         let choice = self.selection.as_ref().context("请选择魔兽世界窗口")?;
         let session = self.session.as_ref().context("请先开始捕捉")?;
         ensure!(choice.id == session.window_id(), "请选择正在捕捉的游戏窗口");
         current(session)?;
         let window = GameWindow::bind(choice)?;
+        self.authorize_window(window, choice.id, profile);
+        Ok(())
+    }
+
+    fn authorize_window(&mut self, window: GameWindow, id: usize, profile: Profile) {
+        let model = self.control_model();
+        self.control.status = match &model {
+            Ok(_) => {
+                "切回游戏并关闭聊天框，可说「附近杀怪」「回去交任务」「坐飞机去暴风城」".into()
+            }
+            Err(error) => format!("本机键鼠已可用。看图执行暂不可用 · {error}"),
+        };
         self.control.armed = Some(Armed {
             window,
             profile,
-            model,
+            model: model.ok(),
             decision_reported: false,
-            id: choice.id,
+            id,
             previous: String::new(),
             running: None,
             retry: None,
         });
         self.cancel_input();
-        self.control.status = if self.control.uses_model() {
-            "切回游戏并关闭聊天框，可说「附近杀怪」「回去交任务」「坐飞机去暴风城」"
-        } else {
-            "切回游戏并关闭聊天框，可说「用技能2」或「右键点击狮鹫管理员」。寻路需要 AI 看图执行。"
-        }
-        .into();
-        Ok(())
+    }
+
+    fn control_model(&self) -> Result<Model> {
+        ensure!(self.has_model(), "请在「模型接入」配置看图模型");
+        let (settings, http) = self.model_settings()?;
+        assistant::endpoint_for(&settings.endpoint, http)?;
+        ensure!(!settings.model.trim().is_empty(), "请填写视觉模型名");
+        let keys = &self.control.keys;
+        Ok(Model {
+            settings,
+            http,
+            slots: keys.slots.clone(),
+            spells: keys.spells.clone(),
+            class: keys.class.clone(),
+            language: self.options.language,
+            skills: self.skill_library.selection(),
+            interact: !keys.interact.trim().is_empty(),
+            attack: keys.attack.clone(),
+            map: !keys.map.trim().is_empty(),
+            journal: !keys.journal.trim().is_empty(),
+        })
     }
 
     pub(super) fn disable_control(&mut self, reason: &str) {
-        self.control.use_ai = false;
-        self.disarm_control(reason);
-    }
-
-    fn disarm_control(&mut self, reason: &str) {
         if self.control.armed.take().is_some() {
             if let Some(session) = &self.session {
                 session.set_dialog_ocr(false);
@@ -608,9 +619,7 @@ impl App {
                 Some(armed) if armed.model.is_some() => {
                     "可以。直接说方向或目标，比如「往前走」或「去找尸体」。"
                 }
-                Some(_) => {
-                    "可以按方向移动。请说「往前走」或「左转」。自动寻路还需要开启「AI 看图执行」。"
-                }
+                Some(_) => "可以按方向移动。请说「往前走」或「左转」。自动寻路需要接入看图模型。",
             };
             self.game_feedback(context, message.into());
             return;
@@ -669,7 +678,7 @@ impl App {
                         return;
                     }
                     // A new instruction supersedes the old one even when it
-                    // turns out to need an unavailable key or vision consent.
+                    // turns out to need an unavailable key or model.
                     armed.cancel_order(self.session.as_ref());
                     let run = Running::new(
                         order,
@@ -732,16 +741,33 @@ impl App {
             Ok(false) => (),
             Ok(true) => self.game_feedback(context, self.control.status.clone()),
             Err(error) => {
-                if error.is::<PlayerInput>()
+                if let Some(input) = error.downcast_ref::<PlayerInput>()
                     && let Some(armed) = &mut self.control.armed
                 {
-                    armed.cancel_order(self.session.as_ref());
-                    // An emergency stop or failed key release still invalidates the binding.
+                    match input {
+                        PlayerInput::Keyboard(_) => armed.cancel_order(self.session.as_ref()),
+                        PlayerInput::Mouse | PlayerInput::ViewChanged => {
+                            armed.window.end_order();
+                            if let Some(run) = &mut armed.running {
+                                run.pause_for_view_change(Instant::now());
+                            }
+                            if let Some(session) = &self.session {
+                                session.set_dialog_ocr(false);
+                                session.set_steering(false);
+                            }
+                        }
+                    }
+                    // A real stop or failed key release still invalidates the binding.
                     if !armed.window.stop_requested() {
-                        self.control.status = format!(
-                            "{error}，已取消当前指令。授权仍开启，请松开按键后重新下达指令。"
-                        );
-                        self.game_feedback(context, self.control.status.clone());
+                        if matches!(input, PlayerInput::Keyboard(_)) {
+                            self.control.status = format!(
+                                "{error}，已取消当前指令。授权仍开启，请松开按键后重新下达指令。"
+                            );
+                            self.game_feedback(context, self.control.status.clone());
+                        } else if armed.running.is_some() {
+                            self.control.status = "等待视角稳定，随后继续当前指令".into();
+                            context.request_repaint_after(VIEW_SETTLE);
+                        }
                         return;
                     }
                 }
@@ -806,33 +832,29 @@ impl App {
                 ui.colored_label(MUTED, "使用内置场景与职业策略");
             }
         });
-        if self.has_model() {
-            let enabled = self.control.armed.is_some();
-            ui.horizontal_wrapped(|ui| {
-                ui.add_enabled(
-                    !enabled && self.watch.has_picture(),
-                    egui::Checkbox::new(&mut self.control.use_ai, "AI 看图执行"),
-                )
+        ui.horizontal_wrapped(|ui| {
+            ui.label("AI 看图执行")
                 .on_hover_text(
                     "看图时发送游戏窗口截图、玩家指令、配好的职业与技能、当前场景规则、游戏区域 OCR 读数、验证结果、进度、上一次完成的目标及最近操作。每条最多 100 次、10 分钟。坐飞机会在核对指定站名后花费游戏币。",
                 );
-                if self.control.use_ai {
-                    let (name, url) = self.vision_destination();
-                    ui.colored_label(
-                        ACCENT,
-                        format!("同意向 {name} 发送完整画面和指令，可能计费"),
-                    )
-                    .on_hover_text(url);
-                } else {
-                    ui.colored_label(MUTED, "本机可按键或点选友方 NPC，例如「右键点击狮鹫管理员」");
+            match &self.control.armed {
+                Some(armed) => match &armed.model {
+                    Some(model) => {
+                        ui.colored_label(
+                            ACCENT,
+                            format!("已授权 · 复杂目标会向 {} 发送游戏画面和指令，可能计费", model.settings.model),
+                        )
+                        .on_hover_text(&model.settings.endpoint);
+                    }
+                    None => {
+                        ui.colored_label(MUTED, "已授权 · 看图模型暂不可用");
+                    }
+                },
+                None => {
+                    ui.colored_label(MUTED, "未授权 · 与本机键鼠共用右上角的「授权操作」");
                 }
-            });
-        } else {
-            ui.colored_label(
-                MUTED,
-                "本机可按键或点选友方 NPC，例如「右键点击狮鹫管理员」。寻路需要看图模型。",
-            );
-        }
+            }
+        });
         if self.control.enabled() {
             ui.colored_label(ACCENT, "已授权操作当前游戏窗口 · Ctrl+Alt+F9 或 F12 急停");
         } else {
@@ -955,10 +977,8 @@ impl Control {
     pub(super) fn switch_hint(&self) -> &'static str {
         if self.enabled() {
             "已授权操作本次捕捉的前台游戏窗口。关闭会立即取消当前指令并释放按键。\n急停 · Ctrl+Alt+F9 或 F12"
-        } else if self.use_ai {
-            "允许执行语音和文字指令。已选「AI 看图执行」，复杂目标会向已选模型发送游戏画面和指令，可能计费。"
         } else {
-            "允许按语音和文字指令操作本次捕捉的前台游戏窗口，包括按键和点击点名的友方 NPC。自动寻路等目标可在「设置 → 游戏操作」配置。"
+            "开启本次捕捉窗口的键鼠和 AI 看图执行授权。复杂目标会向已接入的模型发送游戏画面和指令，可能计费。"
         }
     }
 
@@ -1028,6 +1048,20 @@ impl Control {
             run.after = Some(now);
         }
         ensure!(armed.window.is_foreground(), "已切出游戏");
+        if let Some(ai) = &run.ai {
+            ensure!(now < ai.deadline(), "已到单条指令的十分钟上限");
+        }
+        ensure!(!armed.window.mouse_in_use(), PlayerInput::Mouse);
+        if run.adjusting_view {
+            if run.after.is_some_and(|after| video.time <= after) {
+                return Ok(false);
+            }
+            armed.window.cursor(size.0, size.1)?;
+            run.adjusting_view = false;
+            if let Some(ai) = &mut run.ai {
+                ai.refresh_view(run.after.unwrap_or(now));
+            }
+        }
         let mut terminal = None;
         if let Some(ai) = &mut run.ai {
             session.set_game_ocr(true);
@@ -1047,6 +1081,19 @@ impl Control {
             // Evidence must preempt an active hold, including ordinary timed
             // moves. Waiting for key-up first can overshoot a destination.
             terminal = ai.terminal();
+            if terminal.is_none() && ai.incoming_combat() {
+                if run.travel.take().is_some() {
+                    armed.window.cancel_hold();
+                    ai.approach_finished("进入被动战斗，优先还击");
+                }
+                if run
+                    .click
+                    .as_ref()
+                    .is_some_and(|click| matches!(click.decision.action, Proposal::Point { .. }))
+                {
+                    run.click = None;
+                }
+            }
             if terminal.is_some() || ai.arrival_pending() {
                 armed.window.cancel_hold();
                 if run.travel.take().is_some() {
@@ -1360,23 +1407,41 @@ mod tests {
     }
 
     #[test]
-    fn manual_switch_drops_the_order_and_old_speech_but_preserves_the_selected_mode() {
+    fn manual_switch_drops_the_order_and_old_speech() {
         let mut app = App::new();
         app.control.arm_inert_order();
-        app.control.use_ai = true;
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         app.listening_cancel = Some(cancelled.clone());
         app.toggle_control();
         assert!(!app.control.enabled() && app.control.subtitle().is_none());
         assert!(cancelled.load(std::sync::atomic::Ordering::Relaxed));
-        assert!(app.control.use_ai);
-        app.stop_capture();
-        assert!(!app.control.use_ai);
+    }
 
-        app.control.arm_inert_order();
-        app.control.use_ai = true;
+    #[test]
+    fn authorizing_a_window_uses_the_configured_model_without_a_separate_switch() {
+        let mut app = App::new();
+        app.models = super::super::providers::Models::new(true);
+        app.settings = assistant::Settings {
+            endpoint: "http://127.0.0.1:12345/v1".into(),
+            model: String::new(),
+            key: String::new(),
+        };
+        app.authorize_window(GameWindow::inert(), 0, Profile::default());
+        assert!(app.control.enabled() && !app.control.uses_model());
+        assert!(app.control.status_text().contains("请填写视觉模型名"));
+        app.toggle_control();
+
+        app.settings.model = "vision-model".into();
+        for _ in 0..2 {
+            app.authorize_window(GameWindow::inert(), 0, Profile::default());
+            assert!(app.control.enabled() && app.control.uses_model());
+            app.toggle_control();
+            assert!(!app.control.enabled() && !app.control.uses_model());
+        }
+
+        app.authorize_window(GameWindow::inert(), 0, Profile::default());
         app.disable_control("已急停。");
-        assert!(!app.control.enabled() && !app.control.use_ai);
+        assert!(!app.control.enabled() && !app.control.uses_model());
     }
 
     #[test]
@@ -1549,6 +1614,34 @@ mod tests {
     }
 
     #[test]
+    fn changing_view_drops_an_unsent_click_but_keeps_the_goal_and_sent_click_guard() {
+        let mut run =
+            Running::new(Order::Goal, "回去交任务", "", true, true, &Keys::default()).unwrap();
+        let title = "任务标题".to_string();
+        let now = Instant::now();
+        let button = DialogButton::Complete;
+        run.last_dialog = Some((title.clone(), DialogButton::Continue));
+        run.follow_until = Some(now + Duration::from_secs(2));
+        run.click = Some(Click::new(
+            Decision {
+                action: Proposal::Dialog {
+                    title: title.clone(),
+                    button,
+                },
+                progress: String::new(),
+            },
+            Aim::Dialog(DialogCheck::new(title.clone(), button, now)),
+        ));
+
+        run.pause_for_view_change(now);
+
+        assert!(run.adjusting_view && run.click.is_none() && run.follow_until.is_none());
+        assert!(run.ai.is_some() && run.order == Order::Goal);
+        assert_eq!(run.last_dialog, Some((title, DialogButton::Continue)));
+        assert_eq!(run.after, Some(now + VIEW_SETTLE));
+    }
+
+    #[test]
     fn local_dialog_chain_can_only_advance_a_hand_in() {
         use DialogButton::*;
         assert_eq!(
@@ -1579,7 +1672,7 @@ mod tests {
         let context = egui::Context::default();
         let mut app = App::new();
         app.speech = false;
-        assert!(app.control.armed.is_none() && !app.control.use_ai);
+        assert!(!app.control.enabled() && !app.control.uses_model());
         for text in [
             "OK已经可以了，快去找尸体。",
             "你可以替我移动。",
@@ -1607,9 +1700,8 @@ mod tests {
         assert!(app.game_request("开启游戏操作").is_none());
         assert!(app.enable_control().is_err());
         assert!(app.control.armed.is_none());
-        app.control.use_ai = true;
         app.stop_capture();
-        assert!(!app.control.use_ai);
+        assert!(!app.control.enabled() && !app.control.uses_model());
     }
 
     #[test]

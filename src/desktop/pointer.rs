@@ -1,7 +1,7 @@
 //! Advance a planned path on UI ticks. Arrival requires a fresh cursor reading;
 //! the caller separately verifies the dialog before it can request a click.
 use super::{
-    game_input::{Action, GameWindow},
+    game_input::{Action, GameWindow, PlayerInput},
     motion::{Point, Profile},
 };
 use anyhow::{Result, ensure};
@@ -110,7 +110,7 @@ impl Pointer {
         );
         ensure!(
             cursor.0.abs_diff(self.expected.0) <= 1 && cursor.1.abs_diff(self.expected.1) <= 1,
-            "检测到玩家移动鼠标，已停止操作"
+            PlayerInput::Mouse
         );
         self.last_tick = now;
         self.elapsed = (self.elapsed + gap.min(MAX_ADVANCE)).min(duration);
@@ -168,7 +168,8 @@ mod tests {
         assert!(done);
         assert_eq!(cursor, end);
         assert!(p.advance(now, size, (1099, 51), no_move)?);
-        assert!(p.advance(now, size, (1102, 50), no_move).is_err());
+        let drift = p.advance(now, size, (1102, 50), no_move).unwrap_err();
+        assert_eq!(drift.downcast_ref(), Some(&PlayerInput::Mouse));
         Ok(())
     }
 

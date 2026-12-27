@@ -37,7 +37,9 @@ cargo run --locked --bin xideng-arena -- authorized-sandbox
 cargo run --locked --bin xideng-arena -- long-session
 ```
 
-正式 Windows 打包见 `scripts/package.ps1`；构建与源码推送分离，未经验证的分支不可作为正式发布。
+Windows 本地打包验证可运行 `.\打包.cmd --local-only --no-pause`。产物位于 `dist/local-<版本>/`，此模式保留仓库的 `VERSION`，不提交或推送。
+
+分发时将主程序与 `pi-<版本>/` 放在一起。运行目录包含 `xideng-arena.exe`、`recognition-server.exe` 和后者自动加载的虚构知识包 `knowledge/cloud-harbor.json`。正式打包流程见 `scripts/package.ps1`。
 
 - [本机近期观测时间线（M4 工程基线通过）](docs/timeline.md) · 连续观测与事件复盘。
 - [授权协作沙盒（M5 工程基线通过）](docs/authorized-sandbox.md) · 离线模拟授权、撤销与独立结果核验。

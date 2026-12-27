@@ -855,6 +855,44 @@ fn analyze(
     };
     let frame_size = frame.dimensions();
     let game = forever && stream.wants_game(time);
+    let mut target_dead = false;
+    if game && frame_size == (1922, 1112) && options.target == Options::game_layout().target {
+        // The wider crop includes power text and portrait ornaments. Read the
+        // visible title on its own before using it to gate a combat key.
+        let title = imageops::crop_imm(frame.as_ref(), 1286, 788, 118, 16).to_image();
+        use super::{
+            game_observe::comparable_target,
+            selection_ocr::{Filter, read},
+        };
+        let plain = read(engine, &title, Filter::Original)
+            .as_deref()
+            .and_then(comparable_target);
+        let gold = read(engine, &title, Filter::Gold)
+            .as_deref()
+            .and_then(comparable_target);
+        let wide = comparable_target(&observation.target);
+        let mut approved = [&plain, &gold, &wide]
+            .into_iter()
+            .flatten()
+            .filter(|name| azeroth_companion::game::HATECREST.contains(&name.as_str()));
+        if let Some(found) = approved.next() {
+            if approved.all(|other| other == found) {
+                observation.target = found.clone();
+            } else {
+                observation.target.clear();
+            }
+        } else if let Some(title) = gold
+            .as_deref()
+            .filter(|title| plain.as_deref().is_none_or(|plain| plain == *title))
+        {
+            observation.target = title.to_owned();
+        }
+        if super::vitals::target_health(&frame).is_none_or(|hp| hp == 0) {
+            let health_label = imageops::crop_imm(frame.as_ref(), 1304, 804, 81, 17).to_image();
+            target_dead = read(engine, &health_label, Filter::Gold)
+                .is_some_and(|text| matches!(text.as_str(), "死亡" | "尸体" | "Dead"));
+        }
+    }
     let dialog = if forever && (game || stream.wants_dialog(time)) {
         QuestDialog::read(engine, &frame).ok().flatten()
     } else {
@@ -887,6 +925,34 @@ fn analyze(
         {
             reading.health_percent = Some(hp);
             reading.mana_percent = Some(mp);
+        }
+        if options.player == Options::game_layout().player && reading.health_percent.is_none() {
+            reading.health_percent = super::vitals::native_player_health(&frame);
+        }
+        reading.player_in_combat = super::vitals::player_in_combat(&frame);
+        if options.target == Options::game_layout().target && reading.target.is_some() {
+            reading.target_health_percent = if target_dead {
+                Some(0)
+            } else {
+                super::vitals::target_health(&frame)
+            };
+            reading.target_engaged = super::vitals::target_engaged(&frame);
+            if reading.player_in_combat && !reading.target_engaged && frame_size == (1922, 1112) {
+                use super::selection_ocr::{Filter, read};
+                let player = imageops::crop_imm(frame.as_ref(), 519, 790, 119, 16).to_image();
+                let targets = imageops::crop_imm(frame.as_ref(), 1430, 854, 70, 17).to_image();
+                if let Some((player, target)) =
+                    read(engine, &player, Filter::Gold).zip(read(engine, &targets, Filter::Gold))
+                {
+                    // The small target-of-target label clips long names.
+                    let shared = player
+                        .chars()
+                        .zip(target.chars())
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    reading.target_engaged = player == target && shared >= 2 || shared >= 4;
+                }
+            }
         }
         stream.publish_game(time, frame_size, reading);
     }

@@ -237,6 +237,57 @@ fn attack_requires_the_named_monster_and_delayed_counter_does_not_double_credit(
 }
 
 #[test]
+fn single_hatecrest_hunt_accepts_known_relatives_and_reports_the_actual_kill() {
+    let mut plan = Plan::new("杀掉憎世战士");
+    plan.observe(Observation {
+        target: Some("憎世御浪者".into()),
+        ..sample(1)
+    });
+    plan.validate(&Action::Attack).unwrap();
+    assert!(!plan.matches_hunt_target("憎世玩家"));
+    plan.record(&Action::Attack);
+    plan.observe(Observation {
+        target: Some("憎世御浪者".into()),
+        kill: Some("憎世御浪者".into()),
+        ..sample(2)
+    });
+    assert!(plan.confirmed().unwrap().contains("憎世御浪者"));
+
+    let mut count = Plan::new("杀掉两只憎世战士");
+    count.observe(Observation {
+        target: Some("憎世御浪者".into()),
+        ..sample(1)
+    });
+    assert!(count.validate(&Action::Attack).is_err());
+}
+
+#[test]
+fn a_named_attack_can_finish_on_two_empty_target_health_readings() {
+    let mut plan = Plan::new("杀掉憎世战士");
+    let frame = |seq, health| Observation {
+        target: Some("憎世战士".into()),
+        target_health_percent: Some(health),
+        ..sample(seq)
+    };
+    plan.observe(frame(1, 90));
+    plan.validate(&Action::Attack).unwrap();
+    plan.record(&Action::Attack);
+    plan.observe(frame(2, 0));
+    assert!(plan.confirmed().is_none());
+    assert!(!plan.allowed_actions().contains(&"attack"));
+    plan.observe(frame(3, 0));
+    assert!(plan.confirmed().is_some());
+
+    let mut missed = Plan::new("杀掉憎世战士");
+    missed.observe(frame(1, 90));
+    missed.record(&Action::Attack);
+    missed.observe(sample(2));
+    missed.observe(frame(3, 0));
+    missed.observe(frame(4, 0));
+    assert!(missed.confirmed().is_none());
+}
+
+#[test]
 fn each_stage_gets_its_own_failure_hint_without_storing_untrusted_text() {
     let mut p = Plan::new("去交任务");
     p.record(&complete("不可保留的原始任务名"));

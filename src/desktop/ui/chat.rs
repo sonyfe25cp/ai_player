@@ -434,7 +434,7 @@ impl App {
         };
         let typed = !self.draft.trim().is_empty() && (!self.busy() || request.is_some());
         let hint = if request.is_some() {
-            "优先处理游戏指令。单步按键和点名点击友方 NPC 在本机执行，复杂目标需要授权 AI 看图执行。"
+            "优先处理游戏指令。单步按键和点名点击友方 NPC 在本机执行，复杂目标使用已接入的看图模型。"
         } else if live {
             "在线解说正在持续发送游戏画面。"
         } else if attached {
