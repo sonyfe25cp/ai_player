@@ -6,6 +6,7 @@ mod plan;
 pub mod replay;
 pub mod rogue_hud;
 pub mod skills;
+pub mod study;
 mod verify;
 use crate::assistant::pilot::Action;
 pub use plan::Plan;

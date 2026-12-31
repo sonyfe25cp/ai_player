@@ -1,0 +1,87 @@
+{
+  "scenario": "battleground",
+  "samples": [
+    {
+      "seq": 1,
+      "ms": 0,
+      "phase": "preparation"
+    },
+    {
+      "seq": 2,
+      "ms": 1000,
+      "phase": "preparation"
+    },
+    {
+      "seq": 3,
+      "ms": 2000,
+      "phase": "travel"
+    },
+    {
+      "seq": 4,
+      "ms": 3000,
+      "phase": "travel"
+    },
+    {
+      "seq": 5,
+      "ms": 4000,
+      "phase": "engagement"
+    },
+    {
+      "seq": 6,
+      "ms": 5000,
+      "phase": "engagement"
+    },
+    {
+      "seq": 7,
+      "ms": 6000,
+      "phase": "recovery"
+    },
+    {
+      "seq": 8,
+      "ms": 7000,
+      "phase": "recovery"
+    },
+    {
+      "seq": 9,
+      "ms": 8000,
+      "phase": "engagement"
+    },
+    {
+      "seq": 10,
+      "ms": 9000,
+      "phase": "engagement"
+    },
+    {
+      "seq": 11,
+      "ms": 10000,
+      "phase": "outcome"
+    },
+    {
+      "seq": 12,
+      "ms": 11000,
+      "phase": "outcome"
+    },
+    {
+      "seq": 13,
+      "ms": 12000,
+      "phase": "exit"
+    },
+    {
+      "seq": 14,
+      "ms": 13000,
+      "phase": "exit"
+    },
+    {
+      "seq": 15,
+      "ms": 14000,
+      "phase": "preparation",
+      "episode": 2
+    },
+    {
+      "seq": 16,
+      "ms": 15000,
+      "phase": "preparation",
+      "episode": 2
+    }
+  ]
+}

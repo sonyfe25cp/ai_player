@@ -21,6 +21,8 @@ const INDEX: &str = r#"溪灯 · 离线 Skill 开发工具
   wow replay <回放文件>…                          回放一份或多份事件记录
   wow verify <单个回放文件>                       回放并检查文件中的 expected
   wow combat-timing [--workshop] <事件文件>        统计本机战斗节奏、动作重叠和阻塞
+  wow study-profiles                            九职业录像复盘主题（只读）
+  wow study-replay <标注 JSON>                    审核手工标注的连续观测（只读）
   wow rogue-hud <回放清单>                        从本地 HUD 帧回放潜行者单怪判断
 
 快捷检查（参数详见 wow help dry-run）
@@ -180,6 +182,9 @@ pub fn print(topic: &[&str]) -> Result<()> {
         | ["flight", "select"] => DRY_RUN,
         ["replay" | "verify"] => REPLAY,
         ["combat-timing"] => COMBAT_TIMING,
+        ["study-profiles" | "study-replay"] => {
+            "wow study-profiles / wow study-replay <标注 JSON>\n只读视频复盘：scenario 为 quest/farming/battleground；samples 为 seq、ms、phase 对象，阶段需两个连续标注确认。详见 docs/video-study.md。"
+        }
         ["rogue-hud"] => {
             "wow rogue-hud <回放清单>\n读取清单及同目录 JPEG，输出建议与质量统计。字段和校准方法见 CLI.md 的「潜行者 HUD 回放」。"
         }

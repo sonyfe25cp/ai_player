@@ -1,6 +1,7 @@
 //! Offline authorization/receipt experiment for a two-tile synthetic board.
 //! This module is deliberately incapable of OS input, game-client access,
 //! network calls or model invocation. Its clock and actuator are fixture-only.
+pub mod long_sequence;
 use serde::Serialize;
 use std::sync::atomic::{AtomicU64, Ordering};
 

@@ -33,3 +33,7 @@
 | M6 | [`75dcba6`](https://github.com/sonyfe25cp/ai_player/commit/75dcba66dfeb37a4e81b68e257fbab3d0f9cd415) `M6 WIP: replay two virtual hours and document release gates`：长会话元数据占用与验收清单 | Linux 339/339、95.6072%；Windows 643/643、85.1458%、8 真实环境用例未执行；Pi 49/49、95.53% |
 | M6 | [`bef6b08`](https://github.com/sonyfe25cp/ai_player/commit/bef6b08a009c5d0e47d54ca16110e5e383695779) `M6 WIP: keep loopback recognition bounded and locally corroborated`：回环复核、断连冷却与安全本机退化 | M6 工程基线通过：Linux 342/342、95.6680%；Windows 646/646、85.2096%、8 真实环境用例未执行；Pi 49/49、95.53% |
 | M1–M6 验收 | `docs: record M1-M6 engineering verification and release blockers`：同步最终代码基线 CI、文档及实机发布约束 | 仅文档变更；最终代码基线仍为 bef6b08 |
+
+## 0.19 后续专项
+
+- `feat: add offline video study and bounded session review`：12 份公开视频字幕来源、九职业复盘目录、三类标注回放、5 小时虚拟时间轴；修复 0.19 已知两项质量回归。云端 Linux 362/362、95.1411%；Pi 49/49、95.53%；五小时两套复盘与独立棋盘长序列通过；Windows CI 待验证。真实视频帧识别、实机测试及上线性能尚未验证。

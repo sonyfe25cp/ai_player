@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use azeroth_companion::{
     assistant::pilot,
-    game::{Observation, Plan, combat_timing, replay, rogue_hud, skills},
+    game::{Observation, Plan, combat_timing, replay, rogue_hud, skills, study},
     orders::goal,
 };
 use serde_json::{Value, json};
@@ -189,6 +189,13 @@ fn replay_one(path: &str) -> Result<Value> {
 
 fn run(args: &[&str]) -> Result<Value> {
     match args {
+        ["study-profiles"] => Ok(
+            json!({"mode":"read_only", "profiles":study::PROFILES, "scenarios":study::SCENARIOS}),
+        ),
+        ["study-replay", path] => Ok(serde_json::to_value(study::from_json(&read_local(
+            path,
+            4 * 1024 * 1024,
+        )?)?)?),
         ["skills"] => {
             let combat: Vec<_> = skills::CLASSES
                 .iter()
@@ -329,6 +336,24 @@ fn main() -> Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_study_cli_reads_all_three_scenarios_and_nine_profiles() -> Result<()> {
+        let profiles = run(&["study-profiles"])?;
+        assert_eq!(profiles["mode"], "read_only");
+        assert_eq!(profiles["profiles"].as_array().unwrap().len(), 9);
+        assert_eq!(profiles["scenarios"].as_array().unwrap().len(), 3);
+        for scenario in ["quest", "farming", "battleground"] {
+            let path = format!("games/wow-forever/study/{scenario}.json");
+            let report = run(&["study-replay", &path])?;
+            assert_eq!(report["scenario"], scenario);
+            assert_eq!(report["observed_outcomes"], 1);
+            assert_eq!(report["input_dispatch"], false);
+            assert_eq!(report["rejected_samples"], 0);
+        }
+        assert!(run(&["study-replay", "https://example.invalid/trace.json"]).is_err());
+        Ok(())
+    }
 
     #[test]
     fn plan_keeps_the_order_and_only_selects_the_current_skill() -> Result<()> {

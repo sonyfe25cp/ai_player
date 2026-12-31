@@ -3,7 +3,7 @@ fn main() -> anyhow::Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args == ["--help"] {
         println!(
-            "xideng-arena [capture-provenance|authorized-sandbox|combat-timing|rogue-hud|long-session|sandbox-session [apply|no-change|reject]]\nRuns deterministic synthetic scenarios. No game inputs or models.\nsandbox-session commands: approve blue|green TTL, observe, propose blue|green, submit, verify, tick MS, cancel, status, quit."
+            "xideng-arena [capture-provenance|authorized-sandbox|combat-timing|rogue-hud|long-session|study-five-hour|sandbox-long-sequence|sandbox-session [apply|no-change|reject]]\nRuns deterministic synthetic scenarios. No game inputs or models.\nsandbox-session commands: approve blue|green TTL, observe, propose blue|green, submit, verify, tick MS, cancel, status, quit."
         );
         return Ok(());
     }
@@ -31,6 +31,48 @@ fn main() -> anyhow::Result<()> {
             std::io::stdout().lock(),
             effect,
         )?;
+        return Ok(());
+    }
+    if args == ["sandbox-long-sequence"] {
+        let report = azeroth_companion::sandbox::long_sequence::run()
+            .map_err(|error| anyhow::anyhow!("synthetic long sequence rejected: {error:?}"))?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        anyhow::ensure!(
+            report.boards == 30
+                && report.independently_verified == 27
+                && report.unknown == 3
+                && report.stale_rejected == 1
+                && report.post_deadline_rejected == 1
+                && report.verified_after_outage
+                && !report.input_dispatch,
+            "synthetic sandbox sequence regression"
+        );
+        return Ok(());
+    }
+    if args == ["study-five-hour"] {
+        let report = azeroth_companion::game::study::five_hour_fixture()?;
+        let faults = azeroth_companion::game::study::five_hour_fault_fixture()?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(
+                &serde_json::json!({"synthetic":true,"normal":report,"faults":faults})
+            )?
+        );
+        anyhow::ensure!(
+            report.accepted_samples == 18001
+                && report.observed_outcomes == 30
+                && report.observed_recoveries == 30
+                && report.observed_exits == 30
+                && faults.observed_outcomes == 28
+                && faults.observed_exits == 28
+                && faults.episodes_without_outcome == 2
+                && faults.stale_episode_samples == 1
+                && faults.post_deadline_samples == 1
+                && !faults.input_dispatch
+                && report.duration_limit_reached
+                && !report.input_dispatch,
+            "synthetic study regression"
+        );
         return Ok(());
     }
     if args == ["long-session"] {

@@ -1,0 +1,55 @@
+{
+  "scenario": "farming",
+  "samples": [
+    {
+      "seq": 1,
+      "ms": 0,
+      "phase": "preparation"
+    },
+    {
+      "seq": 2,
+      "ms": 1000,
+      "phase": "preparation"
+    },
+    {
+      "seq": 3,
+      "ms": 2000,
+      "phase": "engagement"
+    },
+    {
+      "seq": 4,
+      "ms": 3000,
+      "phase": "engagement"
+    },
+    {
+      "seq": 5,
+      "ms": 4000,
+      "phase": "recovery"
+    },
+    {
+      "seq": 6,
+      "ms": 5000,
+      "phase": "recovery"
+    },
+    {
+      "seq": 7,
+      "ms": 6000,
+      "phase": "engagement"
+    },
+    {
+      "seq": 8,
+      "ms": 7000,
+      "phase": "engagement"
+    },
+    {
+      "seq": 9,
+      "ms": 8000,
+      "phase": "outcome"
+    },
+    {
+      "seq": 10,
+      "ms": 9000,
+      "phase": "outcome"
+    }
+  ]
+}

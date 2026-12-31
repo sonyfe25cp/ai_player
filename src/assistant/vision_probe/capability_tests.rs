@@ -126,7 +126,16 @@ async fn timed_and_decision_probes_validate_synthetic_pixels_and_scoped_output()
                 assert!(!is_unsupported(&error));
                 assert!(!format!("{error:#}").contains("private-payload"));
                 if model == "decision-duplicate" {
-                    assert!(error.to_string().contains("单个符合格式的游戏动作"));
+                    assert!(
+                        error
+                            .downcast_ref::<crate::assistant::pilot::RejectedProposal>()
+                            .is_some()
+                    );
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("模型动作缺少必填字段或参数超出范围")
+                    );
                 }
             }
         }

@@ -440,3 +440,7 @@ cargo run --locked --bin xideng-arena -- rogue-hud
 漏出手率按已闭合的可出手窗口计算，未出手且被未知帧或录像结尾截断的窗口单列。
 纯录像可用原帧时间同时填采集和送达时间。这样测得的是录像时间轴上的判断延迟，
 实际采集和调度开销需另行测量。
+
+## 视频复盘（只读）
+
+新增 `wow study-profiles` 和 `wow study-replay <标注 JSON>`，以及 `xideng-arena study-five-hour`。示例三场景在 `games/wow-forever/study/`，详见[视频专项指南](../../docs/video-study.md)。不生成或发送输入命令。
