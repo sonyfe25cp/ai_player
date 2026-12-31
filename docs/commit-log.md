@@ -36,4 +36,5 @@
 
 ## 0.19 后续专项
 
-- `feat: add offline video study and bounded session review`：12 份公开视频字幕来源、九职业复盘目录、三类标注回放、5 小时虚拟时间轴；修复 0.19 已知两项质量回归。云端 Linux 362/362、95.1411%；Pi 49/49、95.53%；五小时两套复盘与独立棋盘长序列通过；Windows CI 待验证。真实视频帧识别、实机测试及上线性能尚未验证。
+- `feat: add offline video study and bounded session review`：12 份公开视频字幕来源、九职业复盘目录、三类标注回放、5 小时虚拟时间轴；修复 0.19 已知两项质量回归。云端 Linux 362/362、95.1411%；Pi 49/49、95.53%；五小时两套复盘与独立棋盘长序列通过；代码基线 [465806c](https://github.com/sonyfe25cp/ai_player/commit/465806c67ce07bb155b970d2af09caf0c5b1bbf9) [GitHub Actions](https://github.com/sonyfe25cp/ai_player/actions/runs/53012778219) Linux 362/362、95.1371%；Windows 675/675、85.2947%（另 8 项真实环境用例未执行），Pi 49/49、95.53%。首次 Windows 两项 Pi 回环用例超时，原提交重跑通过；未改断言。真实视频帧识别、实机测试及上线性能尚未验证。
+- `docs: record video-study cross-platform quality verification`：同步同一代码基线的实际 CI 结果、冷启动超时的不确定性与实机验证边界；仅文档变更。

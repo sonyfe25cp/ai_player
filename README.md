@@ -16,7 +16,7 @@
 
 ## 0.19 后续实验：视频专项复盘
 
-- [任务、刷怪、战场与九职业视频专项](docs/video-study.md)：12 份公开教学字幕提炼，新增离线复盘 CLI、五小时虚拟观测与独立棋盘执行验证。并非实服自动化或真实视频帧识别；本地 Linux 362/362、95.1411%，Pi 49/49、95.53%；Windows CI 待验证，详见[质量报告](docs/quality.md)。
+- [任务、刷怪、战场与九职业视频专项](docs/video-study.md)：12 份公开教学字幕提炼，新增离线复盘 CLI、五小时虚拟观测与独立棋盘执行验证。并非实服自动化或真实视频帧识别；代码基线 [465806c](https://github.com/sonyfe25cp/ai_player/commit/465806c67ce07bb155b970d2af09caf0c5b1bbf9) 的 [GitHub Actions](https://github.com/sonyfe25cp/ai_player/actions/runs/53012778219)：Linux 362/362、95.1371%；Windows 675/675、85.2947%（另 8 项真实环境用例未执行）；Pi 49/49、95.53%。详见[质量报告](docs/quality.md)。
 
 ## 已有能力（0.16）
 
