@@ -1,0 +1,10 @@
+[
+  {
+    "id": "demo-cn",
+    "name": "本地示例 · 中文",
+    "locale": "zh-CN",
+    "port": 18888,
+    "model": "local-tts",
+    "voice": "demo"
+  }
+]

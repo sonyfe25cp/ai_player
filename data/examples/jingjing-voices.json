@@ -1,0 +1,50 @@
+[
+  {
+    "id": "jingjing-natural",
+    "name": "鲸鱼娘 · 自然",
+    "locale": "zh-CN",
+    "port": 18888,
+    "model": "jingjing-breeze",
+    "voice": "jingjing-natural"
+  },
+  {
+    "id": "jingjing-tease",
+    "name": "鲸鱼娘 · 调侃",
+    "locale": "zh-CN",
+    "port": 18888,
+    "model": "jingjing-breeze",
+    "voice": "jingjing-tease"
+  },
+  {
+    "id": "jingjing-happy",
+    "name": "鲸鱼娘 · 开心",
+    "locale": "zh-CN",
+    "port": 18888,
+    "model": "jingjing-breeze",
+    "voice": "jingjing-happy"
+  },
+  {
+    "id": "jingjing-shy",
+    "name": "鲸鱼娘 · 害羞",
+    "locale": "zh-CN",
+    "port": 18888,
+    "model": "jingjing-breeze",
+    "voice": "jingjing-shy"
+  },
+  {
+    "id": "jingjing-cling",
+    "name": "鲸鱼娘 · 撒娇",
+    "locale": "zh-CN",
+    "port": 18888,
+    "model": "jingjing-breeze",
+    "voice": "jingjing-cling"
+  },
+  {
+    "id": "jingjing-sad",
+    "name": "鲸鱼娘 · 委屈",
+    "locale": "zh-CN",
+    "port": 18888,
+    "model": "jingjing-breeze",
+    "voice": "jingjing-sad"
+  }
+]

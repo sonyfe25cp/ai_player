@@ -149,6 +149,29 @@ impl KnowledgeScope {
         self.search_expected(query, limit, None, None)
     }
 
+    /// A conservative fallback for a single misheard character in a quest title.
+    /// Only use after a literal search. Never expose hidden entries or break ties.
+    pub fn spoken_quest(&self, question: &str) -> Option<&Evidence> {
+        let query = normalize(question).chars().collect::<Vec<_>>();
+        let mut candidates = self.pack.as_ref()?.records.iter().filter(|record| {
+            if record.spoiler || record.evidence.kind != Kind::Quest {
+                return false;
+            }
+            let title = normalize(&record.evidence.name).chars().collect::<Vec<_>>();
+            title.len() >= 4
+                && query.windows(title.len()).any(|part| {
+                    part.iter()
+                        .zip(&title)
+                        .filter(|(a, b)| a != b)
+                        .take(2)
+                        .count()
+                        == 1
+                })
+        });
+        let only = candidates.next()?;
+        candidates.next().is_none().then_some(&only.evidence)
+    }
+
     pub fn search_expected(
         &self,
         query: &str,

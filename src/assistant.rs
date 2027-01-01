@@ -21,7 +21,7 @@ mod pilot_pi;
 pub mod preview;
 mod reflection;
 pub(crate) use reflection::BackgroundTask;
-pub use reflection::{reflect, smalltalk};
+pub use reflection::{reflect, smalltalk, smalltalk_in};
 mod request;
 mod retry;
 pub mod speech_diff;
@@ -397,7 +397,7 @@ pub fn ask_agent(
         let mut received = vec![];
         let answer = send_completion(
             settings,
-            &instructions,
+            &plan.spoken_instructions(&instructions),
             if focused || plan.dialogue.is_some() {
                 &[]
             } else {
@@ -515,7 +515,7 @@ pub(crate) fn ask_frames_metered(
         );
         return send_completion(
             settings,
-            &plan.policy,
+            &plan.spoken_instructions(&plan.policy),
             &[],
             format!("{prompt}\n{}", plan.supplement),
             std::iter::empty(),
@@ -567,7 +567,7 @@ pub(crate) fn ask_frames_metered(
     };
     send_completion(
         settings,
-        &instructions,
+        &plan.spoken_instructions(&instructions),
         &[],
         text,
         frames.iter().map(|(bytes, _)| *bytes),

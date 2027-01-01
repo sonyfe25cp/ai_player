@@ -1041,6 +1041,7 @@ impl App {
             shared.set_automatic(false);
         }
         let config = self.reflection_settings(realtime);
+        let locale = self.speech_locale();
         self.companion.initiative.begin(
             now,
             binding.scope,
@@ -1050,9 +1051,9 @@ impl App {
                 let (settings, http) = config()?;
                 ensure!(format!("{}\n{}", settings.model, settings.endpoint) == route);
                 if realtime {
-                    realtime::smalltalk(&settings, payload, cancel)
+                    realtime::smalltalk_in(&settings, payload, cancel, locale)
                 } else {
-                    assistant::smalltalk(&settings, http, payload, cancel)
+                    assistant::smalltalk_in(&settings, http, payload, cancel, locale)
                 }
             },
         );

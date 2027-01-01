@@ -5,7 +5,11 @@ use super::{RATE, SAMPLES_PER_MS};
 
 pub(super) const TARGET_CPS: f32 = 4.1;
 
-pub(super) fn syllables(text: &str) -> Option<usize> {
+pub(super) fn syllables(text: &str, locale: &str) -> Option<usize> {
+    // A Japanese label written entirely in kanji can look like Mandarin.
+    if locale != "zh-CN" {
+        return None;
+    }
     let mut count = 0;
     for c in text.chars() {
         match c {
@@ -81,14 +85,15 @@ mod tests {
 
     #[test]
     fn only_estimate_simple_mandarin() {
-        assert_eq!(syllables("先别急，咱们看看任务日志。"), Some(11));
+        assert_eq!(syllables("先别急，咱们看看任务日志。", "zh-CN"), Some(11));
+        assert_eq!(syllables("任務情報確認", "ja-JP"), None);
         for skip in [
             "好的！",
             "你现在的等级是35级。",
             "按一下 Tab 选择目标。",
             &"字".repeat(37),
         ] {
-            assert_eq!(syllables(skip), None);
+            assert_eq!(syllables(skip, "zh-CN"), None);
         }
     }
 

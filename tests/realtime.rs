@@ -236,6 +236,7 @@ async fn confirmed_speech_anchors_openai_visual_turn_and_restores_fresh_stream()
         let context = SharedContext::new(TurnContext {
             model: "demo".into(),
             observed: json!({"ocr":"later-frame-ocr"}),
+            reply_locale: Some("ko-KR"),
             ..TurnContext::default()
         });
         context.manage_automatic();
@@ -267,6 +268,9 @@ async fn confirmed_speech_anchors_openai_visual_turn_and_restores_fresh_stream()
         assert_eq!(input.len(), 2);
         assert_eq!(input[0]["id"], anchored["item"]["id"]);
         assert!(question.to_string().contains("玩家说完附近"));
+        let policy = question["response"]["instructions"].as_str().unwrap();
+        assert!(policy.contains("韩语") && policy.contains("「略」"));
+        assert!(!policy.contains("中文游戏陪玩"));
         assert!(!question.to_string().contains("later-frame-ocr"));
         begin(&mut ws, &question, "anchor", "有一个绿色目标。").await;
         expect_text(&live, false, "有一个绿色目标。").await;

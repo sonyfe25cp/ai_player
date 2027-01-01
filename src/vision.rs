@@ -1048,12 +1048,16 @@ mod tests {
         context.replace(TurnContext {
             model: settings.model.clone(),
             memory: "新计划是采矿".into(),
+            reply_locale: Some("fr-FR"),
             ..TurnContext::default()
         });
         vision.ask("还记得我要做什么吗？".into()).unwrap();
         let (next, answer) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
         let prompt = next["messages"][1]["content"][0]["text"].as_str().unwrap();
         assert!(prompt.contains("新计划是采矿") && !prompt.contains("任务甲"));
+        let policy = next["messages"][0]["content"].as_str().unwrap();
+        assert!(policy.contains("法语") && policy.contains("「略」"));
+        assert!(!policy.contains("自然的中文"));
         assert!(next.get("tools").is_none());
         answer.send("你说要采矿。".into()).unwrap();
         assert!(matches!(event(&vision).await, Event::Uploaded(2)));

@@ -789,3 +789,32 @@ fn reflection_strips_ambient_context_and_cannot_be_used_as_a_normal_question() {
     assert!(turn.validate_request("test-model", &batch(), 0).is_err());
     assert_eq!(turn.finish(REPLY).unwrap(), REPLY);
 }
+
+#[tokio::test]
+async fn spoken_asides_localize_only_the_prose_within_the_same_input_budget() {
+    let mut gateway = Gateway::start(
+        "/responses",
+        StatusCode::OK,
+        json!({"status":"completed","output_text":"略"}).to_string(),
+    )
+    .await;
+    let settings = gateway.settings.clone();
+    let reply = tokio::task::spawn_blocking(move || {
+        azeroth_companion::assistant::smalltalk_in(
+            &settings,
+            false,
+            TOPIC,
+            &AtomicBool::new(false),
+            Some("ja-JP"),
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(reply.0, "略");
+    let body = gateway.one_request();
+    let policy = body["instructions"].as_str().unwrap();
+    assert!(policy.contains("日本語") && policy.contains("只输出略"));
+    assert!(!policy.contains("中文口语") && !policy.contains("骑行"));
+    assert!(policy.len() + TOPIC.len() <= 2400);
+}

@@ -712,6 +712,22 @@ impl Input {
         self.decoder.is_some() && !self.speaker.blocked()
     }
 
+    pub(super) fn mic_status(&self) -> &'static str {
+        if self.loading.is_some() || self.refreshing {
+            "正在准备"
+        } else if self.decoder.is_none() {
+            "安装或修复转写"
+        } else if self.speaker.blocked() {
+            "请检查声纹"
+        } else if self.device_warning().is_some() || self.device().is_none() {
+            "请检查设备"
+        } else if self.continuous {
+            "连续语音已开启"
+        } else {
+            "已就绪"
+        }
+    }
+
     fn job(&self, mode: Mode) -> Result<Job> {
         Ok(match mode {
             Mode::Test => Job::Test,
@@ -1853,6 +1869,85 @@ mod tests {
             InputEvent::Done(Ok(Outcome::Question("迟到的问题".into()))),
         );
         assert!(app.captions.is_empty() && app.request_id == 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn voice_chat_without_capture_keeps_history_and_recovers_from_role_failure() -> Result<()>
+    {
+        use axum::{Json, Router, http::StatusCode, routing::post};
+        use serde_json::{Value, json};
+        let (model, questions) = mpsc::channel();
+        let (role, lines) = mpsc::channel();
+        let api = Router::new()
+            .route(
+                "/v1/responses",
+                post(move |Json(body): Json<Value>| async move {
+                    model.send(body).unwrap();
+                    Json(json!({"output_text": "好，我记住青色的风筝了。"}))
+                }),
+            )
+            .route(
+                "/v1/audio/speech",
+                post(move |Json(body): Json<Value>| async move {
+                    role.send(body).unwrap();
+                    // Abort before opening a real audio device. The text reply and
+                    // the next turn must remain available if a role is offline.
+                    (StatusCode::SERVICE_UNAVAILABLE, "private-service-error")
+                }),
+            );
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = socket.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(socket, api).await.unwrap() });
+        let ctx = egui::Context::default();
+        let mut app = ready_microphone();
+        app.speech = true;
+        app.models = super::super::providers::Models::new(true);
+        app.settings.endpoint = format!("http://{addr}/v1/responses");
+        app.settings.model = "test".into();
+        app.narrator.test_local_voice(addr.port());
+        assert!(app.session.is_none() && app.auto_attach);
+        for (mode, question) in [
+            (Mode::Question, "风筝是青色的。"),
+            (Mode::Continuous, "刚才是什么颜色？"),
+        ] {
+            app.input.mode = mode;
+            app.input.continuous = mode == Mode::Continuous;
+            app.listening_cancel = Some(Arc::new(AtomicBool::new(false)));
+            app.input_event(&ctx, InputEvent::SpeechEnded(Instant::now()));
+            app.input_event(
+                &ctx,
+                InputEvent::Done(Ok(Outcome::Question(question.into()))),
+            );
+            assert!(app.pending_answer.is_some());
+            let started = Instant::now();
+            while app.pending_answer.is_some() || app.speaking_cancel.is_some() {
+                assert!(
+                    started.elapsed() < Duration::from_secs(20),
+                    "{}",
+                    app.notice
+                );
+                app.poll(&ctx);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let body = questions
+                .try_recv()
+                .with_context(|| format!("问答模型未收到问题 · {}", app.notice))?
+                .to_string();
+            assert!(body.contains(question) && !body.contains("input_image"));
+            let speech = lines
+                .try_recv()
+                .with_context(|| format!("角色未收到回复 · {}", app.notice))?;
+            assert_eq!(speech["input"], "好，我记住青色的风筝了。");
+            assert_eq!(speech["voice"], "ganyu-normal");
+            assert!(app.notice.contains("503") && !app.notice.contains("private-service-error"));
+            assert_eq!(app.history.last().unwrap().question, question);
+            if mode == Mode::Continuous {
+                assert!(app.input.ready());
+                assert!(body.contains("好，我记住青色的风筝了。"));
+            }
+        }
+        server.abort();
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

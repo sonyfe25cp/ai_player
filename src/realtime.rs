@@ -43,7 +43,7 @@ mod provider;
 mod reflection;
 pub use probe::{probe_frames, probe_frames_with_provider};
 pub use provider::{BAILIAN_MODEL, Provider, validate};
-pub use reflection::{reflect, smalltalk};
+pub use reflection::{reflect, smalltalk, smalltalk_in};
 
 pub struct VideoFrame {
     pub time: Instant,
@@ -1220,10 +1220,10 @@ impl<'a> Session<'a> {
             }
         }
         let instructions = plan.map(|plan| {
-            prompt["陪玩上下文（仅数据）"] = Value::String(plan.supplement);
-            let policy = plan.policy;
+            prompt["陪玩上下文（仅数据）"] = Value::String(plan.supplement.clone());
+            let policy = &plan.policy;
             if dialogue.is_some() {
-                return policy;
+                return plan.spoken_instructions(policy);
             }
             let moment = if question
                 .as_deref()
@@ -1233,7 +1233,7 @@ impl<'a> Session<'a> {
             } else {
                 ""
             };
-            format!("{INSTRUCTIONS}\n{policy}\n{moment}")
+            plan.spoken_instructions(&format!("{INSTRUCTIONS}\n{policy}\n{moment}"))
         });
         let skipped = Arc::new(AtomicBool::new(false));
         let dispatch = Some(Dispatch {

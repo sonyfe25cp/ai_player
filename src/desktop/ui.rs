@@ -75,7 +75,12 @@ pub(super) fn theme(context: &egui::Context) {
         PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into()))
             .join("Fonts");
     let mut fonts = egui::FontDefinitions::default();
-    for (name, file) in [("icons", "segmdl2.ttf"), ("yahei", "msyh.ttc")] {
+    for (name, file, index) in [
+        ("icons", "segmdl2.ttf", 1),
+        ("yahei", "msyh.ttc", 2),
+        ("korean", "malgun.ttf", 3),
+        ("thai", "tahoma.ttf", 4),
+    ] {
         if let Ok(font) = std::fs::read(font_dir.join(file)) {
             fonts
                 .font_data
@@ -84,7 +89,6 @@ pub(super) fn theme(context: &egui::Context) {
                 // Prefer CJK punctuation to the emoji fallbacks. Keep the icon
                 // font ahead of YaHei's private-use glyphs.
                 let entries = fonts.families.entry(family).or_default();
-                let index = if name == "icons" { 1 } else { 2 };
                 entries.insert(index.min(entries.len()), name.into());
             }
         }

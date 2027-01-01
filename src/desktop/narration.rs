@@ -3,16 +3,20 @@ use super::{
     ACCENT, App, Event, MUTED, audio, doubao, edge, egui, qwen, settings_path, system_voice, voice,
 };
 use anyhow::{Context, Result, ensure};
+use azeroth_companion::{
+    local_voice::{self, LocalVoice},
+    voice_packs::{self, Pack, default_pack},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{BufRead, BufReader},
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
 };
-
-const SAMPLE: &str = "先别急，咱们看看任务日志。嗯，还差两只小怪，打完就可以回去交任务啦！";
-const SAMPLE_EN: &str = "Hi, I'm Xideng. Where shall we go today?";
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 enum Engine {
@@ -20,6 +24,7 @@ enum Engine {
     Qwen,
     Windows,
     Doubao,
+    Local,
 }
 
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -34,6 +39,8 @@ struct Preferences {
     qwen_cpu_only: bool,
     style: usize,
     doubao: String,
+    #[serde(default)]
+    local: String,
 }
 
 impl Preferences {
@@ -55,15 +62,16 @@ impl Preferences {
                     Engine::Windows
                 },
                 windows: None,
-                edge: edge::VOICES[0].0.into(),
+                local: String::new(),
+                edge: default_pack().edge[0].0.into(),
                 allow_edge: false,
                 qwen: qwen::VOICES[0].0.into(),
                 qwen_cpu_only: false,
                 style: 0,
                 doubao: doubao::VOICES[0].0.into(),
             });
-        if !edge::VOICES.iter().any(|v| v.0 == prefs.edge) {
-            prefs.edge = edge::VOICES[0].0.into();
+        if voice_packs::edge_pack(&prefs.edge).is_none() {
+            prefs.edge = default_pack().edge[0].0.into();
         }
         if !qwen::VOICES.iter().any(|v| v.0 == prefs.qwen) {
             prefs.qwen = qwen::VOICES[0].0.into();
@@ -91,6 +99,9 @@ pub(super) struct Narrator {
     prefs: Preferences,
     voices: Vec<system_voice::Voice>,
     scan_error: Option<String>,
+    local: Vec<LocalVoice>,
+    local_error: Option<String>,
+    allow_local: bool,
     key: String,
     consent: bool,
     installed: bool,
@@ -105,6 +116,7 @@ pub(super) enum Speaker {
     Desktop(&'static str),
     Windows(String),
     Edge(String),
+    Local(LocalVoice),
     Qwen(String, usize, bool, Option<Arc<qwen::Resident>>),
     Doubao { speaker: String, key: String },
 }
@@ -115,6 +127,7 @@ impl Speaker {
         match self {
             Self::Desktop(lang) => voice::speak(&text, lang, cancel),
             Self::Edge(speaker) => edge::speak(&speaker, &text, cancel),
+            Self::Local(v) => speak_local(&v, &text, cancel, |wav| audio::play_wav(wav, cancel)),
             Self::Windows(id) => {
                 let wav = system_voice::synthesize(&id, &text, cancel)?;
                 audio::play_wav(&wav, cancel)
@@ -133,6 +146,59 @@ impl Speaker {
             }
         }
     }
+}
+
+// The bundled role services accept 80 Unicode characters per request.
+// Keep one worker and cancellation token for the whole answer. Finish each
+// segment before submitting more private text, including during barge-in.
+fn speak_local(
+    voice: &LocalVoice,
+    text: &str,
+    cancel: &AtomicBool,
+    mut play: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let bundled = matches!(voice.model.as_str(), "ganyu-vits" | "jingjing-breeze");
+    let mut remaining = text;
+    let mut played = false;
+    while !remaining.is_empty() {
+        ensure!(!cancel.load(Ordering::Relaxed), "语音已取消");
+        let (part, rest) = if bundled {
+            split_role_text(remaining)
+        } else {
+            (remaining, "")
+        };
+        remaining = rest;
+        if bundled && !part.contains(char::is_alphanumeric) {
+            continue;
+        }
+        let wav = voice
+            .synthesize(part.trim(), cancel)
+            .map_err(|err| anyhow::anyhow!("{}（端口 {}）· {err}", voice.name, voice.port))?;
+        ensure!(!cancel.load(Ordering::Relaxed), "语音已取消");
+        play(&wav)?;
+        played = true;
+    }
+    ensure!(played, "回复中没有可朗读的文字");
+    Ok(())
+}
+
+fn split_role_text(text: &str) -> (&str, &str) {
+    let Some((end, _)) = text.char_indices().nth(80) else {
+        return (text, "");
+    };
+    let prefix = &text[..end];
+    let mut sentence = None;
+    let mut pause = None;
+    for (index, ch) in prefix.char_indices().skip(19) {
+        if "。！？!?；;".contains(ch)
+            || (ch == '.' && text[index + 1..].starts_with(char::is_whitespace))
+        {
+            sentence = Some(index + ch.len_utf8());
+        } else if "，,、：:".contains(ch) || ch.is_whitespace() {
+            pause = Some(index + ch.len_utf8());
+        }
+    }
+    text.split_at(sentence.or(pause).unwrap_or(end))
 }
 
 // Captions include visual headings and Markdown. Speak the actual sentences.
@@ -174,8 +240,11 @@ impl Narrator {
     pub fn new() -> Self {
         let installed = qwen::installed();
         let edge_installed = edge::installed();
-        Self {
+        let mut n = Self {
             prefs: Preferences::load(installed, edge_installed),
+            local: Vec::new(),
+            local_error: None,
+            allow_local: false,
             voices: Vec::new(),
             scan_error: None,
             key: String::new(),
@@ -186,6 +255,56 @@ impl Narrator {
             installing: false,
             progress: String::new(),
             previewing: false,
+        };
+        n.reload_local();
+        n
+    }
+
+    fn reload_local(&mut self) {
+        self.allow_local = false;
+        let result = settings_path()
+            .context("找不到本地设置目录")
+            .and_then(|p| local_voice::load(&p.with_file_name("local-voices.json")));
+        self.local_error = result.as_ref().err().map(ToString::to_string);
+        self.local = result.unwrap_or_default();
+        if self.prefs.local.is_empty()
+            && let Some(first) = self.local.first()
+        {
+            self.prefs.local.clone_from(&first.id);
+        }
+    }
+
+    fn local_voice(&self) -> Option<&LocalVoice> {
+        self.local.iter().find(|v| v.id == self.prefs.local)
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_local_voice(&mut self, port: u16) {
+        self.local =
+            serde_json::from_str(include_str!("../../data/examples/ganyu-voices.json")).unwrap();
+        self.local[0].port = port;
+        self.prefs.engine = Engine::Local;
+        self.prefs.local.clone_from(&self.local[0].id);
+        self.allow_local = true;
+    }
+
+    pub(super) fn playback_status(&self) -> &str {
+        if self.prefs.engine == Engine::Local {
+            if !self.ready() {
+                return if self.local_voice().is_some() {
+                    "角色待授权"
+                } else {
+                    "角色待配置"
+                };
+            }
+            return &self.local_voice().expect("ready role").name;
+        }
+        match self.active() {
+            Engine::Windows => "Windows",
+            Engine::Edge => "微软",
+            Engine::Qwen => "千问",
+            Engine::Doubao => "豆包",
+            Engine::Local => unreachable!(),
         }
     }
 
@@ -227,6 +346,7 @@ impl Narrator {
             Engine::Edge => self.edge_installed && self.prefs.allow_edge,
             Engine::Qwen => self.installed,
             Engine::Windows => true,
+            Engine::Local => self.allow_local && self.local_voice().is_some(),
             Engine::Doubao => self.consent && !self.key.trim().is_empty(),
         }
     }
@@ -255,6 +375,9 @@ impl Narrator {
         };
         let speaker = match engine {
             Engine::Edge => Speaker::Edge(self.prefs.edge.clone()),
+            Engine::Local => {
+                Speaker::Local(self.local_voice().expect("active local voice").clone())
+            }
             Engine::Doubao => Speaker::Doubao {
                 speaker: self.prefs.doubao.clone(),
                 key: self.key.clone(),
@@ -276,17 +399,67 @@ impl Narrator {
         )
     }
 
-    fn sample(&self, lang: &str) -> &'static str {
-        if self.prefs.engine == Engine::Windows
-            && self
-                .windows_voice(lang)
-                .map_or(lang, |v| &v.language)
-                .starts_with("en-")
-        {
-            SAMPLE_EN
-        } else {
-            SAMPLE
+    fn pack(&self, engine: Engine, lang: &str) -> Option<&'static Pack<'static>> {
+        match engine {
+            Engine::Edge => voice_packs::edge_pack(&self.prefs.edge),
+            Engine::Qwen => voice_packs::find(qwen::locale(&self.prefs.qwen)),
+            Engine::Windows => {
+                let locale = self
+                    .windows_voice(lang)
+                    .map_or(lang, |v| v.language.as_str());
+                voice_packs::for_system_voice(locale)
+            }
+            Engine::Local => self
+                .local_voice()
+                .and_then(|v| voice_packs::find(&v.locale)),
+            Engine::Doubao => Some(default_pack()),
         }
+    }
+
+    // Use the authorized engine for answers, even when the picker is showing
+    // a preview-only voice. Never ask a fallback voice to read the wrong language.
+    pub(super) fn reply_locale(&self, lang: &str) -> Option<&'static str> {
+        self.pack(self.active(), lang).map(|p| p.locale)
+    }
+
+    fn sample(&self, lang: &str) -> &'static str {
+        self.pack(self.prefs.engine, lang)
+            .unwrap_or_else(default_pack)
+            .sample
+    }
+
+    fn edge_language_picker(&mut self, ui: &mut egui::Ui) {
+        let current = voice_packs::edge_pack(&self.prefs.edge).unwrap_or_else(default_pack);
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(MUTED, "播报语言");
+            egui::ComboBox::from_id_salt("edge-language")
+                .width(252.)
+                .selected_text(current.name)
+                .show_ui(ui, |ui| {
+                    for p in voice_packs::PACKS.iter() {
+                        let selected = p.locale == current.locale;
+                        if ui.selectable_label(selected, p.name).clicked() && !selected {
+                            self.prefs.edge = p.edge[0].0.to_owned();
+                        }
+                    }
+                });
+        });
+    }
+
+    fn local_picker(&mut self, ui: &mut egui::Ui) {
+        let label = self
+            .local_voice()
+            .map(|v| v.name.as_str())
+            .unwrap_or("请选择角色音色");
+        egui::ComboBox::from_id_salt("local-voice")
+            .width(252.)
+            .truncate()
+            .selected_text(label)
+            .show_ui(ui, |ui| {
+                for v in &self.local {
+                    ui.selectable_value(&mut self.prefs.local, v.id.clone(), &v.name);
+                }
+            });
     }
 
     fn windows_picker(&mut self, ui: &mut egui::Ui, lang: &str) {
@@ -361,7 +534,14 @@ impl App {
         };
     }
 
+    pub(super) fn speech_locale(&self) -> Option<&'static str> {
+        self.speech
+            .then(|| self.narrator.reply_locale(self.input.language))
+            .flatten()
+    }
+
     pub(super) fn voice_controls(&mut self, ui: &mut egui::Ui) {
+        let old_locale = self.speech_locale();
         if ui.checkbox(&mut self.speech, "启用语音播报").changed() && !self.speech {
             self.stop_speech();
             self.narrator.resident = None;
@@ -377,21 +557,38 @@ impl App {
                 (Engine::Qwen, "千问"),
                 (Engine::Windows, "Windows"),
                 (Engine::Doubao, "豆包"),
+                (Engine::Local, "本地角色"),
             ] {
                 ui.selectable_value(&mut n.prefs.engine, engine, name);
             }
         });
         if n.prefs.engine != before.engine {
             n.consent = false;
+            n.allow_local = false;
+        }
+        if n.prefs.engine == Engine::Edge {
+            n.edge_language_picker(ui);
         }
         let mut preview = false;
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(MUTED, "播报音色");
             match n.prefs.engine {
                 Engine::Windows => n.windows_picker(ui, self.input.language),
+                Engine::Local => {
+                    n.local_picker(ui);
+                    if n.prefs.local != before.local {
+                        n.allow_local = false;
+                    }
+                }
                 Engine::Edge | Engine::Qwen | Engine::Doubao => {
                     let (voices, selected) = match n.prefs.engine {
-                        Engine::Edge => (edge::VOICES, &mut n.prefs.edge),
+                        Engine::Edge => (
+                            voice_packs::edge_pack(&n.prefs.edge)
+                                .unwrap_or_else(default_pack)
+                                .edge
+                                .as_slice(),
+                            &mut n.prefs.edge,
+                        ),
                         Engine::Qwen => (qwen::VOICES, &mut n.prefs.qwen),
                         _ => (doubao::VOICES, &mut n.prefs.doubao),
                     };
@@ -420,7 +617,44 @@ impl App {
                 .on_hover_text(n.sample(self.input.language))
                 .clicked();
         });
+        if let Some(p) = n.pack(n.prefs.engine, self.input.language)
+            && p.locale != "zh-CN"
+        {
+            ui.colored_label(
+                MUTED,
+                format!(
+                    "启用后，模型问答和解说使用{}。本机固定提示保留原文。",
+                    p.name
+                ),
+            );
+        }
         match n.prefs.engine {
+            Engine::Local => {
+                ui.colored_label(
+                    MUTED,
+                    "甘雨和鲸鱼娘请先运行随包提供的 roles.cmd，启动服务后重新读取音色。",
+                );
+                if ui.button("重新读取 local-voices.json").clicked() {
+                    n.reload_local();
+                }
+                if let Some(error) = &n.local_error {
+                    ui.colored_label(ACCENT, error);
+                } else if let Some(v) = n.local_voice() {
+                    ui.label(format!(
+                        "127.0.0.1:{}  ·  {}  ·  {}",
+                        v.port, v.model, v.voice
+                    ));
+                    ui.colored_label(MUTED, "请确认本机服务可信。试听和播报都会发送文字给它。");
+                    ui.checkbox(&mut n.allow_local, "本次允许使用这个本地角色");
+                } else if n.local.is_empty() {
+                    ui.colored_label(
+                        MUTED,
+                        r"请在 %LOCALAPPDATA%\Xideng\local-voices.json 配置音色并重新读取。",
+                    );
+                } else {
+                    ui.colored_label(ACCENT, "先前选择的角色已移除，请重新选择播报音色。");
+                }
+            }
             Engine::Doubao => {
                 if ui
                     .add(
@@ -531,12 +765,108 @@ impl App {
             self.start_speech(ui.ctx(), None, None);
         }
         self.narrator.prepare(ui.ctx(), self.speech);
+        if old_locale.unwrap_or("zh-CN") != self.speech_locale().unwrap_or("zh-CN") {
+            // Discard live requests still using the old locale. An ordinary
+            // pending answer may still be displayed with speech suppressed.
+            self.interrupt_agent();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_edge_voice_round_trips_and_previews_without_sharing_an_answer() -> Result<()> {
+        let mut n = Narrator::new();
+        n.installed = true;
+        n.edge_installed = true;
+        n.prefs = Preferences::restore(None, false, true);
+        for pack in voice_packs::PACKS.iter() {
+            for &(id, _) in &pack.edge {
+                n.prefs.edge = id.into();
+                n.prefs.allow_edge = false;
+                let saved = serde_json::to_vec(&n.prefs)?;
+                n.prefs = Preferences::restore(Some(&saved), true, true);
+                let (preview, sample) = n.utterance("zh-CN", None);
+                assert!(matches!(preview, Speaker::Edge(v) if v == id));
+                assert_eq!(sample, pack.sample);
+                assert_eq!(n.reply_locale("zh-CN"), Some("zh-CN"));
+                let answer = || Some("private".to_owned());
+                assert!(matches!(
+                    n.utterance("zh-CN", answer()).0,
+                    Speaker::Qwen(..)
+                ));
+                n.prefs.allow_edge = true;
+                assert_eq!(n.reply_locale("zh-CN"), Some(pack.locale));
+                assert!(matches!(n.utterance("zh-CN", answer()).0, Speaker::Edge(v) if v == id));
+            }
+        }
+        let mut old = serde_json::to_value(n.prefs)?;
+        old.as_object_mut().unwrap().remove("local");
+        old["edge"] = "gone".into();
+        let restored = Preferences::restore(Some(&serde_json::to_vec(&old)?), true, true);
+        assert_eq!(restored.edge, "zh-CN-XiaoxiaoNeural");
+        assert!(restored.local.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn local_pack_requires_fresh_consent_and_never_enables_edge() -> Result<()> {
+        let mut n = Narrator::new();
+        n.prefs = Preferences::restore(None, false, true);
+        n.prefs.engine = Engine::Local;
+        n.prefs.allow_edge = true;
+        n.installed = false;
+        n.local = vec![LocalVoice {
+            id: "demo".into(),
+            name: "本机".into(),
+            locale: "ja-JP".into(),
+            port: 18888,
+            model: "voice".into(),
+            voice: "custom".into(),
+        }];
+        n.prefs.local = "demo".into();
+        assert!(!n.can_preview() && n.active() == Engine::Windows);
+        n.allow_local = true;
+        let (speaker, sample) = n.utterance("zh-CN", None);
+        assert!(matches!(speaker, Speaker::Local(v) if v.voice == "custom"));
+        assert_eq!(sample, voice_packs::find("ja-JP").unwrap().sample);
+        let saved = serde_json::to_string(&n.prefs)?;
+        assert!(!saved.contains("allow_local") && !saved.contains("custom"));
+        n.prefs.local = "missing".into();
+        assert_eq!(n.reply_locale("zh-CN"), Some("zh-CN"));
+        assert!(!n.can_preview() && n.active() == Engine::Windows);
+        n.reload_local();
+        assert!(!n.allow_local);
+        Ok(())
+    }
+
+    #[test]
+    fn qwen_uses_native_samples_and_windows_uses_language_fallback() {
+        let mut n = Narrator::new();
+        n.prefs = Preferences::restore(None, true, false);
+        n.installed = true;
+        for &(id, _) in qwen::VOICES {
+            n.prefs.qwen = id.into();
+            let pack = voice_packs::find(qwen::locale(id)).unwrap();
+            assert_eq!(n.reply_locale("zh-CN"), Some(pack.locale));
+            assert_eq!(n.utterance("zh-CN", None).1, pack.sample);
+        }
+        n.prefs.engine = Engine::Windows;
+        n.voices.push(system_voice::Voice {
+            id: "australia".into(),
+            name: "test".into(),
+            language: "en-AU".into(),
+            female: true,
+        });
+        n.prefs.windows = Some("australia".into());
+        assert_eq!(
+            n.utterance("zh-CN", None).1,
+            voice_packs::find("en-US").unwrap().sample
+        );
+    }
 
     #[test]
     fn qwen_backend_preference_is_backward_compatible_and_applies_to_each_utterance() -> Result<()>
@@ -582,10 +912,10 @@ mod tests {
         n.prefs.engine = Engine::Edge;
         n.edge_installed = true;
         n.installed = true;
-        n.prefs.edge = edge::VOICES[1].0.to_owned();
+        n.prefs.edge = default_pack().edge[1].0.to_owned();
         let (preview, sample) = n.utterance("zh-CN", None);
-        assert!(matches!(preview, Speaker::Edge(id) if id == edge::VOICES[1].0));
-        assert_eq!(sample, SAMPLE);
+        assert!(matches!(preview, Speaker::Edge(id) if id == default_pack().edge[1].0));
+        assert_eq!(sample, default_pack().sample);
         let answer = || Some("任务进度".to_string());
         assert!(matches!(
             n.utterance("zh-CN", answer()).0,
@@ -599,7 +929,7 @@ mod tests {
         n.prefs = Preferences::restore(Some(&saved), true, true);
         assert_eq!(n.prefs.style, 2);
         assert!(
-            matches!(n.utterance("zh-CN", answer()).0, Speaker::Edge(id) if id == edge::VOICES[1].0)
+            matches!(n.utterance("zh-CN", answer()).0, Speaker::Edge(id) if id == default_pack().edge[1].0)
         );
         n.prefs.engine = Engine::Doubao;
         assert!(matches!(
@@ -624,6 +954,76 @@ mod tests {
         );
         assert_eq!(spoken_text("建议不要冲。"), "建议不要冲。");
         assert_eq!(spoken_text(&"云".repeat(400)).chars().count(), 350);
+    }
+
+    #[test]
+    fn role_segments_respect_unicode_and_prefer_complete_sentences() {
+        let first = format!("{}？", "话".repeat(41));
+        let next = format!("{}，{}", "风".repeat(32), "雨".repeat(68));
+        let text = format!("{first}{next}");
+        let (head, tail) = split_role_text(&text);
+        assert_eq!(head, first);
+        assert_eq!(tail, next);
+        assert_eq!(split_role_text(tail).0, format!("{}，", "风".repeat(32)));
+        for n in [1, 79, 80, 81, 160, 350] {
+            let answer = "灯🕯".repeat(n).chars().take(n).collect::<String>();
+            let mut rest = answer.as_str();
+            let mut full = String::new();
+            while !rest.is_empty() {
+                let (part, tail) = split_role_text(rest);
+                assert!((1..=80).contains(&part.chars().count()));
+                full.push_str(part);
+                rest = tail;
+            }
+            assert_eq!(full, answer);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn role_segments_play_in_order_and_cancel_before_sending_more_text() -> Result<()> {
+        use axum::{Json, Router, routing::post};
+        use std::sync::mpsc;
+        let (tx, rx) = mpsc::channel();
+        let api = Router::new().route("/v1/audio/speech", post(move |Json(body): Json<serde_json::Value>| async move {
+            tx.send(body).unwrap();
+            b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\xc0\x5d\0\0\x80\xbb\0\0\x02\0\x10\0data\x04\0\0\0\x01\0\x02\0".to_vec()
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut n = Narrator::new();
+            n.test_local_voice(port);
+            let v = n.local_voice().unwrap();
+            let text = format!("{}{}{}", "甲".repeat(80), "乙".repeat(80), "丙".repeat(8));
+            for interrupt in [false, true] {
+                let mut heard = String::new();
+                let cancel = AtomicBool::new(false);
+                let result = speak_local(v, &text, &cancel, |wav| {
+                    assert_eq!(&wav[..4], b"RIFF");
+                    let request = rx.try_recv()?;
+                    assert_eq!(request["model"], v.model);
+                    assert_eq!(request["voice"], v.voice);
+                    let part = request["input"].as_str().unwrap();
+                    assert!(part.chars().count() <= 80);
+                    heard.push_str(part);
+                    cancel.store(interrupt, Ordering::Relaxed);
+                    Ok(())
+                });
+                if interrupt {
+                    assert!(result.unwrap_err().to_string().contains("取消"));
+                    assert_eq!(heard, "甲".repeat(80));
+                } else {
+                    result?;
+                    assert_eq!(heard, text);
+                }
+                assert!(rx.try_recv().is_err());
+            }
+            Ok(())
+        })
+        .await??;
+        server.abort();
+        Ok(())
     }
 
     #[test]

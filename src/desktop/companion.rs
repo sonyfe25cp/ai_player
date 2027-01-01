@@ -266,6 +266,7 @@ impl Companion {
             observed,
             memory,
             voice,
+            reply_locale: None,
             tools_enabled: self.tools,
             dialogue: None,
             decision: None,
@@ -1088,9 +1089,10 @@ impl App {
             .then(|| super::current_snapshot(self.session.as_ref(), self.snapshot.as_deref()))
             .flatten()
             .map(|f| &f.result);
-        let context = self
+        let mut context = self
             .companion
             .context(model, &binding, query, observed, voice, &[]);
+        context.reply_locale = self.speech_locale();
         (binding, context)
     }
 

@@ -401,6 +401,7 @@ impl Companion {
             game: b.scope.game().into(),
             model: model.into(),
             voice,
+            reply_locale: None,
             memory: draft.memory.clone(),
             observed: Value::Null,
             tools_enabled: false,

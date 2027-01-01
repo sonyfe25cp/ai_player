@@ -164,7 +164,8 @@ impl BackgroundTask {
         settings: &Settings,
         payload: &str,
         cancel: &AtomicBool,
-    ) -> Result<Turn> {
+        locale: Option<&str>,
+    ) -> Result<(Turn, String)> {
         let start = Instant::now();
         active(cancel, start)?;
         let model = settings.model.trim();
@@ -184,13 +185,22 @@ impl BackgroundTask {
         };
         let turn =
             Turn::begin(context, mode, payload, 0).map_err(|_| anyhow!("无法启动 Pi 后台请求"))?;
-        let policy = &turn.plan().policy;
+        let base = &turn.plan().policy;
+        let policy = match (self, locale.and_then(crate::voice_packs::find)) {
+            (Self::Smalltalk, Some(p)) if p.locale != "zh-CN" => format!(
+                "{}\n仅正文用{}。编号、话题标签和略保持原样。{}",
+                base.replace("中文口语", "口语"),
+                p.name,
+                p.guidance
+            ),
+            _ => base.clone(),
+        };
         ensure!(
             !policy.trim().is_empty() && policy.len() + payload.len() <= limit,
             "后台指令无效或输入过长"
         );
         active(cancel, start)?;
-        Ok(turn)
+        Ok((turn, policy))
     }
 
     pub(crate) fn usage(self, value: &Value) -> Result<Option<u64>> {
@@ -218,6 +228,7 @@ pub fn reflect(
         allow_remote_http,
         payload,
         cancel,
+        None,
     )
 }
 
@@ -228,12 +239,23 @@ pub fn smalltalk(
     payload: &str,
     cancel: &AtomicBool,
 ) -> Result<(String, Option<u64>)> {
+    smalltalk_in(settings, allow_remote_http, payload, cancel, None)
+}
+
+pub fn smalltalk_in(
+    settings: &Settings,
+    allow_remote_http: bool,
+    payload: &str,
+    cancel: &AtomicBool,
+    locale: Option<&str>,
+) -> Result<(String, Option<u64>)> {
     run(
         BackgroundTask::Smalltalk,
         settings,
         allow_remote_http,
         payload,
         cancel,
+        locale,
     )
 }
 
@@ -244,12 +266,12 @@ fn run(
     allow_remote_http: bool,
     payload: &str,
     cancel: &AtomicBool,
+    locale: Option<&str>,
 ) -> Result<(String, Option<u64>)> {
     let start = Instant::now();
     let url = endpoint_for(&settings.endpoint, allow_remote_http)?;
-    let turn = task.begin(settings, payload, cancel)?;
+    let (turn, policy) = task.begin(settings, payload, cancel, locale)?;
     let model = settings.model.trim();
-    let policy = &turn.plan().policy;
     let responses = url.path().ends_with("/responses");
     let body = if responses {
         // CC Switch Responses gateways may require SSE. The shared decoder

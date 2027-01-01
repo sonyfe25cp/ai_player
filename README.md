@@ -14,6 +14,12 @@
 
 另 8 项真实环境用例未执行；真实游戏、音频设备和上线性能待验证。M6 两小时虚拟连续观测 15/15 探针、本机识别服务断连降级和证据复核均通过 CI；M5 授权操作新增实现只在独立离线沙盒验证（28/28 探针）。合成数据和 CI 不代表真实客户端操作或硬件时延。完整各轮结果见 [质量报告](docs/quality.md) 与 [发布前验证清单](docs/release-readiness.md)。
 
+## 实验功能 · Mac 与 Windows 语音对话
+
+[Mac 原生版](scripts/mac/README.md)复用 Rust 问答与知识检索，支持单窗口文字识别、快捷键、连续语音、选音色和浮窗。Windows 在原版界面提供语音对话入口。两端均可在没有游戏画面时聊天。鲸鱼娘和甘雨在各自的设备上合成，Windows 用户参见[本地角色安装](scripts/windows-roles/README.md)。
+
+Windows 进入 **设置 → 语音播报 → 声音与试听**，选择微软的 16 组语言与地区、39 个音色，或选择千问的 9 个离线音色。模型问答和解说可跟随播报语言。本地角色接口需另备兼容服务。详见[语言包、实测范围和接入方法](docs/voice-packs.md)。模型、参考音和个人配置需另行准备。
+
 ## 0.19 后续实验：视频专项复盘
 
 - [任务、刷怪、战场与九职业视频专项](docs/video-study.md)：12 份公开教学字幕提炼，新增离线复盘 CLI、五小时虚拟观测与独立棋盘执行验证。并非实服自动化或真实视频帧识别；代码基线 [465806c](https://github.com/sonyfe25cp/ai_player/commit/465806c67ce07bb155b970d2af09caf0c5b1bbf9) 的 [GitHub Actions](https://github.com/sonyfe25cp/ai_player/actions/runs/53012778219)：Linux 362/362、95.1371%；Windows 675/675、85.2947%（另 8 项真实环境用例未执行）；Pi 49/49、95.53%。详见[质量报告](docs/quality.md)。

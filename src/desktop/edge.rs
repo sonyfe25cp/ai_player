@@ -1,7 +1,8 @@
 //! The optional Edge helper receives only the utterance over stdin. MP3 and
 //! decoded PCM stay in memory; the regular speech watchdog owns the child.
-use super::{audio, settings_path, voice};
+use super::{audio, voice};
 use anyhow::{Context, Result, ensure};
+use azeroth_companion::voice_packs;
 use std::{
     io::{ErrorKind, Read},
     os::windows::process::CommandExt,
@@ -23,11 +24,6 @@ use symphonia::{
     },
     default::{codecs::MpaDecoder, formats::MpaReader},
 };
-
-pub(super) const VOICES: &[(&str, &str)] = &[
-    ("zh-CN-XiaoxiaoNeural", "晓晓  ·  亲切女声"),
-    ("zh-CN-XiaoyiNeural", "晓伊  ·  活泼女声"),
-];
 
 const SYNTHESIZE: &str = r#"
 import asyncio, os, sys, urllib.parse, urllib.request
@@ -57,7 +53,7 @@ asyncio.run(main())
 "#;
 
 fn folder() -> Option<PathBuf> {
-    Some(settings_path()?.with_file_name("edge-tts-7.4.2"))
+    voice::component("edge-tts-7.4.2")
 }
 
 pub(super) fn installed() -> bool {
@@ -95,7 +91,7 @@ fn synthesize(
     packets: mpsc::Sender<Vec<u8>>,
 ) -> Result<()> {
     ensure!(
-        VOICES.iter().any(|v| v.0 == speaker),
+        voice_packs::edge_pack(speaker).is_some(),
         "请选择有效的微软音色"
     );
     ensure!(!text.trim().is_empty(), "朗读内容为空");
@@ -231,18 +227,14 @@ mod tests {
     fn online_samples_decode_without_playback() -> Result<()> {
         ensure!(installed(), "请先安装微软在线语音组件");
         let python = folder().unwrap().join("python.exe");
-        for &(speaker, _) in VOICES {
-            let (tx, rx) = mpsc::channel();
-            synthesize(
-                &python,
-                speaker,
-                "你好，我是溪灯。",
-                &AtomicBool::new(false),
-                tx,
-            )?;
-            let pcm: Vec<_> = rx.into_iter().flatten().collect();
-            assert!(pcm.len() > 24_000 && pcm.iter().any(|&v| v != 0));
-            println!("{speaker}: {} samples", pcm.len() / 2);
+        for pack in voice_packs::PACKS.iter() {
+            for &(speaker, _) in &pack.edge {
+                let (tx, rx) = mpsc::channel();
+                synthesize(&python, speaker, pack.sample, &AtomicBool::new(false), tx)?;
+                let pcm: Vec<_> = rx.into_iter().flatten().collect();
+                assert!(pcm.len() > 24_000 && pcm.iter().any(|&v| v != 0));
+                println!("{speaker}: {} samples", pcm.len() / 2);
+            }
         }
         Ok(())
     }

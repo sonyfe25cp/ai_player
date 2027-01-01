@@ -286,7 +286,7 @@ impl App {
             }
             match self.models.source {
                 Source::Local => {
-                    ui.colored_label(MUTED, "使用本机识别和游戏词表。");
+                    ui.colored_label(MUTED, "仅查询本机识别和游戏词表。自由聊天请选「手动填写」或接入 CC Switch。");
                 }
                 Source::Switch => self.switch_controls(ui),
                 Source::Manual => self.manual_controls(ui),
@@ -471,7 +471,9 @@ impl App {
 
     fn finish_manual_edit(&mut self, focused: bool) {
         if matches!(self.models.image_check, Check::Editing) {
-            if self.models.chat_provider.is_bailian() {
+            // A voice-only model needs neither an image nor a video probe.
+            // Explicit capability tests and independent stream edits still work.
+            if self.models.chat_provider.is_bailian() || !self.auto_attach {
                 self.models.image_check = Check::Idle;
                 return;
             }
@@ -517,10 +519,11 @@ impl App {
                 MUTED,
                 "Chat Completions 可填基础地址，Responses 请填完整的 /responses 路径。",
             );
-            ui.colored_label(
-                MUTED,
-                "结束编辑后用合成图自动检测，可能计费。提问时是否附图由上方开关控制。",
-            );
+            ui.colored_label(MUTED, if self.auto_attach {
+                "结束编辑后用合成图自动检测，可能计费。只需语音或文字问答时，可先关闭上方自动附图。"
+            } else {
+                "自动附图已关。填写后点「测试文字连接」，不会自动检测图片或视频。"
+            });
         }
         let (changed, focused) = ui
             .push_id(("chat", provider.label()), |ui| {
@@ -905,6 +908,23 @@ mod tests {
         std::fs::remove_file(file)?;
         std::fs::remove_dir(dir)?;
         Ok(())
+    }
+
+    #[test]
+    fn voice_only_manual_model_does_not_queue_automatic_media_probes() {
+        let mut app = App::new();
+        app.models = Models::new(true);
+        app.auto_attach = false;
+        app.settings.endpoint = "http://127.0.0.1:1234/v1".into();
+        app.settings.model = "local-chat".into();
+        app.finish_hidden_model_edits();
+        assert_eq!(app.voice_chat_model_status(), "已配置");
+        assert!(matches!(app.models.image_check, Check::Idle));
+        assert!(matches!(app.models.stream_check, Check::Idle));
+        assert!(matches!(app.models.text_check, Check::Idle));
+        app.models.queue_checks();
+        assert!(matches!(app.models.image_check, Check::Queued));
+        assert!(matches!(app.models.stream_check, Check::Queued));
     }
 
     #[test]

@@ -19,6 +19,16 @@ use windows::Win32::UI::{
     WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, WM_HOTKEY},
 };
 
+// Ordinary tests never discover an installed runtime via user settings.
+// Opt-in hardware tests must explicitly name the component directory.
+pub(super) fn component(name: &str) -> Option<std::path::PathBuf> {
+    if cfg!(test) {
+        let root = std::path::PathBuf::from(std::env::var_os("XIDENG_TEST_VOICE_DIR")?);
+        return root.is_absolute().then(|| root.join(name));
+    }
+    Some(super::settings_path()?.with_file_name(name))
+}
+
 const SETUP: &str = r#"
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'

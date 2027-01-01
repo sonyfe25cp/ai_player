@@ -2,7 +2,7 @@
 //! listening sockets, silent inference or temporary audio files.
 mod cadence;
 mod process;
-use super::{audio, egui, settings_path, voice};
+use super::{audio, egui, voice};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     io::Read,
@@ -28,12 +28,23 @@ pub(super) const VOICES: &[(&str, &str)] = &[
     ("uncle_fu", "福叔  ·  浑厚男声"),
     ("dylan", "迪伦  ·  京味男声"),
     ("eric", "艾瑞克  ·  川味男声"),
+    ("ryan", "Ryan  ·  英语活力男声"),
+    ("aiden", "Aiden  ·  英语清朗男声"),
+    ("ono_anna", "Ono Anna  ·  日语轻快女声"),
+    ("sohee", "Sohee  ·  韩语温暖女声"),
 ];
 
-// Keep the language and pace independent of the mood. The Windows CLI
-// receives argv in the active code page, so only stdin can carry UTF-8.
-const DELIVERY: &str =
-    "Speak clear Standard Mandarin (Putonghua) at a steady, normal conversational pace.";
+// Use each CustomVoice speaker's native language. Keep the original
+// Mandarin default for existing preferences. command_in validates the ID.
+pub(super) fn locale(speaker: &str) -> &'static str {
+    match speaker {
+        "ryan" | "aiden" => "en-US",
+        "ono_anna" => "ja-JP",
+        "sohee" => "ko-KR",
+        _ => "zh-CN",
+    }
+}
+
 pub(super) const STYLES: &[(&str, &str)] = &[
     ("亲切聊天", "Sound warm and friendly."),
     ("轻声陪伴", "Sound gentle and reassuring."),
@@ -42,7 +53,7 @@ pub(super) const STYLES: &[(&str, &str)] = &[
 ];
 
 fn folder() -> Option<PathBuf> {
-    Some(settings_path()?.with_file_name("qwen3-tts-v1"))
+    voice::component("qwen3-tts-v1")
 }
 
 pub(super) fn installed() -> bool {
@@ -75,7 +86,16 @@ fn command_in(dir: PathBuf, speaker: &str, style: usize, cpu_only: bool) -> Resu
         "请选择有效的千问音色"
     );
     let mood = STYLES.get(style).context("请选择有效的说话风格")?.1;
-    let instruction = format!("{DELIVERY} {mood}");
+    // Windows argv uses the active code page. Keep instructions in ASCII
+    // and send the UTF-8 utterance through stdin.
+    let (lang, pronunciation) = match locale(speaker) {
+        "en-US" => ("english", "American English"),
+        "ja-JP" => ("japanese", "Japanese"),
+        "ko-KR" => ("korean", "Korean"),
+        _ => ("chinese", "Standard Mandarin (Putonghua)"),
+    };
+    let instruction =
+        format!("Speak clear {pronunciation} at a steady, normal conversational pace. {mood}");
     let mut command = Command::new(dir.join(EXE));
     if cpu_only {
         // Override only this child. Otherwise keep the installed backend's
@@ -90,7 +110,7 @@ fn command_in(dir: PathBuf, speaker: &str, style: usize, cpu_only: bool) -> Resu
             "--codec",
             CODEC,
             "--lang",
-            "chinese",
+            lang,
             "--speaker",
             speaker,
             "--instruct",
@@ -400,7 +420,7 @@ pub(super) fn speak(
                     None => generate(speaker, style, cpu_only, text, cancel, tx),
                 },
             );
-        let played = cadence::play(rx, text, cancel);
+        let played = cadence::play(rx, text, locale(speaker), cancel);
         if played.is_err() && !generator.is_finished() {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -419,15 +439,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_moods_keep_the_selected_speaker_and_shared_delivery() -> Result<()> {
-        for &(speaker, _) in VOICES {
+    fn all_moods_keep_the_selected_speaker_and_native_language() -> Result<()> {
+        let mandarin = "Standard Mandarin (Putonghua)";
+        let voices = [
+            ("serena", "zh-CN", "chinese", mandarin),
+            ("vivian", "zh-CN", "chinese", mandarin),
+            ("uncle_fu", "zh-CN", "chinese", mandarin),
+            ("dylan", "zh-CN", "chinese", mandarin),
+            ("eric", "zh-CN", "chinese", mandarin),
+            ("ryan", "en-US", "english", "American English"),
+            ("aiden", "en-US", "english", "American English"),
+            ("ono_anna", "ja-JP", "japanese", "Japanese"),
+            ("sohee", "ko-KR", "korean", "Korean"),
+        ];
+        assert_eq!(VOICES.len(), voices.len());
+        for (speaker, tag, lang, pronunciation) in voices {
+            assert_eq!(locale(speaker), tag);
             for (style, &(_, mood)) in STYLES.iter().enumerate() {
                 let cmd = command_in(PathBuf::from("voices"), speaker, style, false)?;
                 let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
                 let value = |flag| args[args.iter().position(|&s| s == flag).unwrap() + 1];
                 assert_eq!(value("--speaker"), speaker);
-                assert_eq!(value("--lang"), "chinese");
-                assert_eq!(value("--instruct"), format!("{DELIVERY} {mood}"));
+                assert_eq!(value("--lang"), lang);
+                assert_eq!(
+                    value("--instruct"),
+                    format!(
+                        "Speak clear {pronunciation} at a steady, normal conversational pace. {mood}"
+                    )
+                );
                 assert!(value("--instruct").is_ascii());
                 assert_eq!(value("--seed"), "42");
                 assert_eq!(value("--temp"), "0.75");
@@ -435,6 +474,8 @@ mod tests {
                 assert_eq!(value("--codec-chunk-dur"), "0.32");
             }
         }
+        assert!(command_in(PathBuf::from("voices"), "unknown", 0, false).is_err());
+        assert!(command_in(PathBuf::from("voices"), "ryan", STYLES.len(), false).is_err());
         Ok(())
     }
 
@@ -529,21 +570,21 @@ mod tests {
     #[ignore = "requires an installed Qwen3-TTS voice pack, no playback"]
     fn local_conversation_voices() -> Result<()> {
         let mut previous = Vec::new();
-        for (name, style) in [("serena", 0), ("serena", 1), ("vivian", 2)] {
+        let chinese = "先别急，咱们看看任务日志。";
+        for (name, style, text) in [
+            ("serena", 0, chinese),
+            ("serena", 1, chinese),
+            ("vivian", 2, chinese),
+            ("ryan", 0, "Let's take a look at your quest log."),
+            ("aiden", 1, "Let's take a look at your quest log."),
+            ("ono_anna", 2, "まずはクエストログを確認しましょう。"),
+            ("sohee", 3, "먼저 퀘스트 목록을 확인해 볼까요?"),
+        ] {
             let start = std::time::Instant::now();
             let (tx, rx) = mpsc::sync_channel(128);
             let cancel = AtomicBool::new(false);
             let pcm = thread::scope(|scope| -> Result<_> {
-                let g = scope.spawn(move || {
-                    generate(
-                        name,
-                        style,
-                        false,
-                        "先别急，咱们看看任务日志。",
-                        &cancel,
-                        tx,
-                    )
-                });
+                let g = scope.spawn(move || generate(name, style, false, text, &cancel, tx));
                 let mut pcm = Vec::new();
                 for bytes in rx {
                     if pcm.is_empty() {

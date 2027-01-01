@@ -543,3 +543,42 @@ async fn chat_tools_replay_once_and_an_unavailable_tool_never_reaches_a_follow_u
         assert!(gateway.requests.try_recv().is_err());
     }
 }
+
+#[tokio::test]
+async fn spoken_qa_uses_the_selected_language_without_a_translation_request() {
+    for (locale, expected) in [
+        ("ja-JP", "日语"),
+        ("en-US", "美式英语"),
+        ("bad-locale", "中文"),
+    ] {
+        let mut gateway = Gateway::start(
+            "/v1/responses", "fake-key-A",
+            vec![event(json!({"type":"response.completed","response":{"status":"completed","output_text":"OK"}}))],
+        ).await;
+        let settings = gateway.settings.clone();
+        let answer = tokio::task::spawn_blocking(move || {
+            let context = TurnContext {
+                model: settings.model.clone(),
+                reply_locale: Some(locale),
+                tools_enabled: false,
+                ..TurnContext::default()
+            };
+            let question = "请解释中文地名的含义";
+            let turn = Turn::begin(context, "qa", question, 0).unwrap();
+            ask_agent(&settings, turn, question, &[], &[], false, &mut |_| Ok(())).unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(answer, "OK");
+        let request = gateway.next();
+        let policy = request["instructions"].as_str().unwrap();
+        assert!(policy.contains(expected) && policy.contains("不代操作"));
+        assert!(!policy.contains("bad-locale"));
+        assert!(
+            request["input"]
+                .to_string()
+                .contains("请解释中文地名的含义")
+        );
+        assert!(gateway.requests.try_recv().is_err());
+    }
+}

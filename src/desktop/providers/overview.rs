@@ -29,6 +29,14 @@ impl<'a> RouteInfo<'a> {
 }
 
 impl App {
+    pub(in crate::desktop) fn voice_chat_model_status(&self) -> &'static str {
+        if self.watch.live.is_some() {
+            "在线解说中"
+        } else {
+            self.chat_info().state
+        }
+    }
+
     // Rendering the overview must never resolve a credential from CC Switch,
     // open a connection, or trigger a paid request.
     fn chat_info(&self) -> RouteInfo<'_> {

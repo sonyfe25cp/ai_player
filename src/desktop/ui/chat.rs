@@ -166,6 +166,10 @@ impl App {
         if let Some(error) = &self.capture_error {
             ui.colored_label(ALERT, error);
         }
+        if stopped {
+            divider(ui);
+            self.voice_chat_setup(ui);
+        }
         if self.control.enabled() {
             ui.colored_label(
                 ACCENT,
@@ -210,6 +214,42 @@ impl App {
         divider(ui);
         ui.horizontal(|ui| heading(ui, "\u{e8f1}", "游戏资料"));
         self.knowledge_search(ui);
+    }
+
+    fn voice_chat_setup(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| heading(ui, "\u{e720}", "语音对话"));
+        ui.colored_label(
+            MUTED,
+            "无需捕捉画面。接入问答模型后，按一下说话或开启连续语音。",
+        );
+        for (tab, label, status) in [
+            (
+                SettingsTab::Models,
+                "问答模型",
+                self.voice_chat_model_status(),
+            ),
+            (SettingsTab::Input, "麦克风", self.input.mic_status()),
+            (
+                SettingsTab::Voice,
+                "播报音色",
+                if self.speech {
+                    self.narrator.playback_status()
+                } else {
+                    "已关闭"
+                },
+            ),
+        ] {
+            if ui
+                .add_sized(
+                    [ui.available_width(), 30.],
+                    Button::new(format!("{label}  ·  {status}")).truncate(),
+                )
+                .clicked()
+            {
+                self.settings_tab = tab;
+                self.settings_open = true;
+            }
+        }
     }
 
     fn start_capture(&mut self) {
@@ -299,8 +339,10 @@ impl App {
             ui.label(RichText::new("今天想聊点什么？").size(22.).strong());
             let hint = if self.watch.has_picture() {
                 "打开任务日志或选中目标，问我下一步怎么做。"
+            } else if self.has_model() {
+                "可以直接说话或打字，想让我看画面时再开始捕捉。"
             } else {
-                "直接提问，或在左侧开始捕捉，让我看看游戏画面。"
+                "已开放本机资料问答。想自由聊天，请先在左侧接入问答模型。"
             };
             ui.colored_label(MUTED, hint);
             ui.add_space(7.);
@@ -352,6 +394,8 @@ impl App {
                     "输入游戏指令或提问…"
                 } else if live {
                     "随时插话，问问当前游戏画面…"
+                } else if self.session.is_none() {
+                    "输入问题，或按一下说话…"
                 } else {
                     "问问溪灯，关于任务、怪物、副本或配装…"
                 };
@@ -606,4 +650,66 @@ fn bubble(ui: &mut Ui, who: &str, text: &str) {
                 }
             });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voice_setup_links_work_without_opening_a_capture_or_microphone() {
+        for size in [vec2(820., 600.), vec2(1060., 760.)] {
+            let ctx = egui::Context::default();
+            theme(&ctx);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            let draw = |app: &mut App, events| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| app.render(ctx),
+                )
+            };
+            for (label, tab) in [
+                ("问答模型  ·", SettingsTab::Models),
+                ("麦克风  ·", SettingsTab::Input),
+                ("播报音色  ·", SettingsTab::Voice),
+            ] {
+                let mut app = App::new();
+                let _ = draw(&mut app, vec![]);
+                let pos = draw(&mut app, vec![])
+                    .shapes
+                    .into_iter()
+                    .find_map(|shape| {
+                        let egui::Shape::Text(t) = shape.shape else {
+                            return None;
+                        };
+                        let bounds = t.galley.rect.translate(t.pos.to_vec2());
+                        (t.galley.text().starts_with(label)
+                            && screen.contains_rect(bounds)
+                            && shape.clip_rect.contains_rect(bounds))
+                        .then_some(bounds.center())
+                    })
+                    .unwrap_or_else(|| panic!("找不到 {label} @ {size:?}"));
+                for pressed in [true, false] {
+                    let _ = draw(
+                        &mut app,
+                        vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                pressed,
+                                button: egui::PointerButton::Primary,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                    );
+                }
+                assert!(app.settings_open && app.settings_tab == tab);
+                assert!(app.session.is_none() && !app.voice_active() && !app.input.continuous());
+            }
+        }
+    }
 }

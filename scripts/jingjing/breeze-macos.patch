@@ -1,0 +1,32 @@
+diff --git a/apps/cli/main.cpp b/apps/cli/main.cpp
+index 519114d..c967121 100644
+--- a/apps/cli/main.cpp
++++ b/apps/cli/main.cpp
+@@ -6,3 +6,4 @@
+ #include <cstdio>
+ #include <cstring>
++#include <iostream>
+ #include <string>
+@@ -57,6 +58,7 @@ int main(int argc, char ** argv) {
+     for (int i = 2; i < argc; i++) {
+         std::string a = argv[i];
+         if (a == "--text") req.text = arg(argc, argv, i, "--text");
++        else if (a == "--stdin") std::getline(std::cin, req.text);
+         else if (a == "--instruction") req.instruction = arg(argc, argv, i, "--instruction");
+         else if (a == "--ref-audio") ref_audio_path = arg(argc, argv, i, "--ref-audio");
+         else if (a == "--ref-text") req.ref_text = arg(argc, argv, i, "--ref-text");
+diff --git a/src/codec_decoder.cpp b/src/codec_decoder.cpp
+index 62ad205..c5fd0a1 100644
+--- a/src/codec_decoder.cpp
++++ b/src/codec_decoder.cpp
+@@ -103,7 +103,9 @@ static ggml_tensor * convtr1d_stream(ggml_context * ctx, Graph & g, VocoderStrea
+             ggml_tensor * seg = ggml_cont(ctx, ggml_view_2d(ctx, r, block, L, r->nb[1], (size_t) (j * block) * r->nb[0]));
+             // pad flat, cuda pad makes ne1 a grid dim and those stop at 65535
+             seg = ggml_reshape_1d(ctx, seg, block * L);
+-            if (n_seg > 1) seg = ggml_pad_ext(ctx, seg, j * (int) block, (n_seg - 1 - j) * (int) block, 0, 0, 0, 0, 0, 0);
++            // metal only pads at the end, so pad there and roll into place
++            if (n_seg > 1) seg = ggml_pad_ext(ctx, seg, 0, (n_seg - 1) * (int) block, 0, 0, 0, 0, 0, 0);
++            if (j > 0) seg = ggml_roll(ctx, seg, j * (int) block, 0, 0, 0);
+             y = y ? ggml_add(ctx, y, seg) : seg;
+         }
+         y = ggml_cont(ctx, ggml_transpose(ctx, ggml_reshape_2d(ctx, y, C_out, T)));

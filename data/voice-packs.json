@@ -1,0 +1,153 @@
+[
+  {
+    "locale": "zh-CN", "name": "普通话",
+    "sample": "先别急，咱们看看任务日志。嗯，还差两只小怪，打完就可以回去交任务啦！",
+    "guidance": "请用自然的普通话简短回答。",
+    "edge": [
+      ["zh-CN-XiaoxiaoNeural","晓晓  ·  亲切女声"],
+      ["zh-CN-XiaoyiNeural","晓伊  ·  活泼女声"],
+      ["zh-CN-liaoning-XiaobeiNeural","晓北  ·  东北口音女声"],
+      ["zh-CN-shaanxi-XiaoniNeural","晓妮  ·  陕西口音女声"],
+      ["zh-CN-YunxiNeural","云希  ·  男声"],
+      ["zh-CN-YunjianNeural","云健  ·  男声"]
+    ]
+  },
+  {
+    "locale": "zh-TW", "name": "台灣華語",
+    "sample": "先看一下任務日誌，還差兩隻怪就能回去交任務囉！",
+    "guidance": "請全程使用繁體字，語氣自然，符合台灣華語習慣。",
+    "edge": [
+      ["zh-TW-HsiaoChenNeural","曉臻  ·  女聲"],
+      ["zh-TW-HsiaoYuNeural","曉雨  ·  女聲"],
+      ["zh-TW-YunJheNeural","雲哲  ·  男聲"]
+    ]
+  },
+  {
+    "locale": "zh-HK", "name": "香港粵語",
+    "sample": "睇吓任務日誌先，仲差兩隻怪就可以返去交任務喇！",
+    "guidance": "請用繁體字同自然嘅香港廣東話，唔好夾雜普通話。",
+    "edge": [
+      ["zh-HK-HiuGaaiNeural","曉佳  ·  女聲"],
+      ["zh-HK-HiuMaanNeural","曉曼  ·  女聲"],
+      ["zh-HK-WanLungNeural","雲龍  ·  男聲"]
+    ]
+  },
+  {
+    "locale": "en-US", "name": "美式英语",
+    "sample": "Let's check the quest log. Two more enemies and we're done!",
+    "guidance": "Answer in conversational American English only. Do not mix languages.",
+    "edge": [
+      ["en-US-JennyNeural","Jenny  ·  女声"],
+      ["en-US-AriaNeural","Aria  ·  女声"],
+      ["en-US-GuyNeural","Guy  ·  男声"]
+    ]
+  },
+  {
+    "locale": "en-GB", "name": "英式英语",
+    "sample": "Let's check the quest log. We've only got two enemies left.",
+    "guidance": "Answer in conversational British English only. Do not mix languages.",
+    "edge": [
+      ["en-GB-HollieNeural","Hollie  ·  女声"],
+      ["en-GB-OliverNeural","Oliver  ·  男声"]
+    ]
+  },
+  {
+    "locale": "ja-JP", "name": "日语",
+    "sample": "クエストログを見てみよう。あと二体倒せば、報告に戻れるよ！",
+    "guidance": "自然な日本語だけで、短く答えてください。他の言語を混ぜないでください。",
+    "edge": [
+      ["ja-JP-NanamiNeural","Nanami  ·  女声"],
+      ["ja-JP-KeitaNeural","Keita  ·  男声"]
+    ]
+  },
+  {
+    "locale": "ko-KR", "name": "韩语",
+    "sample": "퀘스트 목록을 확인해 봐요. 두 마리만 더 잡으면 돼요!",
+    "guidance": "다른 언어를 섞지 말고 자연스러운 한국어로만 짧게 답해 주세요.",
+    "edge": [
+      ["ko-KR-SunHiNeural","SunHi  ·  女声"],
+      ["ko-KR-InJoonNeural","InJoon  ·  男声"]
+    ]
+  },
+  {
+    "locale": "fr-FR", "name": "法语",
+    "sample": "Regardons le journal de quêtes. Il reste deux ennemis à vaincre.",
+    "guidance": "Réponds uniquement en français courant, sans mélanger les langues.",
+    "edge": [
+      ["fr-FR-YvetteNeural","Yvette  ·  女声"],
+      ["fr-FR-YvesNeural","Yves  ·  男声"]
+    ]
+  },
+  {
+    "locale": "de-DE", "name": "德语",
+    "sample": "Schauen wir ins Questlog. Wir müssen nur noch zwei Gegner besiegen.",
+    "guidance": "Antworte kurz und natürlich auf Deutsch. Vermische keine Sprachen.",
+    "edge": [
+      ["de-DE-TanjaNeural","Tanja  ·  女声"],
+      ["de-DE-ChristophNeural","Christoph  ·  男声"]
+    ]
+  },
+  {
+    "locale": "es-ES", "name": "西班牙语",
+    "sample": "Veamos el registro de misiones. Solo nos quedan dos enemigos.",
+    "guidance": "Responde solo en español de España, sin mezclar idiomas.",
+    "edge": [
+      ["es-ES-ElviraNeural","Elvira  ·  女声"],
+      ["es-ES-AlvaroNeural","Alvaro  ·  男声"]
+    ]
+  },
+  {
+    "locale": "it-IT", "name": "意大利语",
+    "sample": "Controlliamo il diario delle missioni. Mancano solo due nemici.",
+    "guidance": "Rispondi soltanto in italiano naturale, senza parole inglesi o cinesi. Usa frasi brevi.",
+    "edge": [
+      ["it-IT-IsabellaNeural","Isabella  ·  女声"],
+      ["it-IT-DiegoNeural","Diego  ·  男声"]
+    ]
+  },
+  {
+    "locale": "pt-BR", "name": "巴西葡萄牙语",
+    "sample": "Vamos conferir o diário de missões. Só faltam dois inimigos.",
+    "guidance": "Responda apenas em português do Brasil, sem misturar idiomas.",
+    "edge": [
+      ["pt-BR-FranciscaNeural","Francisca  ·  女声"],
+      ["pt-BR-AntonioNeural","Antonio  ·  男声"]
+    ]
+  },
+  {
+    "locale": "ru-RU", "name": "俄语",
+    "sample": "Заглянем в журнал заданий. Осталось победить двух врагов.",
+    "guidance": "Отвечай кратко и только по-русски. Пиши кириллицей, без иероглифов и иностранных слов.",
+    "edge": [
+      ["ru-RU-SvetlanaNeural","Svetlana  ·  女声"],
+      ["ru-RU-DmitryNeural","Dmitry  ·  男声"]
+    ]
+  },
+  {
+    "locale": "th-TH", "name": "泰语",
+    "sample": "ลองดูบันทึกภารกิจกันนะ เหลือศัตรูอีกแค่สองตัวเอง",
+    "guidance": "ใช้เฉพาะอักษรไทย ตอบสั้น ๆ ให้ตรงคำถามเป็นภาษาไทย ไม่เขียนภาษาอื่นปน",
+    "edge": [
+      ["th-TH-PremwadeeNeural","Premwadee  ·  女声"],
+      ["th-TH-NiwatNeural","Niwat  ·  男声"]
+    ]
+  },
+  {
+    "locale": "vi-VN", "name": "越南语",
+    "sample": "Xem nhật ký nhiệm vụ nhé. Chỉ còn hai kẻ địch nữa thôi!",
+    "guidance": "Chỉ viết bằng chữ Quốc ngữ. Hãy dùng thuật ngữ tiếng Việt như nhiệm vụ, mục tiêu, kỹ năng và trang bị. Không chèn chữ Hán. Trả lời thật ngắn gọn.",
+    "edge": [
+      ["vi-VN-HoaiMyNeural","Hoài My  ·  女声"],
+      ["vi-VN-NamMinhNeural","Nam Minh  ·  男声"]
+    ]
+  },
+  {
+    "locale": "id-ID", "name": "印尼语",
+    "sample": "Coba lihat catatan misi. Tinggal dua musuh lagi!",
+    "guidance": "Jawab singkat hanya dalam bahasa Indonesia yang alami, tanpa mencampur bahasa lain.",
+    "edge": [
+      ["id-ID-GadisNeural","Gadis  ·  女声"],
+      ["id-ID-ArdiNeural","Ardi  ·  男声"]
+    ]
+  }
+]

@@ -11,6 +11,17 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $expectedRemote = 'https://github.com/sonyfe25cp/ai_player.git'
+# Ship only the installer, service code and fixed voice descriptions.
+# Never copy a downloaded model, voice sample, user profile, or virtualenv.
+$roleScripts = @(
+    'scripts/windows-roles/roles.cmd', 'scripts/windows-roles/roles.ps1',
+    'scripts/windows-roles/roles.py', 'scripts/windows-roles/assets.py',
+    'scripts/windows-roles/requirements.txt', 'scripts/windows-roles/README.md',
+    'scripts/jingjing/server.py', 'scripts/jingjing/ganyu.py'
+)
+$roleFiles = $roleScripts + @(
+    'data/voice-packs.json', 'data/examples/ganyu-voices.json', 'data/examples/jingjing-voices.json'
+)
 $studyScenarios = @('quest', 'farming', 'battleground')
 $sources = @(
     '.gitignore', 'Cargo.toml', 'Cargo.lock', 'LICENSE-sonora', 'VERSION', '打包.cmd',
@@ -23,8 +34,10 @@ $sources = @(
     'agent/*.mjs', 'agent/package.json', 'agent/package-lock.json', 'agent/LICENSE-pi',
     'games/wow-forever/skills/**/SKILL.md', 'games/wow-forever/replays/*.json', 'games/wow-forever/README.md',
     'games/wow-forever/CLI.md', 'games/wow-forever/examples/careful-turn-in/SKILL.md',
+    'docs/voice-packs.md', 'data/voice-packs.json', 'examples/voice-check.rs',
+    'scripts/windows-roles/test_roles.py',
     'data/forever.json', 'data/examples/*.json', 'src/**/*.rs', 'tests/**/*.rs'
-) + @($studyScenarios | ForEach-Object { "games/wow-forever/study/$_.json" })
+) + $roleScripts + @($studyScenarios | ForEach-Object { "games/wow-forever/study/$_.json" })
 
 function Invoke-ProjectGit {
     & git @args
@@ -166,6 +179,30 @@ function Remove-StagedWowSkillKit([string]$bundle) {
     }
 }
 
+function Copy-RoleSetup([string]$bundle) {
+    foreach ($name in $roleFiles) {
+        $path = Join-Path $root $name
+        $file = Get-Item -LiteralPath $path -Force
+        if ($file.Length -eq 0 -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "角色语音安装文件为空或为链接：$name"
+        }
+        $dest = Join-Path $bundle $name
+        $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest))
+        [IO.File]::Copy($path, $dest)
+    }
+}
+
+function Remove-StagedRoleSetup([string]$bundle) {
+    foreach ($name in $roleFiles) {
+        $path = Join-Path $bundle $name
+        if ([IO.File]::Exists($path)) { [IO.File]::Delete($path) }
+    }
+    foreach ($name in @('scripts/windows-roles', 'scripts/jingjing', 'scripts', 'data/examples', 'data')) {
+        $path = Join-Path $bundle $name
+        if ([IO.Directory]::Exists($path)) { [IO.Directory]::Delete($path) }
+    }
+}
+
 function Copy-WowStudyKit([string]$bundle) {
     $cli = Join-Path $bundle 'wow.exe'
     $profiles = & $cli study-profiles | Out-String | ConvertFrom-Json
@@ -196,6 +233,7 @@ function Copy-ReleaseTools([string]$build, [string]$bundle) {
         [IO.File]::Copy($binary, (Join-Path $bundle $name))
     }
     Copy-WowSkillKit $bundle
+    Copy-RoleSetup $bundle
     Copy-WowStudyKit $bundle
 
     # The portable knowledge directory is resolved relative to recognition-server.exe.
@@ -303,20 +341,28 @@ try {
         $dist = [IO.Directory]::CreateDirectory((Join-Path $root $output)).FullName
         $file = Join-Path $dist "溪灯-$version.exe"
         $runtime = Join-Path $dist "pi-$version"
-        if ((Test-Path -LiteralPath $file) -or (Test-Path -LiteralPath $runtime)) {
-            throw "溪灯 $version 的 EXE 或 Pi 目录已存在，请检查 VERSION，旧包不会被覆盖。"
+        $launcherName = if ($LocalOnly) { '角色语音.cmd' } else { "角色语音-$version.cmd" }
+        $launcher = Join-Path $dist $launcherName
+        if ((Test-Path -LiteralPath $file) -or (Test-Path -LiteralPath $runtime) -or (Test-Path -LiteralPath $launcher)) {
+            throw "溪灯 $version 的程序、语音入口或 Pi 目录已存在，旧包不会被覆盖。"
         }
         $stage = [IO.Directory]::CreateDirectory((Join-Path $target ("pack-" + [guid]::NewGuid().ToString('N')))).FullName
         Write-Host "构建并测试 Pi，编译并校验溪灯 $version"
         Build-PiRuntime $stage
         Build-Companion $version $stage
         $stagedRuntime = Join-Path $stage 'pi'
+        $stagedLauncher = Join-Path $stage 'roles.cmd'
+        $command = "@echo off`r`n`"%~dp0pi-$version\scripts\windows-roles\roles.cmd`" %*`r`n"
+        [IO.File]::WriteAllText($stagedLauncher, $command, [Text.Encoding]::ASCII)
         if ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($stagedRuntime)) -ne $stage -or
             [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($runtime)) -ne $dist) {
             throw 'Pi 运行包路径超出预期目录。'
         }
         [IO.Directory]::Move($stagedRuntime, $runtime)
+        $movedLauncher = $false
         try {
+            [IO.File]::Move($stagedLauncher, $launcher)
+            $movedLauncher = $true
             [IO.File]::Move((Join-Path $stage 'companion.exe'), $file)
             if (!$LocalOnly) {
                 try {
@@ -329,10 +375,11 @@ try {
                 }
             }
         } catch {
+            if ($movedLauncher) { [IO.File]::Move($launcher, $stagedLauncher) }
             [IO.Directory]::Move($runtime, $stagedRuntime)
             throw
         }
-        Write-Host "已生成 $file 和 $runtime，分发时请保留两者。" -ForegroundColor Green
+        Write-Host "已生成 $file、$runtime 和 $launcher，分发时请保留三者。" -ForegroundColor Green
         if ($LocalOnly) { return }
         Write-Host "提交源码和版本号"
         $include = $sources | ForEach-Object { ":(top,glob)$_" }
@@ -350,6 +397,7 @@ try {
         $bundle = Join-Path $stage 'pi'
         if ([IO.Directory]::Exists($bundle)) {
             Remove-StagedWowSkillKit $bundle
+            Remove-StagedRoleSetup $bundle
             [IO.File]::Delete((Join-Path $bundle 'video-study.md'))
             $study = Join-Path $bundle 'study'
             if ([IO.Directory]::Exists($study)) {
@@ -369,7 +417,7 @@ try {
             }
             [IO.Directory]::Delete($bundle)
         }
-        foreach ($name in @('version.rc', 'version.res', 'companion.exe', 'VERSION')) {
+        foreach ($name in @('version.rc', 'version.res', 'companion.exe', 'roles.cmd', 'VERSION')) {
             [IO.File]::Delete((Join-Path $stage $name))
         }
         [IO.Directory]::Delete($stage)

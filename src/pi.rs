@@ -25,6 +25,8 @@ pub struct TurnContext {
     pub memory: String,
     pub observed: Value,
     pub voice: bool,
+    /// Desktop selection for spoken replies, independent of input transcription.
+    pub reply_locale: Option<&'static str>,
     pub tools_enabled: bool,
     pub dialogue: Option<Dialogue>,
     /// One-shot receipt owned by this submitted question, never a session-wide slot.
@@ -39,6 +41,7 @@ impl Default for TurnContext {
             memory: String::new(),
             observed: Value::Null,
             voice: false,
+            reply_locale: None,
             tools_enabled: true,
             dialogue: None,
             decision: None,
@@ -272,6 +275,17 @@ pub struct Plan {
     /// Transport limits come from the desktop, never from generated text.
     #[serde(skip)]
     pub dialogue: Option<Dialogue>,
+    #[serde(skip)]
+    pub(crate) reply_locale: Option<&'static str>,
+}
+
+impl Plan {
+    pub(crate) fn spoken_instructions(&self, original: &str) -> String {
+        match self.reply_locale.and_then(crate::voice_packs::find) {
+            Some(pack) => pack.instructions(original),
+            None => original.into(),
+        }
+    }
 }
 
 struct Worker {
@@ -594,6 +608,7 @@ impl Turn {
                     ensure!(self.step <= 2, "Pi 工具调用超过限制");
                     let mut plan: Plan = serde_json::from_value(args.clone())?;
                     plan.dialogue = self.context.dialogue;
+                    plan.reply_locale = self.context.reply_locale;
                     ensure!(
                         plan.tools.len() <= 5
                             && plan.results.len() <= 4

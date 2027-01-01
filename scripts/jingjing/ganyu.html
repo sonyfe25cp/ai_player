@@ -1,0 +1,497 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; media-src data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>甘雨 · 三种语速试听</title>
+<style>
+:root{color-scheme:light;--paper:#f7f9fc;--ink:#233751;--mid:#53677e;--blue:#286582;--line:#d7e1eb;--aqua:#205d79}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);background:radial-gradient(ellipse at 88% 24%,#efecfa,transparent 55%),var(--paper);min-height:100vh;font:15px/1.55 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}
+button,input,select{font:inherit;color:inherit}
+button,a{touch-action:manipulation}
+button{cursor:pointer;border:none;background:none;padding:0}
+button:disabled{opacity:.55;cursor:wait}
+button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #358cac;outline-offset:4px}
+[hidden]{display:none!important}
+a{color:var(--blue);text-underline-offset:3px}
+svg{display:block}
+.ico{width:20px;height:20px;flex:none;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.row{display:flex;align-items:center}
+main{width:min(1060px,92%);margin:auto;padding-bottom:30px}
+header{justify-content:space-between;min-height:85px}
+.logo{gap:11px}
+.logo b{font-size:23px;letter-spacing:.02em}
+.logo small{border-left:1px solid #c4d3d7;color:var(--mid);padding-left:15px;margin-left:4px;font-size:14px}
+.mode{gap:7px;color:#516875;font-size:13px}
+.mode:before{content:'';width:8px;height:8px;background:#36928c;border-radius:50%}
+.nav{gap:21px}
+.nav a,#save{gap:4px;text-decoration:none;font-size:13px;font-weight:500}
+.nav a:hover,#save:hover{text-decoration:underline}
+.nav .ico,#save .ico{width:16px;height:16px}
+#save{margin-left:10px}
+.hero{position:relative;isolation:isolate;overflow:hidden;background:linear-gradient(114deg,#e0edf9 1%,#d0ebf1 49%,#decfea);border-radius:26px}
+.scene{position:absolute;right:0;bottom:0;width:52%;height:100%;pointer-events:none;z-index:-1;mask-image:linear-gradient(90deg,transparent 22%,#000 46%)}
+.deck{width:61%;padding:34px 0 34px 38px;display:flex;flex-direction:column;gap:16px}
+.tag{gap:9px;color:#3e647d;font-weight:550;font-size:14px}
+.tag b{color:var(--aqua);font:600 15px/1.3 ui-monospace,monospace}
+.tag .line{width:28px;height:1px;background:#95b9c7;margin-inline:2px}
+h1{font-family:"Songti SC","STSong","SimSun",serif;max-width:95%;margin:0;display:flex;align-items:center;min-height:3.05em;font-size:clamp(23px,2.4vw,29px);line-height:1.5;font-weight:620;letter-spacing:.015em;overflow-wrap:anywhere;text-wrap:balance}
+.transport{gap:12px;max-width:96%;margin-top:4px}
+.round{display:grid;place-items:center;border-radius:50%;flex:none}
+.round:hover{filter:brightness(1.08)}
+#play{background:var(--aqua);width:52px;height:52px;color:white}
+#play .ico{width:26px;height:26px}
+#again{width:32px;height:38px;color:#366383}
+#again:hover{color:var(--aqua)}
+#time{font:13px ui-monospace,monospace;white-space:nowrap;color:#244869;font-variant-numeric:tabular-nums}
+.wave{height:45px;position:relative;flex:1;min-width:38px}
+.bars{display:flex;align-items:center;justify-content:space-between;position:absolute;inset:0;color:#6fa3b8;opacity:.78}
+.bars i{display:block;width:.61%;min-width:1px;background:currentColor;border-radius:6px}
+#played{color:var(--aqua);opacity:1;clip-path:inset(0 100% 0 0)}
+#seek{position:absolute;inset:0;cursor:pointer;width:100%;height:100%;opacity:0;margin:0}
+.wave:focus-within{outline:2px solid #39748d;outline-offset:2px;border-radius:3px}
+.hero button:focus-visible{outline-color:var(--aqua)}
+.heading{justify-content:space-between;gap:8px;margin:30px 0 15px}
+h2{font-size:21px;letter-spacing:.025em;margin:0;font-weight:650}
+.heading .row{gap:14px;align-items:baseline}
+.hint{font-size:14px;color:var(--mid)}
+#all{border:1px solid #b1c7cf;padding:8px 15px;border-radius:24px;gap:7px;line-height:1;font-size:14px;font-weight:550}
+#all:hover{background:#e3edf5}
+#all[aria-pressed=true]{background:#153c54;color:white;border-color:#153c54}
+#options{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.rate{display:flex;align-items:center;text-align:left;border:1px solid var(--line);border-radius:17px;background:white;padding:18px;gap:14px;min-height:105px;transition:background .15s,border-color .15s}
+.rate:hover{border-color:#93bac6;background:#fbfdfd}
+.rate[aria-checked=true]{border-color:#247995;box-shadow:inset 0 0 0 1px #247995;background:#ebf6f9}
+.rate .emblem{height:55px;width:55px;flex:none}
+.words{flex:1;min-width:0}
+.words b{font-size:18px;font-weight:620}
+.words small{font-size:12px;color:var(--mid);font-variant-numeric:tabular-nums;margin-left:9px}
+.desc{display:block;margin-top:4px;font-size:13px;color:var(--mid);line-height:1.5;text-wrap:pretty;overflow-wrap:anywhere}
+.snd{width:28px;height:28px;background:#edf2f3;color:#4a6c7c}
+.snd .ico{height:15px;width:15px}
+.rate[aria-checked=true] .snd,.rate:hover .snd{background:#196681;color:white}
+.callout,form{margin-top:22px;border-radius:18px;padding:18px 22px;background:#e7ecf8}
+.callout{justify-content:space-between;gap:12px}
+.callout b{font-weight:620;font-size:16px}
+.callout p{margin:2px 0 0;font-size:13px;color:var(--mid)}
+.action{display:inline-flex;justify-content:center;align-items:center;gap:6px;border-radius:24px;background:#235670;color:#fff;text-decoration:none;white-space:nowrap;font-weight:550;font-size:14px;padding:11px 18px;line-height:1.4}
+.action:hover{background:#276a80}
+.action .ico{height:17px;width:17px}
+form .row{gap:12px}
+form h2{font-size:18px}
+.inputs{margin-top:12px}
+.inputs input,.inputs select{background:white;border-radius:10px;border:1px solid #cadad7;height:44px;padding:0 12px}
+.inputs input{flex:1;min-width:0}
+#progress{font-size:13px;margin:8px 0 0;color:#335566}
+#progress:empty,#warning:empty{display:none}
+#warning{color:#a02d25;margin:10px 0 0}
+#download{margin-left:auto;font-size:14px}
+footer a{white-space:nowrap}
+footer{padding:21px 2px 0;color:var(--mid);font-size:12px;line-height:1.9;display:flex;flex-wrap:wrap;justify-content:space-between;gap:2px 15px}
+@media(max-width:960px){
+  .rate{padding:14px;gap:10px}.rate .emblem{height:42px;width:42px}
+  .deck{padding-left:27px}.transport{gap:9px}
+}
+@media(max-width:800px){
+  #options{grid-template-columns:1fr;gap:9px}
+  .rate{padding:12px 16px;gap:14px;min-height:78px}
+  .rate .emblem{width:46px;height:46px}
+  .words b{font-size:16px}
+  .desc{margin:1px 0 0}
+  .deck{width:64%;padding:24px 0 24px 24px}
+  .scene{width:46%}
+  .hint{display:none}
+  .transport{max-width:100%;margin-right:0}
+  #time{font-size:12px}#play{width:46px;height:46px}
+  .bars i{width:1.25%}.bars i:nth-child(odd){display:none}
+}
+@media(max-width:620px){
+  main{width:92%}header{min-height:68px}
+  .logo{gap:7px}.logo svg{width:32px}.logo b{font-size:20px}.logo small{display:none}
+  .mode{font-size:12px}.mode:before{width:6px;height:6px}
+  .hero{border-radius:20px}
+  .deck{width:100%;padding:20px;gap:14px}
+  .scene{height:126px;width:76%;top:-4px;right:0;bottom:auto;mask-image:linear-gradient(transparent,#000 14%,#000 65%,transparent),linear-gradient(90deg,transparent 21%,#000 44%);mask-composite:intersect}
+  .nav{gap:14px}.nav a,#save{font-size:12px}#save{margin-left:0}
+  .rate{padding:10px 13px;min-height:72px;gap:12px}
+  .tag{align-items:flex-start;flex-direction:column;gap:4px;min-height:84px;font-size:14px}
+  .tag .line{display:none}.tag b{font-size:14px}
+  h1{font-size:21px;max-width:none;min-height:0}
+  .transport{margin:3px 0 0;gap:7px}
+  #play{width:42px;height:42px}#play .ico{width:22px;height:22px}
+  #again{width:26px}#again .ico{width:18px}
+  .heading{margin:22px 0 12px}h2{font-size:19px}
+  #all{font-size:13px;padding:7px 11px}
+  .desc{font-size:12px}
+  .callout,form{padding:15px;margin-top:16px;border-radius:15px}
+  .callout b{font-size:15px}.callout p{font-size:12px}
+  .action{font-size:13px;padding:10px 13px}
+  .inputs{flex-wrap:wrap}.inputs input{flex:1 1 100%;font-size:16px}
+  .inputs select{flex:1}.inputs .action{height:44px}
+  footer{font-size:11px;padding:15px 3px}
+}
+@media(max-width:370px){
+  .nav{gap:8px}.mode{font-size:11px}.logo{gap:4px}.logo b{font-size:18px}
+  .rate .emblem{width:38px;height:38px}
+  .deck{padding:17px}.wave{height:37px}#time{font-size:11px}
+  .scene{height:113px;top:-4px}.tag{min-height:76px}
+}
+</style>
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true" style="position:absolute">
+<defs>
+ <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 5.6q0-2.1 1.9-1L20 11q1.8 1 0 2L9 19.4q-2 1.1-2-1Z" fill="currentColor" stroke="none"/></symbol>
+ <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14" stroke-width="4"/></symbol>
+ <symbol id="i-again" viewBox="0 0 24 24"><path d="M7 8 3 4m0 0v6h6M3 10a9 9 0 1 1 2 8"/></symbol>
+ <symbol id="i-all" viewBox="0 0 24 24"><path d="M3 6h17M3 12h9M3 18h7"/><path d="m16 11 6 4.5-6 4.5z" fill="currentColor" stroke="none"/></symbol>
+ <symbol id="i-stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor"/></symbol>
+ <symbol id="i-external" viewBox="0 0 24 24"><path d="M6 18 18 6M7 6h11v11"/></symbol>
+ <path id="star" d="M0-7Q1-1 6 0 1 1 0 7-1 1-6 0-1-1 0-7Z"/>
+ <symbol id="i-save" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v3q0 2 2 2h12q2 0 2-2v-3"/></symbol>
+ <linearGradient id="petal" x1="0" x2=".4" y1="1" y2="0">
+   <stop stop-color="#94c5d1"/><stop offset=".56" stop-color="#e0f8f3"/><stop offset="1" stop-color="#fffef7"/>
+ </linearGradient>
+ <linearGradient id="leaf" x1="0" y1="1" x2=".7" y2="0">
+   <stop stop-color="#225d77"/><stop offset=".7" stop-color="#3d9194"/><stop offset="1" stop-color="#8bd2be"/>
+ </linearGradient>
+ <path id="bloom-petal" d="M0 0C-2-9-21-19-1-37 16-26 12-15 0 0Z" fill="url(#petal)" stroke="#add7dc" stroke-width=".65"/>
+ <g id="bloom">
+   <use href="#bloom-petal"/><use href="#bloom-petal" transform="rotate(72)"/>
+   <use href="#bloom-petal" transform="rotate(144)"/><use href="#bloom-petal" transform="rotate(216)"/>
+   <use href="#bloom-petal" transform="rotate(288)"/>
+   <g transform="rotate(36) scale(.65)">
+     <use href="#bloom-petal"/><use href="#bloom-petal" transform="rotate(72)"/>
+     <use href="#bloom-petal" transform="rotate(144)"/><use href="#bloom-petal" transform="rotate(216)"/>
+     <use href="#bloom-petal" transform="rotate(288)"/>
+   </g>
+   <circle r="7.5" fill="#f1b767"/><circle r="4.5" fill="#fff2ad"/><circle cx="-2" cy="-2" r="2" fill="#fffdf1"/>
+ </g>
+ <g id="sprig">
+   <path d="M0 0Q-31-74 77-87C40-71 47-21 0 0" fill="url(#leaf)"/>
+   <path d="M1 0Q7-52 60-80Q14-48 1 0" fill="#a5dddd" opacity=".87"/>
+ </g>
+ <g id="bird">
+   <path d="M-17-8Q-5-9 0-1Q8-10 20-5Q6-6 0 3Q-6-5-17-8" fill="#568395"/>
+ </g>
+ <symbol id="normal" viewBox="0 0 64 64">
+   <circle cx="32" cy="32" r="31" fill="#8ac2c9"/>
+   <use href="#sprig" transform="translate(27 60) rotate(25) scale(.28)"/>
+   <use href="#bloom" transform="translate(32 29) rotate(-13) scale(.7)"/>
+ </symbol>
+ <symbol id="slow" viewBox="0 0 64 64">
+   <circle cx="32" cy="32" r="31" fill="#bbb9df"/>
+   <path d="M39 10a19 19 0 1 0 13 28C36 43 25 24 39 10Z" fill="#fffce5"/>
+   <path d="M10 43h26m-14 6h28" fill="none" stroke="#efedff" stroke-width="3.3" stroke-linecap="round"/>
+   <use href="#star" x="46" y="23" fill="#fff"/>
+ </symbol>
+ <symbol id="fast" viewBox="0 0 64 64">
+   <circle cx="32" cy="32" r="31" fill="#c6e7dd"/>
+   <path d="M8 34h32q13 0 14-9c0-10-15-11-16-2m-25 4h7q9 0 9-7M19 42h17c12 0 10 13 0 10" fill="none" stroke-linecap="round" stroke-width="3.6" stroke="#418783"/>
+   <path d="M29 19Q26 9 39 8Q38 17 29 19M46 42Q58 42 56 48Q48 52 46 42" fill="#fff"/>
+ </symbol>
+</defs></svg>
+<main>
+<header class="row">
+  <div class="logo row">
+    <svg width="43" height="43" viewBox="0 0 70 70" aria-hidden="true">
+      <circle cx="35" cy="35" r="34" fill="#44828f"/>
+      <use href="#bloom" transform="translate(35 35) scale(.89)"/>
+    </svg>
+    <b>甘雨</b><small>语速试听</small>
+  </div>
+  <div class="row nav">
+    <a href="http://127.0.0.1:18888/" class="row" rel="noreferrer">鲸鱼娘<svg class="ico"><use href="#i-external"/></svg></a>
+    <div class="mode row" id="mode">离线试听 · AI 合成</div>
+  </div>
+</header>
+<section class="hero" aria-label="播放器">
+  <svg class="scene" aria-hidden="true" viewBox="0 0 536 300" preserveAspectRatio="xMaxYMax meet">
+    <defs>
+      <linearGradient id="mountain" x1=".3" y1=".15" x2=".5" y2="1">
+        <stop stop-color="#6e9caf"/><stop offset="1" stop-color="#d9edf1"/>
+      </linearGradient>
+      <linearGradient id="ridge" x1=".8" y1=".6" x2="0" y2="1">
+        <stop stop-color="#33758d"/><stop offset="1" stop-color="#6ca1b3"/>
+      </linearGradient>
+      <linearGradient id="mist">
+        <stop stop-color="#fff" stop-opacity="0"/><stop offset=".45" stop-color="#fff" stop-opacity=".85"/><stop offset="1" stop-color="white" stop-opacity="0"/>
+      </linearGradient>
+      <radialGradient id="haze">
+        <stop offset=".55" stop-color="#fffcdd" stop-opacity=".6"/><stop offset="1" stop-color="#fff" stop-opacity="0"/>
+      </radialGradient>
+    </defs>
+    <circle cx="313" cy="89" r="126" fill="url(#haze)"/>
+    <circle cx="313" cy="89" r="61" fill="#fffce9"/>
+    <circle cx="313" cy="89" r="68" fill="none" stroke="#fffeec" stroke-width="1.6" stroke-dasharray="169 38 118 12"/>
+    <g fill="#fff" opacity=".9">
+      <use href="#star" x="99" y="67"/><use href="#star" x="201" y="33"/>
+      <use href="#star" x="455" y="66"/><use href="#star" x="420" y="34"/>
+      <circle cx="127" cy="89" r="2"/><circle cx="236" cy="62" r="2"/><circle cx="397" cy="79" r="2.3"/>
+      <circle cx="169" cy="57" r="1.6"/><circle cx="487" cy="38" r="2"/>
+    </g>
+    <use href="#bird" transform="translate(184 94) rotate(7) scale(.65)"/>
+    <use href="#bird" transform="translate(211 84) rotate(-12) scale(.43)"/>
+    <use href="#bird" transform="translate(241 78) rotate(8) scale(.78)"/>
+    <path d="M113 75q50-7 96-1l-10 2 66 1q-78 6-152-2M302 114q55-17 102-9l-10 4q68-3 86 2Z" fill="url(#mist)"/>
+    <path d="M41 220 154 151 177 159 202 137 214 141 226 125 249 118 270 136 302 126 321 143 362 130 382 104 404 83 415 89 427 84 442 107 466 121 526 79 558 70V256H41Z" fill="#b8c6df"/>
+    <path d="M88 258 166 205 207 193 222 176 265 164 289 143 309 108 321 98 334 112 342 109 362 141 390 169 411 160 478 106 514 124 551 86V300H88Z" fill="url(#mountain)"/>
+    <path d="M321 98 334 112 342 109 362 141 389 169 346 147 338 126 333 139 318 122 295 154Z" fill="#edf4ff" opacity=".77"/>
+    <path d="M10 212 47 197 111 182 126 151 140 147 150 132 161 130 178 153 196 155 217 184 258 202 288 242 330 267Z" fill="url(#mountain)" opacity=".72"/>
+    <path d="M-5 225Q45 194 118 201L103 209Q168 196 227 205T405 181L354 198Q410 192 502 206L480 229Q302 213 249 230T-5 225Z" fill="url(#mist)"/>
+    <path d="M73 254Q118 220 177 227T298 208L338 179 366 186 404 210 460 178 487 140 536 121V309H78Z" fill="#87b3be"/>
+    <path d="M57 247Q158 208 254 229T512 189L531 241Q400 268 57 247Z" fill="url(#mist)"/>
+    <path d="M88 300Q189 247 243 252T382 231L432 212 485 185 545 173V300Z" fill="url(#ridge)"/>
+    <path d="M147 300Q202 271 276 275T453 248L546 208V300Z" fill="#295973" opacity=".74"/>
+    <path d="M476 315Q462 214 395 159M498 316Q420 248 322 236M458 310Q453 209 488 124" stroke="#265f76" stroke-width="5" fill="none"/>
+    <use href="#sprig" transform="translate(423 231) scale(-.62 .62) rotate(28)"/>
+    <use href="#sprig" transform="translate(475 275) scale(1.2 1.14) rotate(-30)"/>
+    <use href="#sprig" transform="translate(460 289) scale(-1.1 .97) rotate(-17)"/>
+    <use href="#sprig" transform="translate(451 292) rotate(24) scale(1.18)"/>
+    <use href="#sprig" transform="translate(393 289) scale(-1.07 .76) rotate(34)"/>
+    <use href="#sprig" transform="translate(548 323) scale(-1.35 .92) rotate(16)"/>
+    <use href="#bloom" transform="translate(489 124) rotate(14) scale(.9)"/>
+    <use href="#bloom" transform="translate(397 167) rotate(-13) scale(1.56)"/>
+    <use href="#bloom" transform="translate(327 235) rotate(12) scale(.92)"/>
+    <g fill="#ffeca9">
+      <use href="#star" x="335" y="187"/><use href="#star" x="286" y="243"/>
+      <use href="#star" x="464" y="203"/><use href="#star" x="394" y="260"/>
+      <circle cx="433" cy="93" r="2.5"/><circle cx="367" cy="221" r="2.2"/><circle cx="274" cy="264" r="2.7"/>
+    </g>
+  </svg>
+  <div class="deck">
+    <div class="tag row" aria-live="polite" aria-atomic="true"><b id="number">01 / 03</b><span class="line"></span><span id="rate">自然</span><a id="save" class="row" download><svg class="ico"><use href="#i-save"/></svg>下载 WAV</a></div>
+    <h1 id="sentence"></h1>
+    <div class="transport row">
+      <button class="round" id="play" aria-label="播放"><svg class="ico"><use href="#i-play"/></svg></button>
+      <button class="round" id="again" title="从头播放" aria-label="从头播放"><svg class="ico"><use href="#i-again"/></svg></button>
+      <div class="wave"><div class="bars" id="base"></div><div class="bars" id="played"></div><input id="seek" aria-label="播放进度" type="range" min="0" max="1000" step="1" value="0"></div>
+      <span id="time">0:00 / 0:00</span>
+    </div>
+  </div>
+</section>
+<p role="alert" id="warning"></p>
+<div class="heading row">
+  <div class="row"><h2 id="label">三种语速</h2><span class="hint">同一句台词，只调整合成语速</span></div>
+  <button id="all" class="row" aria-pressed="false"><svg class="ico"><use href="#i-all"/></svg><span>连播三段</span></button>
+</div>
+<div id="options" role="radiogroup" aria-labelledby="label"></div>
+<aside id="offline" class="callout row">
+  <div><b>换一句话试试？</b><p>启动本机语音服务后，可输入自己的台词。</p></div>
+  <a class="action" href="http://127.0.0.1:18889/#studio" rel="noreferrer">本机合成<svg class="ico"><use href="#i-external"/></svg></a>
+</aside>
+<form id="studio" hidden>
+  <div class="row"><h2>换一句话试试</h2><span class="hint">仅限中文、数字和标点，最多 80 字</span><a id="download" hidden>下载刚生成的 WAV</a></div>
+  <div class="row inputs">
+    <input id="text" placeholder="输入中文短句，最多 80 字" type="text" maxlength="80" required aria-label="输入台词" autocomplete="off">
+    <select id="style" aria-label="合成语速"></select>
+    <button class="action" id="submit" type="submit">合成并试听</button>
+  </div>
+  <p id="progress" role="status"></p>
+</form>
+<footer>
+  <span>AI 合成 · 非官方语音，仅供非商业研究与试听。</span>
+  <span>VITS 模型来自 <a href="https://huggingface.co/spaces/zomehwh/vits-uma-genshin-honkai" target="_blank" rel="noreferrer">zomehwh</a> · <a href="https://huggingface.co/csukuangfj/vits-hf-zh-jp-zomehwh" target="_blank" rel="noreferrer">csukuangfj 的 ONNX 版本</a></span>
+</footer>
+</main>
+<audio preload="metadata" id="audio"></audio>
+<script type="application/json" id="data">__GANYU_CLIPS__</script>
+<script>
+'use strict';
+const el = id => document.getElementById(id);
+const {clips, text} = JSON.parse(el('data').textContent);
+const audio = el('audio');
+const rates = [];
+let index = 0, current, continuous = false, generated;
+function emblem(id) {
+  return '<svg class="emblem" aria-hidden="true"><use href="#' + id + '"/></svg>';
+}
+function icon(control, name) {
+  control.querySelector('use').setAttribute('href', '#i-' + name);
+}
+function setContinuous(value) {
+  continuous = value;
+  icon(el('all'), value ? 'stop' : 'all');
+  el('all').setAttribute('aria-pressed', value);
+  el('all').querySelector('span').textContent = value ? '停止连播' : '连播三段';
+}
+function updateControls() {
+  const playing = !audio.paused && !audio.ended;
+  icon(el('play'), playing ? 'pause' : 'play');
+  el('play').setAttribute('aria-label', playing ? '暂停' : '播放');
+  rates.forEach((button, i) => {
+    button.setAttribute('aria-checked', i === index);
+    button.tabIndex = i === Math.max(index, 0) ? 0 : -1;
+    icon(button.querySelector('.snd'), i === index && playing ? 'pause' : 'play');
+  });
+}
+function clock(value) {
+  return Math.floor(value / 60) + ':' + String(Math.floor(value % 60)).padStart(2, '0');
+}
+function updateProgress() {
+  const duration = current.duration;
+  const ratio = audio.ended ? 1 : Math.min(1, audio.currentTime / duration);
+  el('seek').value = Math.round(1000 * ratio);
+  el('seek').setAttribute('aria-valuetext', audio.currentTime.toFixed(1) + ' 秒，共 ' + duration.toFixed(1) + ' 秒');
+  el('played').style.clipPath = 'inset(0 ' + (100 - ratio * 100) + '% 0 0)';
+  el('time').textContent = clock(audio.currentTime) + ' / ' + clock(duration);
+}
+function loadClip(i) {
+  index = i;
+  current = i < 0 ? generated : clips[i];
+  el('warning').textContent = '';
+  el('number').textContent = i < 0 ? '我的台词' : '0' + (i + 1) + ' / 03';
+  el('rate').textContent = current.name;
+  el('sentence').textContent = i < 0 ? current.text : text;
+  const bars = current.wave.map(height => '<i style="height:' + height + 'px"></i>').join('');
+  el('base').innerHTML = bars;
+  el('played').innerHTML = bars;
+  el('save').href = current.url;
+  el('save').download = '甘雨-' + current.name + (i < 0 ? '-我的台词' : '') + '.wav';
+  audio.src = current.url;
+  updateProgress();
+  updateControls();
+}
+async function play() {
+  const clip = current;
+  el('warning').textContent = '';
+  try {
+    await audio.play();
+  } catch (error) {
+    if (clip !== current || error.name === 'AbortError') return;
+    setContinuous(false);
+    el('warning').textContent = error.name === 'NotAllowedError'
+      ? '请按播放键开始试听。' : '无法播放这条录音，请换个浏览器再试。';
+    updateControls();
+  }
+}
+function toggle() {
+  if (audio.paused) play();
+  else audio.pause();
+}
+function choose(i) {
+  setContinuous(false);
+  el('style').selectedIndex = i;
+  if (i === index) return toggle();
+  loadClip(i);
+  play();
+}
+clips.forEach((clip, i) => {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'rate';
+  button.setAttribute('role', 'radio');
+  button.innerHTML = emblem(clip.id) +
+    '<span class="words"><b></b><small></small><span class="desc"></span></span>' +
+    '<span class="snd round"><svg class="ico"><use href="#i-play"/></svg></span>';
+  button.querySelector('b').textContent = clip.name;
+  button.querySelector('small').textContent = clip.duration.toFixed(1) + ' 秒';
+  button.querySelector('.desc').textContent = clip.note;
+  button.onclick = () => choose(i);
+  button.onkeydown = event => {
+    const delta = {ArrowLeft:-1, ArrowUp:-1, ArrowRight:1, ArrowDown:1}[event.key];
+    if (!delta) return;
+    event.preventDefault();
+    const next = (i + delta + clips.length) % clips.length;
+    rates[next].focus();
+    choose(next);
+  };
+  rates.push(button);
+  el('options').append(button);
+  el('style').add(new Option(clip.name, clip.id));
+});
+audio.onplay = audio.onpause = updateControls;
+audio.ontimeupdate = audio.onloadedmetadata = updateProgress;
+audio.onended = () => {
+  if (continuous && index + 1 < clips.length) {
+    loadClip(index + 1);
+    play();
+  } else {
+    setContinuous(false);
+    updateControls();
+  }
+};
+el('play').onclick = toggle;
+el('again').onclick = () => { audio.currentTime = 0; play(); };
+el('seek').oninput = () => {
+  audio.currentTime = current.duration * Number(el('seek').value) / 1000;
+  updateProgress();
+};
+el('all').onclick = () => {
+  setContinuous(!continuous);
+  if (!continuous) return audio.pause();
+  loadClip(0);
+  play();
+};
+loadClip(0);
+
+async function analyze(wav) {
+  const decoder = new OfflineAudioContext(1, 1, 22050);
+  const buffer = await decoder.decodeAudioData(await wav.arrayBuffer());
+  const pcm = buffer.getChannelData(0);
+  const peaks = new Array(96).fill(0);
+  for (let i = 0; i < pcm.length; i++) {
+    const bin = Math.floor(i * peaks.length / pcm.length);
+    peaks[bin] = Math.max(peaks[bin], Math.abs(pcm[i]));
+  }
+  const peak = Math.max(...peaks);
+  if (!peak) throw new Error('静音');
+  return {
+    duration: buffer.duration,
+    wave: peaks.map(p => Math.max(2, Math.round(36 * (p / peak) ** .65)))
+  };
+}
+if (location.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(location.hostname)) {
+  el('mode').textContent = '本机试听 · AI 合成';
+  el('offline').hidden = true;
+  el('studio').hidden = false;
+  el('studio').onsubmit = async event => {
+    event.preventDefault();
+    const input = el('text').value.trim();
+    if (!input) {
+      el('progress').textContent = '先写一句想听的话。';
+      el('text').focus();
+      return;
+    }
+    if (input.length > 80 || /[^\p{Script=Han}0-9０-９\p{P}\s]/u.test(input) || !/[\p{Script=Han}0-9０-９]/u.test(input)) {
+      el('progress').textContent = '请使用中文、数字和标点，最多 80 字。';
+      el('text').focus();
+      return;
+    }
+    const clip = clips[el('style').selectedIndex];
+    el('submit').disabled = true;
+    el('progress').textContent = '正在本机合成「' + clip.name + '」语速，请稍候…';
+    try {
+      const response = await fetch('/v1/audio/speech', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({model:'ganyu-vits', voice:'ganyu-' + clip.id, input, response_format:'wav'})
+      });
+      if (!response.ok) {
+        const data = await response.json().catch(() => null);
+        el('progress').textContent = typeof data?.error === 'string' && data.error
+          ? data.error : '本机合成失败（' + response.status + '），请稍后重试。';
+        return;
+      }
+      const wav = new Blob([await response.arrayBuffer()], {type:'audio/wav'});
+      const analysis = await analyze(wav);
+      if (generated) URL.revokeObjectURL(generated.url);
+      generated = {...analysis, name: clip.name, text: input, url: URL.createObjectURL(wav)};
+      el('download').download = '甘雨-' + clip.name + '.wav';
+      el('download').href = generated.url;
+      el('download').hidden = false;
+      el('progress').textContent = '已合成「' + clip.name + '」，共 ' + generated.duration.toFixed(1) + ' 秒。';
+      setContinuous(false);
+      loadClip(-1);
+      play();
+    } catch {
+      el('progress').textContent = '未收到有效语音，请检查本机服务后重试。';
+    } finally {
+      el('submit').disabled = false;
+    }
+  };
+}
+</script>
+</body>
+</html>

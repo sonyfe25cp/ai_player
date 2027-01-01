@@ -197,6 +197,7 @@ struct PendingAnswer {
     local: Option<String>,
     preliminary: Option<(Duration, String)>,
     draft_voice: DraftVoice,
+    reply_locale: Option<&'static str>,
     voice_end: Option<Instant>,
     first: Option<Duration>,
     partial: String,
@@ -215,6 +216,7 @@ impl PendingAnswer {
             local: None,
             preliminary: None,
             draft_voice: DraftVoice::Silent,
+            reply_locale: None,
             voice_end: None,
             first: None,
             partial: String::new(),
@@ -424,7 +426,10 @@ impl App {
                             "本机初答 {:.2} 秒 · 等待问答模型复核…",
                             elapsed.as_secs_f32()
                         );
-                        if let Some(id) = self.say_answer(context, answer, ended)
+                        // The fast local draft is always in Mandarin. Other
+                        // voices wait for the full localized model response.
+                        if self.speech_locale().unwrap_or("zh-CN") == "zh-CN"
+                            && let Some(id) = self.say_answer(context, answer, ended)
                             && let Some(pending) = &mut self.pending_answer
                         {
                             pending.draft_voice = DraftVoice::Playing(id);
@@ -559,7 +564,14 @@ impl App {
                             if !transient {
                                 self.companion.remember(&turn.answer);
                             }
-                            self.speak_review(context, &turn, pending.as_ref());
+                            if pending
+                                .as_ref()
+                                .and_then(|p| p.reply_locale)
+                                .unwrap_or("zh-CN")
+                                == self.speech_locale().unwrap_or("zh-CN")
+                            {
+                                self.speak_review(context, &turn, pending.as_ref());
+                            }
                             // Keep casual exchanges out of unrelated game QA requests.
                             if !transient && !pending.as_ref().is_some_and(|p| p.dialogue) {
                                 self.history.push(turn);
@@ -1022,7 +1034,10 @@ impl App {
             } else if let Some(recent) = self.watch.subtitle() {
                 format!("刚才的本地观察\n{recent}")
             } else if clues.is_empty() {
-                if self.hybrid.ready() {
+                if self.session.is_none() {
+                    "目前只能查本机资料。想自由聊天，请先在左侧「问答模型」里配置并测试文字连接。"
+                        .into()
+                } else if self.hybrid.ready() {
                     "本机快读需要清晰的角色框或选角页。任务、配装和分析问题请先在「模型接入」连接问答模型。".into()
                 } else {
                     "目前没有可核对的画面线索。打开任务追踪或选中目标，再在模型设置里配置你的模型即可自由问答。".into()
@@ -1144,6 +1159,7 @@ impl App {
                 None,
             )
         };
+        agent_context.reply_locale = self.speech_locale();
         let review_capture = review_stamp
             .and_then(|stamp| self.session.as_ref().map(|s| (s.question_guard(), stamp)));
         if chat_reply {
@@ -1158,6 +1174,7 @@ impl App {
         });
         pending.binding = (!review).then_some(binding);
         pending.dialogue = agent_context.dialogue.is_some();
+        pending.reply_locale = agent_context.reply_locale;
         pending.transient_review = review;
         pending.review_stamp = review_stamp;
         self.pending_answer = Some(pending);

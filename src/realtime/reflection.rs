@@ -23,7 +23,7 @@ pub fn reflect(
     payload: &str,
     cancel: &AtomicBool,
 ) -> Result<(String, Option<u64>)> {
-    run(BackgroundTask::Reflect, settings, payload, cancel)
+    run(BackgroundTask::Reflect, settings, payload, cancel, None)
 }
 
 /// One optional conversational aside with no access to the live connection.
@@ -32,7 +32,16 @@ pub fn smalltalk(
     payload: &str,
     cancel: &AtomicBool,
 ) -> Result<(String, Option<u64>)> {
-    run(BackgroundTask::Smalltalk, settings, payload, cancel)
+    smalltalk_in(settings, payload, cancel, None)
+}
+
+pub fn smalltalk_in(
+    settings: &Settings,
+    payload: &str,
+    cancel: &AtomicBool,
+    locale: Option<&str>,
+) -> Result<(String, Option<u64>)> {
+    run(BackgroundTask::Smalltalk, settings, payload, cancel, locale)
 }
 
 /// Cancel during DNS, the handshake, a slow write or an idle read without
@@ -42,11 +51,12 @@ fn run(
     settings: &Settings,
     payload: &str,
     cancel: &AtomicBool,
+    locale: Option<&str>,
 ) -> Result<(String, Option<u64>)> {
     let start = Instant::now();
     active(cancel, start)?;
     let request = request(settings)?;
-    let turn = task.begin(settings, payload, cancel)?;
+    let (turn, policy) = task.begin(settings, payload, cancel, locale)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -61,13 +71,14 @@ fn run(
             let reply = tokio::select! {
                 biased;
                 _ = cancelled(cancel) => Err(anyhow::anyhow!("后台处理已取消")),
-                result = exchange(task, &mut socket, &turn.plan().policy, payload, cancel, start) => result,
+                result = exchange(task, &mut socket, &policy, payload, cancel, start) => result,
             };
             let _ = timeout(Duration::from_millis(100), socket.close(None)).await;
             reply
         };
         timeout(DEADLINE.saturating_sub(start.elapsed()), operation)
-            .await.context("后台处理超时")?
+            .await
+            .context("后台处理超时")?
     });
     runtime.shutdown_background();
     let (text, tokens) = result?;

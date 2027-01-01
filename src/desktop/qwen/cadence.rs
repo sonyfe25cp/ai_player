@@ -149,9 +149,14 @@ impl Buffer {
     }
 }
 
-pub(super) fn play(packets: Receiver<Vec<u8>>, text: &str, cancel: &AtomicBool) -> Result<()> {
+pub(super) fn play(
+    packets: Receiver<Vec<u8>>,
+    text: &str,
+    locale: &str,
+    cancel: &AtomicBool,
+) -> Result<()> {
     let mut buffer = Buffer {
-        syllables: tempo::syllables(text),
+        syllables: tempo::syllables(text, locale),
         ..Buffer::default()
     };
     audio::play(

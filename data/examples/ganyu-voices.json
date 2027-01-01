@@ -1,0 +1,26 @@
+[
+  {
+    "id": "ganyu-normal",
+    "name": "甘雨 · 自然",
+    "locale": "zh-CN",
+    "port": 18889,
+    "model": "ganyu-vits",
+    "voice": "ganyu-normal"
+  },
+  {
+    "id": "ganyu-slow",
+    "name": "甘雨 · 舒缓",
+    "locale": "zh-CN",
+    "port": 18889,
+    "model": "ganyu-vits",
+    "voice": "ganyu-slow"
+  },
+  {
+    "id": "ganyu-fast",
+    "name": "甘雨 · 轻快",
+    "locale": "zh-CN",
+    "port": 18889,
+    "model": "ganyu-vits",
+    "voice": "ganyu-fast"
+  }
+]
