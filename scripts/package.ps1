@@ -11,11 +11,12 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $expectedRemote = 'https://github.com/sonyfe25cp/ai_player.git'
+$studyScenarios = @('quest', 'farming', 'battleground')
 $sources = @(
     '.gitignore', 'Cargo.toml', 'Cargo.lock', 'LICENSE-sonora', 'VERSION', '打包.cmd',
     'README.md', 'CHANGELOG.md', 'docs/index.html', 'docs/roadmap.md', 'docs/quality.md',
     'docs/authorized-sandbox.md', 'docs/continuity-benchmark.md', 'docs/game-adapters.md',
-    'docs/knowledge-api.md', 'docs/release-readiness.md', 'docs/timeline.md',
+    'docs/knowledge-api.md', 'docs/release-readiness.md', 'docs/timeline.md', 'docs/video-study.md',
     'docs/commit-log.md', '.github/workflows/quality.yml', 'scripts/check-coverage.py', 'scripts/test_check_coverage.py',
     'scripts/package.ps1', 'scripts/install-voices.ps1', 'scripts/install-edge-voices.ps1',
     'scripts/install-sensevoice.ps1', 'scripts/install-speaker.ps1',
@@ -23,7 +24,7 @@ $sources = @(
     'games/wow-forever/skills/**/SKILL.md', 'games/wow-forever/replays/*.json', 'games/wow-forever/README.md',
     'games/wow-forever/CLI.md', 'games/wow-forever/examples/careful-turn-in/SKILL.md',
     'data/forever.json', 'data/examples/*.json', 'src/**/*.rs', 'tests/**/*.rs'
-)
+) + @($studyScenarios | ForEach-Object { "games/wow-forever/study/$_.json" })
 
 function Invoke-ProjectGit {
     & git @args
@@ -165,6 +166,29 @@ function Remove-StagedWowSkillKit([string]$bundle) {
     }
 }
 
+function Copy-WowStudyKit([string]$bundle) {
+    $cli = Join-Path $bundle 'wow.exe'
+    $profiles = & $cli study-profiles | Out-String | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $profiles.mode -cne 'read_only' -or
+        $profiles.profiles.Count -ne 9 -or $profiles.scenarios.Count -ne $studyScenarios.Count) {
+        throw '视频学习主题校验失败。'
+    }
+
+    [IO.File]::Copy((Join-Path $root 'docs\video-study.md'), (Join-Path $bundle 'video-study.md'))
+    $study = [IO.Directory]::CreateDirectory((Join-Path $bundle 'study')).FullName
+    foreach ($scenario in $studyScenarios) {
+        $name = "$scenario.json"
+        $dest = Join-Path $study $name
+        [IO.File]::Copy((Join-Path $root "games\wow-forever\study\$name"), $dest)
+        $report = & $cli study-replay $dest | Out-String | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0 -or $report.scenario -cne $scenario -or
+            $report.observed_outcomes -ne 1 -or $report.rejected_samples -ne 0 -or
+            $report.input_dispatch -cne $false) {
+            throw "会话复盘样例校验失败：$scenario"
+        }
+    }
+}
+
 function Copy-ReleaseTools([string]$build, [string]$bundle) {
     foreach ($name in @('wow.exe', 'xideng-arena.exe', 'recognition-server.exe')) {
         $binary = Join-Path $build $name
@@ -172,13 +196,15 @@ function Copy-ReleaseTools([string]$build, [string]$bundle) {
         [IO.File]::Copy($binary, (Join-Path $bundle $name))
     }
     Copy-WowSkillKit $bundle
+    Copy-WowStudyKit $bundle
 
     # The portable knowledge directory is resolved relative to recognition-server.exe.
     $knowledge = [IO.Directory]::CreateDirectory((Join-Path $bundle 'knowledge')).FullName
     [IO.File]::Copy((Join-Path $root 'data\examples\cloud-harbor.json'), (Join-Path $knowledge 'cloud-harbor.json'))
 
     $arena = Join-Path $bundle 'xideng-arena.exe'
-    foreach ($scenario in @('capture-provenance', 'authorized-sandbox', 'long-session')) {
+    foreach ($scenario in @('capture-provenance', 'authorized-sandbox', 'long-session',
+            'study-five-hour', 'sandbox-long-sequence')) {
         & $arena $scenario | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "离线竞技场校验失败：$scenario" }
     }
@@ -324,6 +350,14 @@ try {
         $bundle = Join-Path $stage 'pi'
         if ([IO.Directory]::Exists($bundle)) {
             Remove-StagedWowSkillKit $bundle
+            [IO.File]::Delete((Join-Path $bundle 'video-study.md'))
+            $study = Join-Path $bundle 'study'
+            if ([IO.Directory]::Exists($study)) {
+                foreach ($scenario in $studyScenarios) {
+                    [IO.File]::Delete((Join-Path $study "$scenario.json"))
+                }
+                [IO.Directory]::Delete($study)
+            }
             foreach ($name in @('node.exe', 'worker.cjs', 'NOTICE.txt', 'LICENSE-node.txt', 'wow.exe',
                     'xideng-arena.exe', 'recognition-server.exe')) {
                 [IO.File]::Delete((Join-Path $bundle $name))

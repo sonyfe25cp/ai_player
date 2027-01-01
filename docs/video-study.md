@@ -23,6 +23,19 @@
 
 ## 使用方法
 
+在 Windows 发布包的 `pi-<版本>` 目录运行：
+
+```powershell
+.\wow.exe study-profiles
+.\wow.exe study-replay .\study\quest.json
+.\wow.exe study-replay .\study\farming.json
+.\wow.exe study-replay .\study\battleground.json
+.\xideng-arena.exe study-five-hour
+.\xideng-arena.exe sandbox-long-sequence
+```
+
+从源码运行：
+
 ```sh
 cargo run --locked --bin wow -- study-profiles
 cargo run --locked --bin wow -- study-replay games/wow-forever/study/quest.json

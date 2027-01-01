@@ -444,3 +444,5 @@ cargo run --locked --bin xideng-arena -- rogue-hud
 ## 视频复盘（只读）
 
 新增 `wow study-profiles` 和 `wow study-replay <标注 JSON>`，以及 `xideng-arena study-five-hour`。示例三场景在 `games/wow-forever/study/`，详见[视频专项指南](../../docs/video-study.md)。不生成或发送输入命令。
+
+Windows 发布包在 `pi-<版本>` 目录内提供 `study/` 样例和 `video-study.md` 操作指南。
